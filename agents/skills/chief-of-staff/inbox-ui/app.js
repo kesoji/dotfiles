@@ -4,7 +4,7 @@
 
 const $ = (id) => document.getElementById(id);
 const KINDS = ['ask', 'review', 'todo', 'tell'];
-const FILTER_KINDS = [...KINDS, 'tfile']; // 種類の絞り込み（⌥1〜5）。tfile＝TODO ファイルの行（受け箱の項目ではない）
+const FILTER_KINDS = [...KINDS, 'tfile']; // 種類の絞り込み（Mac は ⌃1〜5・Mac 以外は Alt+1〜5）。tfile＝TODO ファイルの行（受け箱の項目ではない）
 const state = {
   items: [],
   counts: { ask: 0, review: 0, todo: 0, tell: 0 },
@@ -129,6 +129,9 @@ function connect() {
 // 日本語の変換を確定する Enter（isComposing / keyCode 229）では送らない。
 // 行が増えたら高さを伸ばす（上限は CSS の max-height。超えたらスクロール）。
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+// 種類の絞り込みの修飾キー（Mac は Control、Mac 以外は Alt。Mac 以外の Ctrl は CoS の切り替えに使う）
+const KIND_MOD = IS_MAC ? 'Control' : 'Alt';
+const KIND_MOD_HINT = IS_MAC ? '⌃' : 'Alt+';
 const MOD_ENTER = IS_MAC ? '⌘Enter' : 'Ctrl+Enter';
 function grow(ta) {
   if (!ta.isConnected) return;
@@ -573,9 +576,11 @@ document.addEventListener('keydown', (e) => {
   if (chip.getAttribute('aria-pressed') !== 'true') chip.click();
 });
 
-// ⌥1〜5 で種類の絞り込み（5 は TODO）（押している種類をもう一度で解除）。⌘数字（CoS の切り替え）とはぶつけない。Mac では ⌥数字が別の文字になるので e.code で見る。
+// Mac では Control+1〜5、Mac 以外では Alt+1〜5 で種類の絞り込み（5 は TODO）（押している種類をもう一度で解除）。
+// CoS の切り替え（Mac は ⌘数字・Mac 以外は Ctrl+数字）とはぶつけない。修飾キーで数字が別の文字になることがあるので e.code で見る。
 document.addEventListener('keydown', (e) => {
-  if (e.isComposing || e.keyCode === 229 || e.repeat || !e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  if (e.isComposing || e.keyCode === 229 || e.repeat || e.metaKey || e.shiftKey) return;
+  if (IS_MAC ? !e.ctrlKey || e.altKey : !e.altKey || e.ctrlKey) return;
   const m = /^Digit([1-5])$/.exec(e.code);
   if (!m) return;
   const k = FILTER_KINDS[Number(m[1]) - 1];
@@ -794,11 +799,11 @@ function render() {
     h('button', {
       class: 'kind', type: 'button', 'aria-pressed': String(state.kind === k), 'data-kind': k,
       title: state.kind === k ? '種類の絞り込みを外す' : state.filter ? `${state.filter} の${kindLabel[k]}だけを並べる（全 CoS では ${allN[k]}）` : `${kindLabel[k]}だけを、すべての CoS ぶん並べる`,
-      'aria-keyshortcuts': `Alt+${i + 1}`,
+      'aria-keyshortcuts': `${KIND_MOD}+${i + 1}`,
       onclick: () => setKind(state.kind === k ? '' : k),
     }, `${kindLabel[k]} `, h('b', { text: String(kindN[k]) }),
     k === 'tfile' && tfDueN ? h('span', { class: 'due-n', title: '期日が今日か、過ぎている TODO', text: `期日 ${tfDueN}` }) : null,
-    h('kbd', { class: 'key', 'aria-hidden': 'true', text: `${IS_MAC ? '⌥' : 'Alt+'}${i + 1}` })),
+    h('kbd', { class: 'key', 'aria-hidden': 'true', text: `${KIND_MOD_HINT}${i + 1}` })),
   ]).filter(Boolean));
   const waiting = c.ask + wqN('') + c.review + nTodo; // 返事待ち＝ユーザーが返すまで残るもの
   document.title = `${waiting ? `(${waiting}) ` : ''}CoS 受け箱`;
