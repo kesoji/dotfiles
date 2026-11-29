@@ -127,8 +127,12 @@ const DEFAULT_CFG = {
   keepAwake: true,
   // cos status・cos spawn: 報告書が「完了」になってからこの時間（h）たっても片付いていない作業セッションを「取り込み待ち」として目立たせる。
   staleDoneHours: 24,
-  // 受け箱: 全 CoS の返事待ち（open な ask＋review＋todo）がこの件数を超えたら cos spawn が警告する（0 で見ない）。
+  // 受け箱: この CoS の返事待ち（open な ask＋review＋todo）がこの件数を超えたら cos spawn が警告する（0 で見ない）。
+  // 全 CoS の件数は cos status に参考として出すだけ（ほかのリポジトリの件数で注意を出さない）。
   inboxMaxOpen: 10,
+  // 受け箱: cos ask で聞いてよい種類（戻せないもの）。空でなければ、cos ask に --category <この中のどれか> が要る。
+  // 空なら制限しない（今までどおり）。戻せる判断は CoS が決めて「決めたこと」で報告する。
+  askCategories: [],
   // 受け箱: 報告書が「完了」のままこの日数たっても片付いていない作業セッションに、cos watch が確認依頼（review）を出す（0 で出さない）。
   staleDoneReviewDays: 3,
   // 受け箱: 画面に出す CoS の名前（空ならリポジトリの名前。サブディレクトリの CoS は <名前>/<sub>）。
@@ -729,6 +733,31 @@ export function parseGithubRemote(url) {
 // - 全部終わった: 前の問い合わせでも同じ顔ぶれで全部終わっていたら done / failed。初めてなら settling
 //   （workflow_run で続けて起動する workflow があると、前の run が終わった直後にはまだ一覧に出ていないため）。
 // 数える run は event が entry.events（無ければ DEPLOY_EVENTS）のものだけ。
+// cos ask の --category の検査（cos.json の askCategories）。通すなら null、止めるなら理由の文。
+// categories が空（書いていない）なら何も見ない（後方互換）。
+export function askCategoryError(categories, value) {
+  if (!Array.isArray(categories) || categories.length === 0) return null;
+  const list = categories.join('・');
+  const head = value == null || value === true || value === ''
+    ? 'cos ask を止めました（出していません）。--category がありません。'
+    : categories.includes(value)
+      ? null
+      : `cos ask を止めました（出していません）。--category ${value} は cos.json の askCategories にありません。`;
+  if (head === null) return null;
+  return `${head}
+このリポジトリでユーザーに聞いてよいのは、戻せないもの（askCategories: ${list}）だけです。
+  当てはまるなら --category <${categories.join('|')}> を付けて出し直す。
+  戻せる判断は CoS が決めて「決めたこと」で報告する（ユーザーに聞かない）。`;
+}
+
+// cos spawn の返事待ちの注意。数えるのはこの CoS（chiefDir）の未対応の要返事＋確認依頼＋やることだけ。
+// ほかの CoS の件数で注意を出さない（全 CoS の件数は cos status に参考として出す）。超えていなければ null。
+export function spawnInboxNotice(items, chiefDir, max) {
+  const { n, over } = overLimit(items.filter((x) => sameDir(x.chief?.dir, chiefDir)), max);
+  if (!over) return null;
+  return `注意: 受け箱のこの CoS の返事待ち（要返事＋確認依頼＋やること）が ${n} 件あります（上限 ${max}）。ユーザーが答えきれていません。この依頼を立てたことと、返事待ちが溜まっていることをユーザーに一言伝えてください（一覧は cos inbox --mine）。`;
+}
+
 export function deployDecision({ runs, error = null, entry, nowMs, missingMs }) {
   const created = Date.parse(entry.createdAt);
   if (error) {
@@ -868,6 +897,7 @@ function repoCtx(cwd = startDir()) {
     }
   }
   const cfg = { ...DEFAULT_CFG, ...user };
+  if (!Array.isArray(cfg.askCategories) || cfg.askCategories.some((x) => typeof x !== 'string' || !x)) die(`${cfgFile} の askCategories が文字列の配列ではありません: ${JSON.stringify(cfg.askCategories)}`);
   if (!(Number(cfg.retroIntervalDays) > 0)) die(`${cfgFile} の retroIntervalDays が正の数ではありません: ${cfg.retroIntervalDays}`);
   cfg.retroIntervalDays = Number(cfg.retroIntervalDays);
   return {
@@ -1436,8 +1466,8 @@ function cmdSpawn(argv) {
       const hint = threadHint(inboxItems, chiefOf(ctx).dir, 'この作業セッション');
       if (hint) console.error(`${hint}\n  このまま立てた後でも、cos ask / review / todo / tell --worker ${id} --reply-to <指示の id> を1回出せば、その指示がこの作業セッションに記録されます。`);
     }
-    const { n, over } = overLimit(inboxItems, ctx.cfg.inboxMaxOpen);
-    if (over) console.error(`注意: 受け箱の返事待ち（要返事＋確認依頼＋やること）が全 CoS で ${n} 件あります（上限 ${ctx.cfg.inboxMaxOpen}）。ユーザーが答えきれていません。この依頼を立てたことと、返事待ちが溜まっていることをユーザーに一言伝えてください（一覧は cos inbox）。`);
+    const notice = spawnInboxNotice(inboxItems, chiefOf(ctx).dir, ctx.cfg.inboxMaxOpen);
+    if (notice) console.error(notice);
   } catch {
     // 受け箱が読めなくても依頼は立てる
   }
@@ -3452,13 +3482,14 @@ function inboxUrlHint(dir) {
 }
 
 function cmdInboxCreate(kind, argv) {
-  const usage = `cos ${kind} --title T (--body-file F | --body TEXT)${kind === 'ask' ? ' [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text]' : ''} [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--no-supersede] [--reply-to ID] [--repo owner/name]${kind === 'tell' ? ' [--force]' : ''}${kind === 'todo' ? ' [--todo-line <TODO の行の id>]' : ''}`;
+  const usage = `cos ${kind} --title T (--body-file F | --body TEXT)${kind === 'ask' ? ' [--category C] [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text]' : ''} [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--no-supersede] [--reply-to ID] [--repo owner/name]${kind === 'tell' ? ' [--force]' : ''}${kind === 'todo' ? ' [--todo-line <TODO の行の id>]' : ''}`;
   const { multi, rest } = takeMulti(argv, ['option', 'link']);
   const { pos, opt } = parseArgs(rest, ['no-free-text', 'force', 'no-supersede']);
   if (pos.length || !opt.title) throw new UsageError(usage);
   if (process.env.COS_WORKER_ID) die(`受け箱に出せるのは CoS だけです（ここは作業セッション ${process.env.COS_WORKER_ID}。CoS への連絡は報告書で）`);
   if (kind !== 'ask' && (multi.option.length || opt.recommend || opt['no-free-text'])) throw new UsageError(`選択肢を持てるのは cos ask だけです\n${usage}`);
   if (opt.force && kind !== 'tell') throw new UsageError(`--force は cos tell だけです\n${usage}`);
+  if (opt.category !== undefined && kind !== 'ask') throw new UsageError(`--category は cos ask だけです\n${usage}`);
   if (opt['todo-line'] && kind !== 'todo') throw new UsageError(`--todo-line は cos todo だけです\n${usage}`);
   let body = opt.body ?? '';
   if (opt['body-file']) {
@@ -3485,6 +3516,11 @@ ${show(hits)}
     if (hits.length && !hard.length) console.error(`注意: cos tell の本文に、ユーザーの行動に見える並びがあります（出します）。ユーザーが選ぶ・やるものなら、cos withdraw して cos ask（選択肢付き）か cos todo で出し直す:\n${show(hits)}`);
   }
   const ctx = repoCtx();
+  // 聞いてよいのは戻せないものだけ（cos.json の askCategories。--worker の質問も同じ）。
+  if (kind === 'ask') {
+    const err = askCategoryError(ctx.cfg.askCategories, opt.category);
+    if (err) die(err);
+  }
   const dir = inboxDir();
   inboxGuard(() => {
     const chief = chiefOf(ctx);
@@ -3531,7 +3567,7 @@ ${show(hits)}
     }
     noteChiefSession(ctx, chiefSessionFromEnv(), kind);
     registerChief(ctx, kind);
-    logEvent(ctx, { kind: 'inbox', item: item.id, itemKind: kind, worker: item.worker ?? undefined, supersedes: item.supersedes ?? undefined, replyTo: item.replyTo ?? undefined });
+    logEvent(ctx, { kind: 'inbox', item: item.id, itemKind: kind, category: kind === 'ask' && opt.category ? opt.category : undefined, worker: item.worker ?? undefined, supersedes: item.supersedes ?? undefined, replyTo: item.replyTo ?? undefined });
     const via = notifyNew(item);
     console.log(item.id);
     const c = openCounts(listItems(dir).items);
@@ -3810,11 +3846,13 @@ function inboxLine(ctx) {
     const dir = inboxDir();
     const { items } = listItems(dir);
     if (items.length === 0) return null;
-    const mine = openCounts(items.filter((x) => sameDir(x.chief?.dir, ctx.root)));
-    const { n, over } = overLimit(items, ctx.cfg.inboxMaxOpen);
+    const own = items.filter((x) => sameDir(x.chief?.dir, ctx.root));
+    const mine = openCounts(own);
+    const { n: myN, over } = overLimit(own, ctx.cfg.inboxMaxOpen);
+    const { n } = overLimit(items, 0);
     const undelivered = answeredFor(items, ctx.root).length;
     const unacked = unackedFor(items, ctx.root);
-    return `受け箱: この CoS の未対応 要返事 ${mine.ask}・確認 ${mine.review}・やること ${mine.todo}・読むだけ ${mine.tell}${undelivered ? `・答えが付いて未読 ${undelivered} 件（cos watch が answered で出す）` : ''}${unacked.length ? `・ユーザーからの指示で未読 ${unacked.length} 件（${unacked.map((x) => x.id).join('・')}。cos inbox show <id> で読み、cos inbox ack <id>）` : ''}／全 CoS の返事待ち ${n} 件（上限 ${ctx.cfg.inboxMaxOpen}${over ? '＝超えています。新しい依頼を立てる前にユーザーに一言断る' : ''}）。${inboxUrlHint(dir)}`;
+    return `受け箱: この CoS の未対応 要返事 ${mine.ask}・確認 ${mine.review}・やること ${mine.todo}・読むだけ ${mine.tell}${undelivered ? `・答えが付いて未読 ${undelivered} 件（cos watch が answered で出す）` : ''}${unacked.length ? `・ユーザーからの指示で未読 ${unacked.length} 件（${unacked.map((x) => x.id).join('・')}。cos inbox show <id> で読み、cos inbox ack <id>）` : ''}・この CoS の返事待ち ${myN} 件（上限 ${ctx.cfg.inboxMaxOpen}${over ? '＝超えています。新しい依頼を立てる前にユーザーに一言断る' : ''}）／全 CoS の返事待ち ${n} 件（参考）。${inboxUrlHint(dir)}`;
   } catch (e) {
     return `受け箱を読めません: ${e.message}`;
   }
@@ -4797,6 +4835,26 @@ function selfTest() {
     assert(kinds.join('|') === '- [ ] **11/22 以降: 今日から**|- [ ] **11/6〜 公開後: 様子を見る**|- [ ] **11/20 以降: 古い設定を消す**|- [ ] **11/21 まで: 書類**', `todo: 起きた日・先の着手日・いつでもは出さず、着手日の来たものと締切を過ぎたものを出す ${JSON.stringify(kinds)}`);
     assert(resolveTodoPath('~/m/todo.md', '/r', '/h') === '/h/m/todo.md' && resolveTodoPath('/a/t.md', '/r', '/h') === '/a/t.md'
       && resolveTodoPath('memo/t.md', '/r', '/h') === '/r/memo/t.md', 'todo: パスの解決');
+  }
+  {
+    // askCategories: 書いていなければ今までどおり。書いてあれば --category が一覧のどれかのときだけ通す。
+    assert(askCategoryError([], undefined) === null && askCategoryError(undefined, 'x') === null, 'ask: askCategories が無ければ --category 無しで通る');
+    const cats = ['irreversible', 'external'];
+    assert(askCategoryError(cats, 'external') === null, 'ask: 一覧にある --category は通る');
+    const none = askCategoryError(cats, undefined);
+    assert(none && none.includes('--category がありません') && none.includes('戻せる判断は CoS が決めて「決めたこと」で報告する'), 'ask: --category が無ければ止める');
+    assert(askCategoryError(cats, true)?.includes('--category がありません'), 'ask: --category に値が無ければ止める');
+    const bad = askCategoryError(cats, 'naming');
+    assert(bad && bad.includes('naming は cos.json の askCategories にありません') && bad.includes('irreversible・external'), 'ask: 一覧に無い --category は止める');
+    // cos spawn の注意: この CoS の分だけで数える。
+    const it = (kind, dir, status = 'open') => ({ kind, status, chief: { dir } });
+    const others = Array.from({ length: 12 }, () => it('ask', '/nonexistent/other'));
+    assert(spawnInboxNotice(others, '/nonexistent/me', 10) === null, 'spawn: ほかの CoS の返事待ちだけなら注意しない');
+    const mineItems = [...others, it('ask', '/nonexistent/me'), it('review', '/nonexistent/me'), it('todo', '/nonexistent/me'), it('tell', '/nonexistent/me'), it('ask', '/nonexistent/me', 'answered')];
+    assert(spawnInboxNotice(mineItems, '/nonexistent/me', 3) === null, 'spawn: この CoS の返事待ちが上限ちょうどなら注意しない（読むだけ・済みは数えない）');
+    const note = spawnInboxNotice(mineItems, '/nonexistent/me', 2);
+    assert(note && note.includes('この CoS の返事待ち') && note.includes('3 件') && note.includes('上限 2'), 'spawn: この CoS の返事待ちが上限を超えたら注意する');
+    assert(spawnInboxNotice(mineItems, '/nonexistent/me', 0) === null, 'spawn: inboxMaxOpen 0 なら見ない');
   }
   console.log('cos self-test: ok');
 }
