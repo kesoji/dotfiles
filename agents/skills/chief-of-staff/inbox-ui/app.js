@@ -286,19 +286,14 @@ function askCard(item) {
 }
 
 function reviewCard(item) {
+  // 一言は承認でも差し戻しでも書ける（承認は任意・差し戻しは必須）。Enter は承認と差し戻しのどちらか決められないので送らない。
   const d = draftOf(item.id);
   const reply = h('div', { class: 'reply' });
   const draw = () => {
-    if (!d.rejecting) {
-      reply.replaceChildren(
-        h('button', { class: 'btn primary', type: 'button', text: '承認', onclick: (e) => { e.target.disabled = true; act(item.id, 'answer', { choice: 'approve' }); } }),
-        h('button', { class: 'btn danger', type: 'button', text: '差し戻し…', onclick: () => { d.rejecting = true; draw(); reply.querySelector('textarea').focus(); } }));
-      return;
-    }
-    const send = h('button', { class: 'btn danger', type: 'button', text: '差し戻す', title: `Enter か ${MOD_ENTER} でも送れる`, disabled: !d.text.trim(), onclick: () => { send.disabled = true; act(item.id, 'answer', { choice: 'reject', text: d.text.trim() }); } });
-    const ta = autoText({ value: d.text, placeholder: '差し戻す理由・直してほしい点（必須）', label: '差し戻しのコメント', oninput: (v) => { d.text = v; send.disabled = !d.text.trim(); }, onsubmit: () => send.click() });
-    reply.replaceChildren(ta, send, h('button', { class: 'btn', type: 'button', text: 'やめる', onclick: () => { d.rejecting = false; draw(); } }),
-      h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' }));
+    const approve = h('button', { class: 'btn primary', type: 'button', text: '承認', onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'approve', text: d.text.trim() || null }); } });
+    const reject = h('button', { class: 'btn danger', type: 'button', text: '差し戻す', title: '差し戻すには一言が要ります', disabled: !d.text.trim(), onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'reject', text: d.text.trim() }); } });
+    const ta = autoText({ value: d.text, placeholder: '一言（承認は任意・差し戻すときは理由や直してほしい点）', label: '一言', oninput: (v) => { d.text = v; reject.disabled = !d.text.trim(); } });
+    reply.replaceChildren(ta, approve, reject, h('span', { class: 'key-hint', text: 'Shift+Enter で改行・送るのはボタン' }));
   };
   draw();
   return h('article', { class: 'card' }, metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo)), bodyBlock(item), linksBlock(item), reply);

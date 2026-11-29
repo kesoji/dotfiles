@@ -1204,6 +1204,7 @@ export function selfTestInbox(assert) {
   assert(throws(() => applyAnswer({ ...ask, freeText: false }, { text: '文章' }), 400), 'inbox: 自由記述を止めた ask は選ぶだけ');
   assert(throws(() => applyAnswer(a1, { choice: 'a' }), 409), 'inbox: 返事済みには返せない');
   assert(applyAnswer(review, { choice: '承認' }).answer.choice === 'approve' && applyAnswer(review, { choice: 'reject', text: 'ここを直して' }).answer.choice === 'reject', 'inbox: 承認・差し戻し');
+  assert(applyAnswer(review, { choice: 'approve', text: ' よさそう ' }).answer.text === 'よさそう', 'inbox: 承認にも一言を付けられる');
   assert(throws(() => applyAnswer(review, { choice: 'reject' }), 400) && throws(() => applyAnswer(review, { choice: 'maybe' }), 400), 'inbox: 差し戻しはコメント必須');
   assert(throws(() => applyAnswer(tell, { choice: 'a' }), 400), 'inbox: 読むだけには返事できない');
 
