@@ -34,6 +34,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/dotfiles/claude/myscripts/op-access-notice.py\"",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
