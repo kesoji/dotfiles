@@ -40,6 +40,7 @@
 //   <git-common-dir>/cos/chief.json     CoS だったセッションの記録（振り返りで会話ログを読むため）
 //   <git-common-dir>/cos/alerts.json    急ぎの知らせを最後に鳴らした時刻（同じ件を短い間に二度鳴らさない）
 //   <git-common-dir>/cos/deploys.json   見張り中のデプロイ（cos deploy-watch で登録・cos watch が出来事を出したら消す）
+//   <git-common-dir>/cos/watch.lock     動いている cos watch の pid（CoS ごとに1本だけ。終わるときに消す）
 // 受け箱（全 CoS 共通・リポジトリの外）: ~/.cos/inbox/<id>.json（COS_INBOX_DIR で差し替えられる）。本体は inbox.mjs・形は inbox-schema.md。
 // CoS の記録（全 CoS 共通・リポジトリの外）: ~/.cos/chiefs/<鍵>.json（受け箱の画面が CoS の一覧と状況を出すため。COS_CHIEFS_DIR で差し替えられる）。
 // 依頼書と報告書は作業セッションの作業ツリーの `.cos/<slug>/` に置く（info/exclude で git から外す）。
@@ -54,13 +55,14 @@
 // --repo: 作業ツリーを CoS のリポジトリ（ハブ）ではなく別のリポジトリ（対象）に作る。台帳・依頼書の決まり・
 // 見張りはハブに置いたまま、worktree・ブランチ・準備・マージ済みの判定・片付けは対象のリポジトリで行う。
 // 作業セッションは対象の worktree で起動する＝対象の .claude/（フック・権限）がそのまま効く。
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   cpSync,
   appendFileSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -69,7 +71,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -131,6 +133,8 @@ const DEFAULT_CFG = {
   staleDoneReviewDays: 3,
   // 受け箱: 画面に出す CoS の名前（空ならリポジトリの名前。サブディレクトリの CoS は <名前>/<sub>）。
   chiefName: '',
+  // cos spawn: 道具が作業ツリーに残す作業ファイルの置き場所。対象のリポジトリの info/exclude に足す（未コミットで land・close が止まらないように）。
+  ignoredToolDirs: ['.playwright-mcp/'],
 };
 const DAY_MS = 86_400_000;
 
@@ -1135,7 +1139,8 @@ function ensureExcluded(common, pattern, note = '依頼書・報告書') {
 // --repo はハブの cos.json の repos にある名前か、パス（~ 可）。repos の値はパスか {path, setup}。
 // 対象の準備は repos の setup → 対象の cos.json の setup の順で選ぶ。worktree の置き場所は対象の cos.json の worktreeDir（既定 .claude/worktrees）。
 function repoFor(ctx, spec) {
-  const self = { name: null, top: ctx.top, main: ctx.main, common: ctx.common, sub: ctx.sub, worktreeDir: ctx.cfg.worktreeDir, setup: ctx.cfg.setup, defaultBase: ctx.cfg.defaultBase };
+  const toolDirs = toolDirsOf(ctx.cfg, ctx.cfgFile);
+  const self = { name: null, top: ctx.top, main: ctx.main, common: ctx.common, sub: ctx.sub, worktreeDir: ctx.cfg.worktreeDir, setup: ctx.cfg.setup, defaultBase: ctx.cfg.defaultBase, toolDirs };
   if (!spec) return self;
   const ent = ctx.cfg.repos?.[spec];
   const raw = typeof ent === 'string' ? ent : ent?.path ?? spec;
@@ -1147,6 +1152,8 @@ function repoFor(ctx, spec) {
     name: ent ? spec : basename(t.main), top: t.main, main: t.main, common: t.common, sub: t.sub,
     worktreeDir: t.cfg.worktreeDir, setup: (typeof ent === 'object' && ent?.setup) || t.cfg.setup || '',
     defaultBase: t.cfg.defaultBase,
+    // 道具の作業ファイル: ハブの cos.json と対象の cos.json の両方の分
+    toolDirs: [...new Set([...toolDirs, ...toolDirsOf(t.cfg, t.cfgFile)])],
   };
 }
 
@@ -1166,6 +1173,104 @@ function resolveBase(R, optBase) {
 function ensureIgnored(R) {
   if (gitOk(['check-ignore', '-q', join(R.worktreeDir, 'x')], R.main)) return;
   ensureExcluded(R.common, `/${R.worktreeDir.replace(/^\/+|\/+$/g, '')}/`, '作業 worktree の置き場所');
+}
+
+// 道具（Playwright の MCP など）が作業ツリーに書く作業ファイルの置き場所を、対象のリポジトリの info/exclude に足す
+// （未コミットとして残ると cos land・cos close が止まる）。dirs は cos.json の ignoredToolDirs。
+export function ensureToolDirsExcluded(common, dirs) {
+  for (const d of dirs) ensureExcluded(common, d, '道具の作業ファイル');
+}
+
+// cos.json の ignoredToolDirs を確かめて返す（文字列の配列でなければ止める）。
+export function toolDirsOf(cfg, file = 'cos.json') {
+  const v = cfg.ignoredToolDirs ?? DEFAULT_CFG.ignoredToolDirs;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== 'string' || !x.trim())) die(`${file} の ignoredToolDirs は空でない文字列の配列にしてください: ${JSON.stringify(v)}`);
+  return v.map((x) => x.trim());
+}
+
+// 生きているプロセスか（別のユーザーのプロセス＝EPERM も生きている）。
+export function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+// 見張りの lock（CoS ごとに1本だけ）。file に自分の pid を書く。生きている別の pid が書かれていれば { ok: false, pid }。
+// 死んだ pid・読めない中身なら上書きする。取り合いは呼ぶ側が台帳のロックの中で呼んで防ぐ。
+export function acquireWatchLock(file, pid = process.pid, alive = pidAlive) {
+  mkdirSync(dirname(file), { recursive: true });
+  for (let i = 0; i < 3; i++) {
+    try {
+      writeFileSync(file, `${pid}\n`, { flag: 'wx' });
+      return { ok: true };
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    let other = NaN;
+    try {
+      other = Number.parseInt(readFileSync(file, 'utf8'), 10);
+    } catch {
+      continue; // 消えた直後
+    }
+    if (other === pid) return { ok: true };
+    if (Number.isInteger(other) && other > 0 && alive(other)) return { ok: false, pid: other };
+    rmSync(file, { force: true }); // 死んだ見張りの残り
+  }
+  throw new Error(`見張りの lock が取れません: ${file}`);
+}
+
+// 自分の pid が書かれているときだけ消す（あとから立った見張りの lock を消さない）。
+export function releaseWatchLock(file, pid = process.pid) {
+  try {
+    if (Number.parseInt(readFileSync(file, 'utf8'), 10) === pid) rmSync(file, { force: true });
+  } catch {
+    // 無ければよい
+  }
+}
+
+// cos watch の時間切れ（秒）。--timeout が無ければ、動いている作業セッションが0本なら 10800・いれば 3000。
+export function watchTimeoutSec(optTimeout, running) {
+  if (optTimeout != null && optTimeout !== true) return Number(optTimeout);
+  return running > 0 ? 3000 : 10800;
+}
+
+// 台帳のエージェント名が herdr から外れているとき、付け直す先のエージェント（無ければ null）。
+// 会話のセッション ID（台帳の agentSession）で探し、無ければ台帳のペインで同じ種類のエージェントを探す。
+// 別の名前が付いているエージェントは他の依頼のものかもしれないので付け直さない。
+export function relinkTarget(w, agents) {
+  if (!w.agent || agents.some((x) => x.name === w.agent)) return null;
+  const a = (w.agentSession && agents.find((x) => x.agent_session?.value === w.agentSession))
+    || agents.find((x) => x.pane_id === w.pane && x.agent === w.kind);
+  if (!a || (a.name && a.name !== w.agent)) return null;
+  return a;
+}
+
+// 名前が外れていれば herdr agent rename で付け直し、直したことを1行出す。付け直したら true。
+function relinkAgent(w, agents) {
+  const a = relinkTarget(w, agents);
+  if (!a) return false;
+  try {
+    herdr(['agent', 'rename', a.pane_id, w.agent]);
+  } catch (e) {
+    console.error(`cos: ${w.id} のエージェント名 ${w.agent} が herdr から外れています。ペイン ${a.pane_id} に付け直せませんでした（${e.code}: ${e.message}）`);
+    return false;
+  }
+  a.name = w.agent;
+  console.error(`cos: ${w.id} のエージェント名 ${w.agent} が herdr から外れていたので、ペイン ${a.pane_id} に付け直しました`);
+  return true;
+}
+
+// herdr のエージェント名を使う操作。agent_not_found なら名前を付け直してから1回だけやり直す。
+function withAgentName(w, fn) {
+  try {
+    return fn();
+  } catch (e) {
+    if (e.code !== 'agent_not_found' || !relinkAgent(w, herdr(['agent', 'list']).result.agents)) throw e;
+    return fn();
+  }
 }
 
 // 台帳の依頼の git 操作をするツリー（--repo の依頼は対象の本体・それ以外は CoS のツリー）。
@@ -1375,6 +1480,7 @@ function cmdSpawn(argv) {
   const mbox = join(cwd, '.cos', s);
   mkdirSync(mbox, { recursive: true });
   ensureExcluded(R.common, '.cos/');
+  ensureToolDirsExcluded(R.common, R.toolDirs);
   const briefFile = join(mbox, 'brief.md');
   const reportFile = join(mbox, 'report.md');
   writeFileSync(briefFile, renderBrief(ctx, { id, title, where, cwd: startCwd, branch, base, reportFile, brief, repo: R.name ? R.main : null }));
@@ -1457,7 +1563,7 @@ function cmdSpawn(argv) {
 // 最初の指示を送り、エージェントが動き出したことを確かめて running にする。
 function sendFirst(ctx, w) {
   try {
-    herdr(['agent', 'prompt', w.agent, firstPrompt(w), '--wait', '--timeout', '20000']);
+    withAgentName(w, () => herdr(['agent', 'prompt', w.agent, firstPrompt(w), '--wait', '--timeout', '20000']));
   } catch (e) {
     // timeout = まだ動いている（良い知らせ）。それ以外は届いたか分からない＝二重送信を避けて人に見せる。
     if (e.code !== 'timeout') {
@@ -1465,10 +1571,11 @@ function sendFirst(ctx, w) {
       die(`最初の指示が届いたか確かめられませんでした（${e.code}: ${e.message}）。もう一度送る前に cos read ${w.id} で画面を見てください`);
     }
   }
-  const a = herdr(['agent', 'get', w.agent]).result.agent;
+  const a = withAgentName(w, () => herdr(['agent', 'get', w.agent])).result.agent;
   // すでにターンが終わっていた（速い・承認待ち）なら lastSeen を空けておく＝見張りが出来事として拾う。
   const lastSeen = a.agent_status === 'working' ? { status: a.agent_status, seq: a.state_change_seq ?? null } : null;
-  setWorker(ctx, w.id, { state: 'running', lastSeen, startedAt: now() });
+  // 会話のセッション ID は、エージェント名が herdr から外れたときに付け直す先を探すのに使う（relinkTarget）。
+  setWorker(ctx, w.id, { state: 'running', lastSeen, startedAt: now(), agentSession: a.agent_session?.value ?? w.agentSession ?? null });
 }
 
 function cmdSend(argv) {
@@ -1480,7 +1587,9 @@ function cmdSend(argv) {
   // 作業中の作業セッションへ向きを変える指示を、画面を見ずに送らない（報告書は古いことがある＝実際に進んでいた操作を止めた事故）。
   // working のときは画面の最後を出して止まる。見てから送るなら --seen。
   if (!opt.first && !opt.seen) {
-    const a = findAgent(w, herdr(['agent', 'list']).result.agents);
+    const agents = herdr(['agent', 'list']).result.agents;
+    relinkAgent(w, agents);
+    const a = findAgent(w, agents);
     if (a && !SETTLED.has(a.agent_status)) {
       let tail = '';
       try {
@@ -1510,7 +1619,7 @@ function cmdSend(argv) {
     if (!text) throw new UsageError('送る文（または --file / --first）が要ります');
   }
   try {
-    herdr(['agent', 'prompt', w.agent, text]);
+    withAgentName(w, () => herdr(['agent', 'prompt', w.agent, text]));
   } catch (e) {
     if (e.code === 'agent_blocked') die(`${w.agent} は承認や質問の画面で止まっています。cos read ${id} で内容を見て、ユーザーに伝えてください（CoS は答えない）`);
     throw e;
@@ -1522,17 +1631,26 @@ function cmdSend(argv) {
   console.log(`${id}（${w.agent}）に送りました`);
 }
 
-function cmdWatch(argv) {
+async function cmdWatch(argv) {
   const { opt } = parseArgs(argv, []);
-  const timeoutMs = Number(opt.timeout ?? 3000) * 1000;
   const intervalMs = Number(opt.interval ?? 5) * 1000;
   requireHerdr();
   const ctx = repoCtx();
+  // 見張りは CoS ごとに1本だけ。2本目は出来事を1つも渡さずに終わる（受け箱の答えを「渡し済み」にしたまま消える見張りを作らない）。
+  const lockFile = join(ctx.dir, 'watch.lock');
+  const lock = withLock(ctx, () => acquireWatchLock(lockFile));
+  if (!lock.ok) die(`この CoS の見張りはもう動いています（pid ${lock.pid}・${lockFile}）。2本目は張りません。自分が張った見張りが無いなら、その pid を確かめてください`);
+  process.on('exit', () => releaseWatchLock(lockFile));
+  // シグナルでも exit の後始末（lock・見張りの印）を走らせる
+  for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) process.on(sig, () => process.exit(128 + n));
+  // 時間切れ: --timeout が無ければ、動いている作業セッションが0本なら長く待つ（何も起きない起床を減らす）
+  const timeoutMs = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter((w) => WATCHED.has(w.state)).length) * 1000;
   const interval = ctx.cfg.retroIntervalDays;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'watch');
   // 期限の記録が無ければここで作る（期間の始まり＝台帳の最初の依頼）。
   if (!existsSync(ctx.retroFile)) updateRetro(ctx, () => {});
   const t0 = Date.now();
+  const relinkTried = new Set();
   let awake = null;
   const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0 };
   // 受け箱の画面に「見張りが動いている」と出すための印（~/.cos/chiefs/）。30 秒ごとに打ち直し、終わるときに外す。
@@ -1552,6 +1670,12 @@ function cmdWatch(argv) {
     const ws = Object.values(led.workers).filter((w) => WATCHED.has(w.state));
     // 作業セッションが0本なら herdr に問い合わせない（0本でも見張りは終わらない＝振り返りの期限を待つ）。
     const agents = ws.length > 0 ? herdr(['agent', 'list']).result.agents : [];
+    // エージェント名が herdr から外れた作業セッションは付け直す（付け直せなかったものはこの見張りでは試し直さない）
+    for (const w of ws) {
+      if (relinkTried.has(w.id) || !relinkTarget(w, agents)) continue;
+      relinkTried.add(w.id);
+      relinkAgent(w, agents);
+    }
     // Mac のスリープで作業セッションが止まらないように（動いている作業セッションがいるあいだだけ）
     awake = keepAwake(awake, ctx.cfg.keepAwake, ws.filter((w) => findAgent(w, agents)).length);
     const { events, seen } = ws.length > 0 ? detectEvents(ws, agents) : { events: [], seen: {} };
@@ -1677,7 +1801,8 @@ function cmdWatch(argv) {
       console.log('何も起きないまま時間切れ。cos watch を張り直してください。');
       return;
     }
-    sleep(intervalMs);
+    // シグナルを受け取れるよう、待つあいだはイベントループを回す
+    await new Promise((r) => setTimeout(r, intervalMs));
   }
 }
 
@@ -1886,6 +2011,7 @@ function statusRows(ctx, led, agents, all, headOf, { events = [], staleHours = D
       const row = {
         id: w.id, title: w.title, label: w.label ?? null, agent: w.agent, state: w.state, where: w.where,
         status: a ? a.agent_status : w.state === 'closed' ? '-' : 'gone',
+        nameLost: Boolean(a && relinkTarget(w, agents)) || undefined,
         report: rep.state, reportUpdated: rep.mtime, workspace: w.workspace, pane: w.pane,
         branch: w.branch, cwd: w.cwd, repo: w.repo ?? null,
       };
@@ -1945,7 +2071,7 @@ function printRows(rows) {
     const rep = r.report ? `報告「${r.report}」${r.reportUpdated ? `（${ago(r.reportUpdated)}）` : ''}` : '報告なし';
     const st = r.state === 'running' ? r.status : `${r.state}${r.status !== '-' ? `／${r.status}` : ''}`;
     const stale = r.staleDone != null ? `  ${staleLabel(r.staleDone)}` : '';
-    console.log(`  ${r.id}「${r.label ?? '-'}」${r.repo ? ` [${basename(r.repo)}]` : ''}  ${r.agent}  ${st}  ${rep}  ${r.title !== r.id ? r.title : ''}${stale}`);
+    console.log(`  ${r.id}「${r.label ?? '-'}」${r.repo ? ` [${basename(r.repo)}]` : ''}  ${r.agent}${r.nameLost ? '（名前なし・cos send で直る）' : ''}  ${st}  ${rep}  ${r.title !== r.id ? r.title : ''}${stale}`);
     if (r.where === 'worktree' && r.commits !== undefined) {
       console.log(`      ${r.branch}  コミット ${r.commits}${r.commits ? (r.merged ? '（マージ済み）' : '（未マージ）') : ''}・未コミット ${r.dirty}  ワークスペース ${r.workspace}・ペイン ${r.pane}`);
     } else if (r.where === 'detached' && r.dirty !== undefined) {
@@ -2040,7 +2166,9 @@ function cmdRead(argv) {
   const ctx = repoCtx();
   const w = getWorker(ctx, id);
   const lines = String(opt.lines ?? 60);
-  const a = findAgent(w, herdr(['agent', 'list']).result.agents);
+  const agents = herdr(['agent', 'list']).result.agents;
+  relinkAgent(w, agents);
+  const a = findAgent(w, agents);
   const out = a
     ? herdr(['agent', 'read', a.pane_id, '--source', 'recent-unwrapped', '--lines', lines], { json: false })
     : herdr(['pane', 'read', w.pane, '--source', 'recent-unwrapped', '--lines', lines], { json: false });
@@ -3926,6 +4054,84 @@ function selfTestLand(assert) {
   assert(K({ enabled: undefined }) === 'start', 'keepAwake: 既定は起こす');
 }
 
+// 振り返り 2026-11-30 の採用案: 見張りの lock・エージェント名の付け直し・道具の作業ファイルの除外・見張りの既定の時間切れ。
+function selfTestWatchGuards(assert) {
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-watch-selftest-'));
+  try {
+    // 案1: lock の取り合い
+    const lf = join(tmp, 'state', 'watch.lock');
+    const live = new Set([111]);
+    const alive = (p) => live.has(p);
+    assert(acquireWatchLock(lf, 111, alive).ok && readFileSync(lf, 'utf8').trim() === '111', 'watch lock: 無ければ取れる');
+    const r2 = acquireWatchLock(lf, 222, alive);
+    assert(!r2.ok && r2.pid === 111 && readFileSync(lf, 'utf8').trim() === '111', 'watch lock: 生きている別の pid があれば取れない');
+    assert(acquireWatchLock(lf, 111, alive).ok, 'watch lock: 自分の pid なら取れる');
+    live.delete(111);
+    assert(acquireWatchLock(lf, 222, alive).ok && readFileSync(lf, 'utf8').trim() === '222', 'watch lock: 死んだ pid は上書き');
+    releaseWatchLock(lf, 111);
+    assert(existsSync(lf), 'watch lock: 他の pid の lock は消さない');
+    releaseWatchLock(lf, 222);
+    assert(!existsSync(lf), 'watch lock: 自分の lock は消す');
+    writeFileSync(lf, 'こわれた\n');
+    assert(acquireWatchLock(lf, 333, alive).ok && readFileSync(lf, 'utf8').trim() === '333', 'watch lock: 読めない中身は上書き');
+    rmSync(lf);
+    assert(pidAlive(process.pid) && !pidAlive(spawnSync(process.execPath, ['-e', '']).pid), 'pidAlive: 自分は生きている・終わったプロセスは死んでいる');
+
+    // 案1: 本物の cos watch で、2本目は受け箱の答えを渡さない（渡し済みにしない）・死んだ pid なら上書きして渡す・シグナルで lock を消す
+    const inbox = join(tmp, 'inbox');
+    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_INBOX_NOTIFY: '0', HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'selftest' };
+    delete env.COS_WORKER_ID;
+    delete env.CLAUDE_CODE_SESSION_ID;
+    delete env.COS_ROOT;
+    const chiefDir = realpathSync(locate(SKILL_DIR, env.COS_DIR).root);
+    const q = createItem(inbox, { kind: 'ask', chief: { name: 'selftest', dir: chiefDir }, title: 'lock の試験', options: [{ key: 'y', label: 'はい' }] });
+    answerItem(inbox, q.id, { choice: 'y' });
+    const watch = (o = {}) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'watch', '--timeout', '30', '--interval', '1'], { cwd: SKILL_DIR, env, encoding: 'utf8', timeout: 20_000, ...o });
+    writeFileSync(lf, `${process.pid}\n`);
+    const w1 = watch();
+    assert(w1.status === 1 && w1.stderr.includes(`pid ${process.pid}`) && !w1.stdout.includes(q.id), `watch lock: 2本目は終了コード 1 で pid を出す ${JSON.stringify([w1.status, w1.stderr])}`);
+    assert(!getItem(inbox, q.id).deliveredAt && readFileSync(lf, 'utf8').trim() === String(process.pid), 'watch lock: 2本目は答えを渡し済みにしない・lock を消さない');
+    writeFileSync(lf, `${spawnSync(process.execPath, ['-e', '']).pid}\n`);
+    const w2 = watch();
+    assert(w2.status === 0 && w2.stdout.includes(q.id) && getItem(inbox, q.id).deliveredAt, `watch lock: 死んだ pid は上書きして答えを渡す ${JSON.stringify([w2.status, w2.stderr])}`);
+    assert(!existsSync(lf), 'watch lock: 終わるときに消す');
+    const w3 = watch({ timeout: 3000, killSignal: 'SIGTERM' });
+    assert(w3.signal === null && w3.status === 143 && !existsSync(lf), `watch lock: SIGTERM でも消す ${JSON.stringify([w3.status, w3.signal, w3.stderr])}`);
+
+    // 案2: 名前の付け直し先
+    const W = { id: 'x1', agent: 'x1', kind: 'claude', pane: 'w1:p1', agentSession: 'S1' };
+    const ag = (o) => ({ agent: 'claude', pane_id: 'w1:p1', agent_session: { value: 'S1' }, ...o });
+    assert(relinkTarget(W, [ag({ name: 'x1' })]) === null, 'relink: 名前で見つかれば付け直さない');
+    assert(relinkTarget(W, [ag({})])?.pane_id === 'w1:p1', 'relink: 名前が外れていればペインのエージェント');
+    assert(relinkTarget(W, [ag({ pane_id: 'w9:p2' })])?.pane_id === 'w9:p2', 'relink: ペインが変わっても会話のセッション ID で見つける');
+    assert(relinkTarget({ ...W, agentSession: undefined }, [ag({ pane_id: 'w9:p2' })]) === null, 'relink: セッション ID が無くペインも違えば見つからない');
+    assert(relinkTarget(W, [ag({ name: 'other' })]) === null, 'relink: 別の名前のエージェントは付け直さない');
+    assert(relinkTarget({ ...W, agentSession: undefined }, [ag({ agent: 'codex', agent_session: null })]) === null, 'relink: 種類が違えば付け直さない');
+    assert(relinkTarget(W, []) === null, 'relink: 誰もいなければ null');
+
+    // 案3: 道具の作業ファイルを info/exclude に足す
+    const repo = join(tmp, 'repo');
+    mkdirSync(repo);
+    git(['init', '-q'], repo);
+    const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], repo);
+    const dirs = toolDirsOf({});
+    assert(dirs.join() === '.playwright-mcp/' && toolDirsOf({ ignoredToolDirs: ['.a/', ' .b/ '] }).join() === '.a/,.b/', 'toolDirs: 既定と cos.json の値');
+    ensureToolDirsExcluded(common, dirs);
+    ensureToolDirsExcluded(common, dirs);
+    const ex = readFileSync(join(common, 'info', 'exclude'), 'utf8');
+    assert(ex.split('\n').filter((l) => l.trim() === '.playwright-mcp/').length === 1, 'toolDirs: exclude に1回だけ足す');
+    mkdirSync(join(repo, '.playwright-mcp'));
+    writeFileSync(join(repo, '.playwright-mcp', 'page.yml'), 'x');
+    assert(git(['status', '--porcelain'], repo) === '', 'toolDirs: 道具の作業ファイルは未コミットに出ない');
+
+    // 案4: 見張りの既定の時間切れ
+    assert(watchTimeoutSec(undefined, 0) === 10800 && watchTimeoutSec(undefined, 1) === 3000 && watchTimeoutSec(undefined, 3) === 3000, 'watch timeout: 0本なら 10800・いれば 3000');
+    assert(watchTimeoutSec('60', 0) === 60 && watchTimeoutSec('7200', 2) === 7200, 'watch timeout: --timeout があればそれ');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function selfTest() {
   const assert = (c, m) => {
     if (!c) throw new Error(`self-test 失敗: ${m}`);
@@ -3933,6 +4139,7 @@ function selfTest() {
   selfTestStall(assert);
   selfTestAlert(assert);
   selfTestLand(assert);
+  selfTestWatchGuards(assert);
   selfTestInbox(assert);
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
@@ -4493,7 +4700,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
                                             --repo: 作業ツリーを別のリポジトリに作る（台帳はこのリポジトリ・cos.json の repos で名前を付けられる）
   cos rename <ID> <短い名前>                サイドバーの名前を付け直す
   cos send <ID> (<text> | --file <file> | --first) [--seen]   作業中の相手には画面を出して止まる（見たら --seen）
-  cos watch [--timeout 秒] [--interval 秒]     出来事か振り返りの期限まで待つ（作業セッション0本でも待つ・CoS は裏で走らせる）
+  cos watch [--timeout 秒] [--interval 秒]     出来事か振り返りの期限まで待つ（作業セッション0本でも待つ・CoS は裏で走らせる・CoS ごとに1本だけ・--timeout の既定は0本なら 10800・いれば 3000）
   cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...]
                                             push のあとに打つ（--event の既定は push,workflow_run）。そのコミットの workflow run を cos watch が見て deploy-done / deploy-failed / deploy-missing を出す
                                             repo は owner/name・cos.json の repos の名前・手元のパス。sha は手元のパスならブランチ名・HEAD も可
@@ -4566,15 +4773,19 @@ if (isMain) {
     console.error(HELP);
     process.exit(2);
   } else {
-    try {
-      table[cmd](rest);
-    } catch (e) {
+    const fail = (e) => {
       if (e instanceof UsageError) {
         console.error(`cos: ${e.message}\n\n${HELP}`);
         process.exit(2);
       }
       if (e instanceof HerdrError) die(`herdr: ${e.code}: ${e.message}`);
       throw e;
+    };
+    try {
+      const r = table[cmd](rest);
+      if (r && typeof r.then === 'function') r.catch(fail); // cos watch（シグナルを受けるため非同期）
+    } catch (e) {
+      fail(e);
     }
   }
 }
