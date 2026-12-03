@@ -101,7 +101,7 @@ h2 small { font-weight: normal; color: var(--sub); }
 /* 作業セッションの質問（CoS がまだ受け箱に出していないもの）。破線の枠で、CoS が出した項目と見分ける。答えを送ったら薄くする（CoS の番） */
 .card.wq { border-style: dashed; border-color: var(--ask); }
 .card.wq.answered { border-color: var(--line); }
-.card.wq.answered > .body, .card.wq.answered > .fold { opacity: .7; }
+.card.wq.answered .cbody > .body, .card.wq.answered .cbody > .fold { opacity: .7; }
 .wq-mark { color: var(--ask); border: 1px solid currentColor; border-radius: 4px; padding: 0 6px; font-weight: 600; }
 .card.wq.answered .wq-mark { color: var(--sub); }
 .wq-note { color: var(--sub); font-size: 12.5px; margin: 4px 0 8px; }
@@ -117,6 +117,22 @@ h2 small { font-weight: normal; color: var(--sub); }
 .badge { background: var(--danger-bg); color: var(--danger); border-radius: 4px; padding: 0 6px; font-weight: 600; }
 .badge[hidden] { display: none; }
 .title { font-size: 16px; font-weight: 650; margin: 2px 0 6px; overflow-wrap: anywhere; }
+/* カードの開け閉め（app.js の foldCard）: 閉じているときは頭の行と題だけ。題の前の ▸／▾ が開閉の印 */
+.cfold > .chead { list-style: none; cursor: pointer; border-radius: 4px; }
+.cfold > .chead::-webkit-details-marker { display: none; }
+.cfold > .chead:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cfold > .chead .title::before { content: "▸"; display: inline-block; width: 1.1em; color: var(--sub); font-weight: normal; }
+.cfold[open] > .chead .title::before { content: "▾"; }
+.cfold:not([open]) > .chead .title { margin-bottom: 0; }
+.card:has(> .cfold:not([open])) { padding-bottom: 10px; padding-top: 10px; }
+.thread-prev > summary { list-style: none; cursor: pointer; padding: 4px 14px; font-size: 12px; color: var(--sub); }
+.thread-prev > summary::-webkit-details-marker { display: none; }
+.thread-prev > summary::before { content: "▸ "; }
+.thread-prev[open] > summary::before { content: "▾ "; }
+.col-n { color: var(--sub); font-weight: 600; font-variant-numeric: tabular-nums; }
+.col-n:empty { display: none; }
+.fold-all { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 0 10px; font-size: 12px; cursor: pointer; color: var(--sub); white-space: nowrap; margin-left: auto; }
+.fold-all[hidden] { display: none; }
 
 .body { overflow-wrap: anywhere; }
 .body > :first-child { margin-top: 0; }

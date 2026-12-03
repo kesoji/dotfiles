@@ -14,6 +14,7 @@ const state = {
   drafts: new Map(), // id → { choice, text, rejecting }（描き直しても書きかけを失わない）
   kept: new Set(), // この画面で開いて既読にした「読むだけ」（読んでいる最中に消さない）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
+  openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id・`thread:指示の id`）。localStorage に覚える
   threads: new Map(), // 指示の id → スレッド（thread.js の buildThreads。render のたびに作り直す）
   busy: new Set(),
   chiefs: [], // GET /api/chiefs（記録されている CoS と状況）
@@ -192,6 +193,44 @@ function whoBlock(item) {
   return h('span', { class: 'who' }, chiefTag(item.chief.name), item.worker ? ` / ${item.worker}` : null);
 }
 
+// ───── カードの開け閉め ─────
+// 要返事・確認依頼・やること・作業セッションの質問のカードは、最初は閉じて出す（頭の行と題だけ）。題か頭の行を押すと開き、もう一度で閉じる。
+// details/summary なのでキーボード（Tab で移って Enter・Space）でも開け閉めできる。開いたものは state.openCards に覚え、描き直し・再読み込みでも閉じ直さない。
+function saveOpenCards() { save('cos-inbox-open-cards', JSON.stringify([...state.openCards])); }
+function foldCard(key, head, ...rest) {
+  const d = h('details', { class: 'cfold', open: state.openCards.has(key) },
+    h('summary', { class: 'chead', title: '押すと開く・閉じる' }, ...head),
+    h('div', { class: 'cbody' }, ...rest));
+  d.dataset.key = key;
+  d.addEventListener('toggle', () => {
+    if (d.open === state.openCards.has(key)) return;
+    if (d.open) state.openCards.add(key); else state.openCards.delete(key);
+    saveOpenCards();
+    syncFoldAll();
+  });
+  return d;
+}
+// 上のバーの「全部開く・全部閉じる」。いま画面に出ているカードのどれかが閉じていれば「全部開く」
+const foldAllBtn = h('button', { class: 'fold-all', type: 'button', id: 'fold-all', hidden: true });
+function visibleFolds() { return [...document.querySelectorAll('#cols .col:not([hidden]) details.cfold')]; }
+function syncFoldAll() {
+  const ds = visibleFolds();
+  foldAllBtn.hidden = !ds.length;
+  const anyClosed = ds.some((d) => !d.open);
+  foldAllBtn.textContent = anyClosed ? '全部開く' : '全部閉じる';
+  foldAllBtn.setAttribute('aria-label', anyClosed ? 'カードを全部開く' : 'カードを全部閉じる');
+}
+foldAllBtn.addEventListener('click', () => {
+  const ds = visibleFolds();
+  const want = ds.some((d) => !d.open);
+  for (const d of ds) {
+    d.open = want;
+    if (want) state.openCards.add(d.dataset.key); else state.openCards.delete(d.dataset.key);
+  }
+  saveOpenCards();
+  syncFoldAll();
+});
+
 // 本文。長い本文は、カードでは最初の約2行だけを出し、2行目の途中から下へ透明にしていく（題と選択肢を先に見せる）。
 // 「本文を開く」か薄くなっている本文を押すと全部が開き、「閉じる」で戻る。開閉は state.openBodies に覚える（描き直しても保つ）。
 // preview: false（1行の項目を開いたときの本文）は、開いた時点で全部を出す。
@@ -282,7 +321,7 @@ function askCard(item) {
     o.detail ? h('span', { class: 'detail', text: o.detail }) : null))) : null,
   h('div', { class: 'reply' }, text, send, h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' })));
   sync();
-  return h('article', { class: 'card' }, metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo)), bodyBlock(item), linksBlock(item), form);
+  return h('article', { class: 'card', id: `item-${item.id}` }, foldCard(item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), form));
 }
 
 function reviewCard(item) {
@@ -296,7 +335,7 @@ function reviewCard(item) {
     reply.replaceChildren(ta, approve, reject, h('span', { class: 'key-hint', text: 'Shift+Enter で改行・送るのはボタン' }));
   };
   draw();
-  return h('article', { class: 'card' }, metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo)), bodyBlock(item), linksBlock(item), reply);
+  return h('article', { class: 'card', id: `item-${item.id}` }, foldCard(item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
 }
 
 // やること: 「やった」（一言は任意）と「できない…」（コメント必須）。押すまで受け箱に残る。
@@ -318,7 +357,7 @@ function todoCard(item) {
       h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' }));
   };
   draw();
-  return h('article', { class: 'card', id: `item-${item.id}` }, metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo)), bodyBlock(item), linksBlock(item), reply);
+  return h('article', { class: 'card', id: `item-${item.id}` }, foldCard(item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
 }
 
 const CHOICE_JA = { review: { approve: '承認', reject: '差し戻し' }, todo: { done: 'やった', cannot: 'できない' } };
@@ -387,15 +426,22 @@ function wqCard(q) {
   }, h('div', { class: 'reply' }, text, send, h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' })));
   sync();
   const body = q.question ? bodyBlock({ id: q.id, body: q.question, repo: null }) : h('p', { class: 'body plain', text: '（報告書に質問の節が見つかりません。作業セッションのペインか報告書を見てください）' });
-  return h('article', { class: 'card wq', id: `item-${q.id}` },
+  return h('article', { class: 'card wq', id: `item-${q.id}` }, foldCard(q.id, [
     h('div', { class: 'meta' },
       h('span', { class: 'wq-mark', text: '作業セッションの質問' }),
       h('span', { class: 'who' }, chiefTag(q.chief.name), ` / ${w.id}${w.label && w.label !== w.id ? `「${w.label}」` : ''}`),
       h('span', { class: 'age' })),
-    h('p', { class: 'wq-note', text: 'CoS はまだ受け箱に出していません。答えは CoS への指示として届きます。' }),
-    body,
-    h('ul', { class: 'wq-answers' }),
-    form);
+    h('h3', { class: 'title', text: wqTitle(q) })],
+  h('p', { class: 'wq-note', text: 'CoS はまだ受け箱に出していません。答えは CoS への指示として届きます。' }),
+  body,
+  h('ul', { class: 'wq-answers' }),
+  form));
+}
+// 閉じたカードの題: 質問の節の最初の中身のある行（見出しや箇条書きの印を外し、長ければ切る）
+function wqTitle(q) {
+  const line = String(q.question || '').split('\n').map((l) => l.replace(/^\s*(#+|[-*>]|\d+[.)])\s*/, '').replace(/[*`]/g, '').trim()).find(Boolean);
+  if (!line) return `${q.worker.label || q.worker.id} が止まっている`;
+  return line.length > 80 ? `${line.slice(0, 80)}…` : line;
 }
 function wqTouch(el, q) {
   el.querySelector('.age').textContent = q.since ? `${ago(q.since)}から止まっている` : '';
@@ -418,10 +464,22 @@ function threadCard(t) {
         h('span', { class: 'th-n', text: `続き ${t.items.length} 件` }),
         h('span', { class: 'th-age' })),
       h('p', { class: 'body plain', text: t.root.body })),
-    t.prev.length ? h('div', { class: 'thread-prev' }, t.prev.map((x) => part(row(x, true), x))) : null,
+    // 前の項目（読むだけ・済んだもの）は畳む。手が要る項目はカード（閉じて出る）
+    t.prev.length ? foldPrev(t, t.prev.map((x) => part(row(x, true), x))) : null,
     t.focus.map((x) => part(CARD_OF[x.kind](x), x)));
   el._parts = parts;
   return el;
+}
+function foldPrev(t, rows) {
+  const key = `thread:${t.id}`;
+  const d = h('details', { class: 'thread-prev', open: state.openCards.has(key) },
+    h('summary', { text: `前の項目 ${rows.length} 件`, title: 'この指示から続いた読むだけ・済んだ項目' }), ...rows);
+  d.addEventListener('toggle', () => {
+    if (d.open === state.openCards.has(key)) return;
+    if (d.open) state.openCards.add(key); else state.openCards.delete(key);
+    saveOpenCards();
+  });
+  return d;
 }
 function touchThread(el, t) {
   el.querySelector('.th-age').textContent = `${ago(t.root.createdAt)}の指示`;
@@ -672,6 +730,8 @@ async function todoAct(r, done, box) {
 function jumpToItem(id) {
   const el = document.getElementById(`item-${id}`);
   if (!el) return;
+  const fold = el.querySelector('details.cfold');
+  if (fold && !fold.open) fold.open = true; // TODO の行から飛んだら、その「やること」を開く（toggle で覚える）
   el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1800);
@@ -863,6 +923,9 @@ function render() {
     $(id).hidden = Boolean(state.kind) && state.kind !== kind;
     $(id).classList.toggle('is-empty', !n);
   };
+  // 列の見出しの件数（絞り込みを反映した、その列に見えている数。スレッドは1つと数える）
+  const colN = (id, n) => { $(id).textContent = n ? String(n) : ''; };
+  colN('n-ask', asks.length); colN('n-review', reviews.length); colN('n-todo', todos.length); colN('n-tell', tells.length);
   colState('sec-ask', 'ask', asks.length);
   colState('sec-review', 'review', reviews.length);
   colState('sec-todo', 'todo', todos.length);
@@ -882,6 +945,7 @@ function render() {
   todoAdd.update();
   // TODO の列は、TODO ファイルを持つ CoS がいる限り残す（絞り込んだ CoS に無ければ「未完了の TODO はありません」）
   colState('sec-tfile', 'tfile', tfOpen.length);
+  colN('n-tfile', tfOpen.length);
   if (!state.todos.length) $('sec-tfile').hidden = true;
   $('list-tfile').hidden = !tfOpen.length;
   $('tfile-empty').hidden = Boolean(tfOpen.length);
@@ -898,6 +962,15 @@ function render() {
   // 消えた項目の書きかけは捨てる
   for (const id of [...state.drafts.keys()]) if (!open.some((x) => x.id === id) && !wqAll.some((q) => q.id === id)) state.drafts.delete(id);
   for (const id of [...state.openBodies]) if (!all.some((x) => x.id === id) && !wqAll.some((q) => q.id === id)) state.openBodies.delete(id);
+  // 答えて片付いた項目の「開いている」印は捨てる（スレッドは指示が残っている間は覚える）
+  const before = state.openCards.size;
+  for (const key of [...state.openCards]) {
+    const live = key.startsWith('thread:') ? all.some((x) => x.id === key.slice(7)) : open.some((x) => x.id === key) || wqAll.some((q) => q.id === key);
+    if (!live) state.openCards.delete(key);
+  }
+  if (state.openCards.size !== before) saveOpenCards();
+  if (!foldAllBtn.isConnected) $('conn').before(foldAllBtn);
+  syncFoldAll();
 }
 
 connect();
