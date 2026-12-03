@@ -31,6 +31,16 @@
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.agents/skills/chief-of-staff/scripts/cos.mjs\" inbox pending-hook"
+          }
+        ]
+      }
     ]
   }
 }

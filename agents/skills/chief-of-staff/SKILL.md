@@ -158,6 +158,7 @@ macOS では、動いている作業セッションがいるあいだ `cos watch
 - `cos watch` は、報告書が「完了」のまま `staleDoneReviewDays` 日（既定 3）たっても片付いていない作業セッションに、確認依頼を自動で1回出す（承認＝取り込んで片付ける／差し戻し＝コメントに「捨てる」か直す点）。答えは `answered` で届く。ただし自分の worktree とブランチを持つ依頼で、ブランチが HEAD にマージ済みか push 済み（`cos close` と同じ判定）で未コミットも無ければ、確認依頼を出さずに `cos close` と同じ片付けをして `auto-closed` を出す（`--no-worktree`・引き継ぎの依頼は今までどおり確認依頼）。
 - 項目の `--link` に付けた手元のファイルは画面から開ける。`.md` は Markdown として、`.html`／`.htm` は HTML として、写真（`.png`／`.jpg`／`.jpeg`／`.gif`／`.webp`）は画像として表示する（図のための JS は動くが、受け箱の画面とは別の扱い＝sandbox で開くので、受け箱の API は使えない。画像や CSS を相対パスで読む HTML は崩れるので、1ファイルで完結する HTML を付ける）。手元のファイルのリンクは、アプリ（PWA）の窓ではなくブラウザの別タブで開く。
 - この CoS の返事待ち（この CoS が出した未対応の要返事＋確認依頼＋やること）が `inboxMaxOpen` 件（既定 10）を超えていると、`cos spawn` が注意を出す。そのときは、依頼を立てたことと返事待ちが溜まっていることをユーザーに一言伝える。ほかの CoS（ほかのリポジトリ）の件数では注意しない。`cos status` の「受け箱」の行には、この CoS の件数と上限のほかに、全 CoS の返事待ちを参考として出す。理由: そのリポジトリの分は0件なのに、ほかのリポジトリの件数で注意が出て、ユーザーに「合計で上限まで」と誤って伝わった。
+- 見張りが切れているあいだに付いた答えは、`cos chief` で起動した CoS ならユーザーが話しかけたときにフック（`chief-settings.json` の UserPromptSubmit → `cos inbox pending-hook`）が「受け箱に答えが付いて未読の項目が n 件」と文脈に足す。出たら `cos watch` を張って `answered` で受け取る（見張りが渡した答えと他の CoS の答えでは出ない）。
 - 作業セッションは受け箱に出せない（コマンドが断る）。作業セッションの質問は、報告書を読んだ CoS が受け箱に出す。
 - CoS が出していなくても、報告書が「質問」の作業セッションは、画面の要返事の列に「作業セッションの質問」のカードで出る（報告書の「## 質問」の節。同じ `--worker` の要返事・確認依頼・やることを出せば、カードは消えてそちらが出る）。カードからの答えは、その CoS 宛ての指示（`message`・`worker` 付き・本文が「作業セッション <ID> の質問への答え: 」で始まる）として届くので、ack して `cos send <ID>` で作業セッションに渡す。
 
@@ -278,6 +279,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 | `cos inbox [--all] [--mine] [--json]` | 受け箱の一覧（全 CoS の未対応。★＝この CoS の項目）。`--all` は済んだものも（返事の中身・取り下げ・置き換えが出る）。git の外でも動く |
 | `cos inbox show <id>` / `cos inbox read <id>` | 項目の JSON を出す／読むだけの項目を CLI で既読にする |
 | `cos inbox ack <id> [--force]` | ユーザーからの指示（`cos watch` の `message`）に、読んだ印を付ける。この CoS 宛ての指示だけ（他の CoS 宛ては `--force`）。二度打ってもよい |
+| `cos inbox pending-hook` | UserPromptSubmit のフック用（`chief-settings.json`）。この CoS の項目で、答えが付いたのに `cos watch` がまだ渡していないものがあれば、件数と件名を `additionalContext` で出す。無ければ何も出さない。失敗しても終了コード 0 |
 | `cos inbox serve [--port 7788] [--ui-dir DIR]` | 受け箱の画面と API を 127.0.0.1 に出す（認証なし・全 CoS で1つ。ふだんは launchd が起動する＝`cos inbox service install`。手で打つのは試すとき）。画面は受け箱と TODO ファイルの変更を押し出し（SSE）で即座に映す。画面のファイルは `inbox-ui/`、`--ui-dir` で別の画面を指せる。動いている画面は `<受け箱>/.server.json` に記録される |
 | `cos inbox service install [--port 7788]` / `uninstall` / `status` / `plist` | 画面を macOS の launchd で常に動かす。`install` は `~/Library/LaunchAgents/local.cos-inbox.plist` を書いて `launchctl bootstrap gui/<uid>` で読み込む（RunAtLoad・KeepAlive。ログは `~/Library/Logs/cos-inbox.log`）。入っていれば入れ直す。ポートが使われていれば、使っているプロセスを出して終了コード 1（入れない）。起動して画面が応えるまで確かめ、応えなければログの最後を出して終了コード 1。plist の node は PATH の node、cos.mjs は `~/.claude/skills/chief-of-staff/scripts/cos.mjs`（どちらも symlink のまま）。`status` は plist・launchd・画面の状態（どれか欠けていれば終了コード 1）。`plist` は書く中身を標準出力に出すだけ |
 | `cos todo-file list [--due] [--all] [--json] [--file F]` | この CoS の TODO ファイル（cos.json の `todoFiles`）の行を出す。既定は未完了（期日の近い順 → いつでも → 読めない行）。`--due` は締切が今日か過ぎたもの・着手日の来たものだけ、`--all` は済んだものも。各行に番号（`#n`）と id（8 桁）が付く。`cos todo`（受け箱の「やること」）とは別物 |

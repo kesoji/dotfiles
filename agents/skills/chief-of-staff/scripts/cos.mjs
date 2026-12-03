@@ -23,7 +23,7 @@
 //   cos review --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos todo --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--force]
-//   cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | serve [--port 7788] [--ui-dir DIR]
+//   cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | pending-hook | serve [--port 7788] [--ui-dir DIR]
 //   cos inbox service install [--port 7788] | uninstall | status | plist     画面を launchd で常に動かす（macOS）
 //   cos answer <id> <choice> [テキスト]      受け箱の項目に CLI で返す（cos answer add / read / list / hook は回答の記録）
 //   cos withdraw <id> [--force]
@@ -2591,8 +2591,8 @@ export function dueTodoNotesFrom(files, { root, home, today, read }) {
   return [`期日の来た確認（${today} まで・cos.json の todoFiles の未完了の行）。ユーザーとの話の区切りで手を付けるか声をかける:`, ...lines];
 }
 
-function emitHookContext(text) {
-  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } }));
+function emitHookContext(text, hookEventName = 'SessionStart') {
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: text } }));
 }
 
 function retroInfo(ctx) {
@@ -3603,9 +3603,37 @@ function chiefDirSoft() {
   }
 }
 
+// UserPromptSubmit のフックに出す文。この CoS の項目で、答えが付いたのに見張りがまだ渡していないもの（answeredFor＝cos watch の
+// answered と同じ判定）。無ければ null。見張りが切れているあいだに付いた答えを、ユーザーが話しかけたときに拾うため。
+export function pendingHookText(items, chiefDir, maxTitles = 5) {
+  const xs = answeredFor(items, chiefDir);
+  if (xs.length === 0) return null;
+  const lines = xs.slice(0, maxTitles).map((x) => `- ${x.id}「${x.title}」`);
+  if (xs.length > maxTitles) lines.push(`- ほか ${xs.length - maxTitles} 件`);
+  return [`受け箱に答えが付いて未読の項目が ${xs.length} 件あります（cos inbox）。cos watch を張って受け取ってください（run_in_background で。動いていれば張らなくてよい）。`, ...lines].join('\n');
+}
+
+// cos inbox pending-hook: chief-settings.json の UserPromptSubmit から呼ぶ。どの CoS かは COS_ROOT（cos chief が入れる）、
+// 無ければフックの入力の cwd から cos.json を探して決める（chiefDirSoft と同じ）。何が起きても終了コード 0・壊れていれば何も出さない。
+function inboxPendingHook() {
+  try {
+    let input = {};
+    try { input = JSON.parse(readFileSync(0, 'utf8') || '{}'); } catch { input = {}; }
+    if (process.env.COS_WORKER_ID) return;
+    const env = process.env;
+    const cwd = env.COS_ROOT && existsSync(env.COS_ROOT) ? env.COS_ROOT : input.cwd && existsSync(input.cwd) ? input.cwd : process.cwd();
+    const me = realpathSync(locate(cwd, env.COS_DIR).root);
+    const text = pendingHookText(listItems(inboxDir()).items, me);
+    if (text) emitHookContext(text, 'UserPromptSubmit');
+  } catch {
+    // ユーザーの入力を止めない
+  }
+}
+
 function cmdInbox(argv) {
   const dir = inboxDir();
   const [sub, ...rest] = argv;
+  if (sub === 'pending-hook') return inboxPendingHook();
   if (sub === 'serve') return cmdInboxServe(rest);
   if (sub === 'service') return cmdInboxService(rest);
   if (sub === 'show') {
@@ -3636,7 +3664,7 @@ function cmdInbox(argv) {
     });
   }
   const { pos, opt } = parseArgs(argv, ['all', 'mine', 'json']);
-  if (pos.length) throw new UsageError('cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | serve [--port N] [--ui-dir DIR] | service (install [--port N]|uninstall|status|plist [--port N])');
+  if (pos.length) throw new UsageError('cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | pending-hook | serve [--port N] [--ui-dir DIR] | service (install [--port N]|uninstall|status|plist [--port N])');
   const me = chiefDirSoft();
   const { items, skipped } = listItems(dir);
   let rows = sortInbox(items.filter((x) => opt.all || x.status === 'open'));
@@ -4276,6 +4304,48 @@ function selfTestWatchGuards(assert) {
   }
 }
 
+// cos inbox pending-hook: 答えあり未配達→出る／配達済み→出ない／他の CoS 宛て→出ない／壊れていても終了コード 0。
+function selfTestPendingHook(assert) {
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-pending-hook-selftest-'));
+  try {
+    const inbox = join(tmp, 'inbox');
+    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_INBOX_NOTIFY: '0' };
+    delete env.COS_WORKER_ID;
+    delete env.COS_ROOT;
+    const me = realpathSync(locate(SKILL_DIR, env.COS_DIR).root);
+    const other = realpathSync(tmp);
+    const hook = (input = { cwd: SKILL_DIR }, e = env) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'inbox', 'pending-hook'], { cwd: SKILL_DIR, env: e, input: JSON.stringify(input), encoding: 'utf8', timeout: 20_000 });
+    const h0 = hook();
+    assert(h0.status === 0 && h0.stdout === '', `pending-hook: 受け箱が空なら何も出さない ${JSON.stringify([h0.status, h0.stdout, h0.stderr])}`);
+    const a = createItem(inbox, { kind: 'ask', chief: { name: 'selftest', dir: me }, title: '答えた問い', options: [{ key: 'y', label: 'はい' }] });
+    const b = createItem(inbox, { kind: 'ask', chief: { name: 'other', dir: other }, title: '他の CoS の問い', options: [{ key: 'y', label: 'はい' }] });
+    createItem(inbox, { kind: 'ask', chief: { name: 'selftest', dir: me }, title: 'まだ答えていない問い', options: [{ key: 'y', label: 'はい' }] });
+    answerItem(inbox, b.id, { choice: 'y' });
+    const h1 = hook();
+    assert(h1.status === 0 && h1.stdout === '', `pending-hook: 他の CoS の答えと答えていない問いでは出さない ${JSON.stringify(h1.stdout)}`);
+    answerItem(inbox, a.id, { choice: 'y' });
+    const h2 = hook();
+    let out = null;
+    try { out = JSON.parse(h2.stdout).hookSpecificOutput; } catch { /* 下で落とす */ }
+    assert(h2.status === 0 && out?.hookEventName === 'UserPromptSubmit' && out.additionalContext.includes('未読の項目が 1 件') && out.additionalContext.includes(a.id) && !out.additionalContext.includes(b.id),
+      `pending-hook: この CoS の答えあり未配達は出す ${JSON.stringify(h2.stdout)}`);
+    assert(hook({ cwd: '/' }, { ...env, COS_ROOT: SKILL_DIR }).stdout === h2.stdout, 'pending-hook: COS_ROOT があればフックの cwd より優先');
+    markDelivered(inbox, [a.id]);
+    const h3 = hook();
+    assert(h3.status === 0 && h3.stdout === '', `pending-hook: 見張りが渡した答えでは出さない ${JSON.stringify(h3.stdout)}`);
+    const { COS_DIR: _d, ...noDir } = env;
+    const h4 = hook({ cwd: '/' }, noDir);
+    assert(h4.status === 0 && h4.stdout === '', `pending-hook: git の外でも終了コード 0・何も出さない ${JSON.stringify([h4.status, h4.stdout])}`);
+    // 純関数: 件名は maxTitles まで
+    const items = [1, 2, 3].map((i) => ({ id: `q${i}`, title: `題${i}`, status: 'answered', chief: { dir: me }, answer: { at: `T${i}` } }));
+    const t = pendingHookText(items, me, 2);
+    assert(t.includes('3 件') && t.includes('q1「題1」') && t.includes('q2') && !t.includes('q3') && t.includes('ほか 1 件'), `pending-hook: 件名は上限まで ${t}`);
+    assert(pendingHookText(items, other) === null, 'pending-hook: 他の CoS なら null');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function selfTest() {
   const assert = (c, m) => {
     if (!c) throw new Error(`self-test 失敗: ${m}`);
@@ -4284,6 +4354,7 @@ function selfTest() {
   selfTestAlert(assert);
   selfTestLand(assert);
   selfTestWatchGuards(assert);
+  selfTestPendingHook(assert);
   selfTestInbox(assert);
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
@@ -4906,6 +4977,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos inbox [--all] [--mine] [--json]       受け箱の一覧（全 CoS。★＝この CoS の項目）
   cos inbox show <id> | read <id>           項目の JSON を出す／読むだけの項目を既読にする
   cos inbox ack <id> [--force]              ユーザーからの指示（cos watch の message）を読んだ印を付ける（この CoS 宛てだけ。画面に「CoS が読んだ」と出る）
+  cos inbox pending-hook                    UserPromptSubmit のフック用: この CoS の、答えが付いて見張りが未配達の項目があれば知らせる文を出す（無ければ何も出さない）
   cos inbox serve [--port 7788] [--ui-dir DIR]   受け箱の画面を 127.0.0.1 に出す（1つだけ動かす。画面のファイルは --ui-dir で差し替えられる）
   cos inbox service install [--port 7788] | uninstall | status | plist
                                             画面を macOS の launchd で常に動かす（LaunchAgent。install は入っていれば入れ直す・plist は書く中身を出すだけ）
