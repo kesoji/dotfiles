@@ -272,14 +272,6 @@ main > .chiefs { flex: 1 1 100%; }
 main > .chiefs[hidden] { display: none; }
 .ch-head { display: flex; gap: 4px 10px; align-items: center; flex-wrap: wrap; }
 .ch-name { border: 0; background: none; padding: 0; cursor: pointer; font-size: 13.5px; }
-.ch-more { margin-top: 4px; }
-.ch-more > summary { cursor: pointer; color: var(--sub); font-size: 12px; }
-.workers { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 2px; }
-.workers li { overflow-wrap: anywhere; }
-.workers .ws, .workers .wt, .ch-more .ws { color: var(--sub); font-size: 12.5px; }
-.workers li.wait .ws { color: var(--ask); }
-.workers li.stale .ws { color: var(--danger); }
-.workers li.done .ws { color: var(--review); }
 .ch-error { margin: 6px 0 0; color: var(--danger); }
 .compose-box { margin-top: 10px; }
 .compose { display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
@@ -299,13 +291,6 @@ main > .chiefs[hidden] { display: none; }
 .row > summary .who { flex: 1 1 auto; min-width: 0; white-space: normal; }
 .row > summary .t { order: 5; flex: 1 1 100%; min-width: 0; }
 .title a, .row > summary .t a { color: var(--accent); }
-
-/* CoS を1つ選んでいるときは、図の下の詳細を開き、作業セッションを横に並べる */
-.lb-more.big .workers {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--worker-col-min, 360px), 1fr));
-  gap: 6px 18px; padding-left: 0; list-style: none;
-}
-.lb-more.big .workers > li { border-left: 3px solid var(--line); padding-left: 8px; margin: 0; }
 
 /* スレッド（1つの指示から続く項目のまとまり。app.js の threadCard）: 見出し＝元の指示、小さい行＝前の読むだけ・済んだ項目、カード＝手が要る項目 */
 .thread { background: var(--card); border: 1px solid var(--line); border-radius: 8px; min-width: 0; overflow: hidden; }
@@ -458,7 +443,8 @@ main > .chiefs[hidden] { display: none; }
 :root {
   --lb-you-w: 168px;              /* あなたのノードの幅（横向き） */
   --lb-chief-w: 248px;            /* CoS のノードの幅 */
-  --lb-sv-w: 300px;               /* 作業セッションのノードの最大幅 */
+  --lb-sv-w: 210px;               /* 作業セッションのノードの幅（右に詳細を出す） */
+  --lb-detail-gap: 10px;          /* 作業セッションのノード ↔ 右の詳細の間 */
   --lb-sv-h: 26px;                /* 作業セッションのノードの高さ */
   --lb-gap-you: 92px;             /* あなた ↔ CoS の間（線のラベルが入る） */
   --lb-gap-sv: 56px;              /* CoS ↔ 作業セッションの間 */
@@ -500,17 +486,22 @@ main > .chiefs[hidden] { display: none; }
 .lb-chief[data-watch="off"] .tag { filter: grayscale(1); }
 .lb-stats { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-top: 5px; }
 .lb-stats .retro-stat .bar { width: 64px; }
-.lb-more-btn { margin-left: auto; border: 1px solid var(--line); background: none; border-radius: 999px; padding: 0 8px; font-size: 11.5px; color: var(--sub); cursor: pointer; }
-.lb-more-btn[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
-.lb-more:empty { display: none; }
-.lb-more { display: grid; gap: 2px; margin-top: 2px; font-size: 13px; }
+.lb-legend { justify-content: flex-end; margin: 0 2px 2px; }
 
-/* 作業セッション（後ろのサーバー）。--k が状態の色 */
+/* 作業セッション（後ろのサーバー）。--k が状態の色。1行＝ノード＋右の詳細（.lb-row） */
+.lb-row { display: grid; grid-template-columns: var(--lb-sv-w) minmax(0, 1fr); column-gap: var(--lb-detail-gap); align-items: center; width: 100%; min-width: 0; }
+.lb-detail { min-width: 0; color: var(--sub); font-size: 12px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lb-detail > * + * { margin-left: .7em; }
+.lb-detail .dt-id { color: var(--ink); font-weight: 600; }
+.lb-detail .dt-title { color: var(--ink); }
+.lb-detail.k-wait .dt-state { color: var(--ask); }
+.lb-detail.k-stale .dt-state { color: var(--danger); }
+.lb-detail.k-done .dt-state { color: var(--review); }
 .lb-server { --k: var(--st-idle); display: flex; align-items: center; gap: 6px; width: min(100%, var(--lb-sv-w)); min-height: var(--lb-sv-h); padding: 1px 8px; border-radius: 5px; font-size: 12px; line-height: 1.4; cursor: default; }
 .lb-server .led { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
 .lb-server .sv-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lb-server .sv-state { flex: none; color: var(--k); font-size: 11px; font-weight: 600; white-space: nowrap; }
-.lb-server .sv-title { flex: 1 1 100%; color: var(--sub); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-row > .lb-server { width: 100%; }
 .lb-server.k-work { --k: var(--st-work); }
 .lb-server.k-wait { --k: var(--st-wait); border-color: color-mix(in srgb, var(--st-wait) 60%, var(--line)); }
 .lb-server.k-done { --k: var(--st-done); border-color: color-mix(in srgb, var(--st-done) 45%, var(--line)); }
@@ -539,12 +530,25 @@ main > .chiefs[hidden] { display: none; }
 .lb-label[data-level="zero"] { color: var(--sub); border-color: var(--line); }
 .lb-label[data-level="high"] { color: #fff; background: var(--st-pip-high); border-color: var(--st-pip-high); }
 
-/* CoS を選んだとき: その枝を大きく */
-.lb.big { --lb-chief-w: 300px; --lb-sv-w: 520px; --lb-sv-h: 40px; --lb-gap-sv: 72px; font-size: 14px; }
+/* CoS を選んだとき: その枝を大きく。右の詳細は切らずに折り返す */
+.lb.big { --lb-chief-w: 300px; --lb-sv-w: 240px; --lb-sv-h: 34px; --lb-gap-sv: 72px; font-size: 14px; }
 .lb.big .lb-chief { font-size: 13.5px; padding: 10px 14px; }
-.lb.big .lb-server { flex-wrap: wrap; padding: 4px 10px; font-size: 13px; column-gap: 8px; row-gap: 0; }
+.lb.big .lb-server { padding: 4px 10px; font-size: 13px; column-gap: 8px; }
+.lb.big .lb-detail { font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
 .lb.big .lb-server .led { width: 10px; height: 10px; }
 .lb.big .lb-servers { gap: 8px; }
+
+/* 右に詳細を置く幅が足りないとき（図はまだ左から右）: 詳細はノードの下に折り返す */
+@container lbmap (max-width: 980px) {
+  .lb-row { grid-template-columns: minmax(0, 1fr); row-gap: 1px; }
+  .lb-row > .lb-server { width: min(100%, var(--lb-sv-w)); }
+  .lb-detail { white-space: normal; overflow-wrap: anywhere; padding-left: 4px; }
+}
+@container lbmap (max-width: 1100px) {
+  .lb.big .lb-row { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
+  .lb.big .lb-row > .lb-server { width: min(100%, var(--lb-sv-w)); }
+  .lb.big .lb-detail { padding-left: 4px; }
+}
 
 /* 狭い幅: 上から下へ。あなた → 字下げした CoS → さらに字下げした作業セッション（木の形） */
 @container lbmap (max-width: 720px) {
@@ -554,8 +558,8 @@ main > .chiefs[hidden] { display: none; }
   .lb-branch { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
   .lb-chief { width: 100%; }
   .lb-servers { padding-left: calc(var(--lb-indent) - 16px); }
-  .lb-server { width: 100%; }
-  .lb.big { --lb-sv-h: 34px; }
+  .lb-server, .lb-row > .lb-server, .lb.big .lb-row > .lb-server { width: 100%; }
+  .lb-detail { padding-left: 16px; }
 }
 
 /* 送った指示の段階（送った → CoS が読んだ → 作業中 → 返事あり） */

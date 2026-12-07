@@ -9,8 +9,8 @@ const state = {
   items: [],
   counts: { ask: 0, review: 0, todo: 0, tell: 0 },
   staleAskDays: 3,
-  filter: load('cos-inbox-filter') || '',
-  kind: FILTER_KINDS.includes(load('cos-inbox-kind')) ? load('cos-inbox-kind') : '', // 種類の絞り込み（CoS の絞り込みとは独立。両方が効く）
+  filter: urlView().cos ?? (load('cos-inbox-filter') || ''), // URL（?cos=）が先、無ければ前に選んだもの
+  kind: (() => { const k = urlView().kind ?? load('cos-inbox-kind'); return FILTER_KINDS.includes(k) ? k : ''; })(), // 種類の絞り込み（CoS の絞り込みとは独立。両方が効く。URL は ?kind=）
   drafts: new Map(), // id → { choice, text, rejecting }（描き直しても書きかけを失わない）
   kept: new Set(), // この画面で開いて既読にした「読むだけ」（読んでいる最中に消さない）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
@@ -23,6 +23,32 @@ const state = {
   todosLoaded: false,
   today: '', // サーバーの今日（YYYY-MM-DD）
 };
+
+// 絞り込み（CoS・種類）は URL のクエリ（?cos=名前&kind=種類）にも持つ。切り替えるたびに履歴に積み、
+// ブラウザやマウスの戻る・進むボタンで前の絞り込みに戻る（popstate）。再読み込みしても同じ絞り込みで開く。
+function urlView() {
+  const q = new URLSearchParams(location.search);
+  return { cos: q.get('cos'), kind: q.get('kind') };
+}
+function viewUrl() {
+  const q = new URLSearchParams(location.search);
+  if (state.filter) q.set('cos', state.filter); else q.delete('cos');
+  if (state.kind) q.set('kind', state.kind); else q.delete('kind');
+  const s = q.toString();
+  return `${location.pathname}${s ? `?${s}` : ''}${location.hash}`;
+}
+function pushView() {
+  const u = viewUrl();
+  if (u !== `${location.pathname}${location.search}${location.hash}`) history.pushState(null, '', u);
+}
+window.addEventListener('popstate', () => {
+  const v = urlView();
+  state.filter = v.cos || '';
+  state.kind = FILTER_KINDS.includes(v.kind) ? v.kind : '';
+  save('cos-inbox-filter', state.filter);
+  save('cos-inbox-kind', state.kind);
+  render();
+});
 
 function load(key) {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -542,37 +568,31 @@ function workerKind(w) {
   if (w.state === 'running' && w.status === 'working') return 'work';
   return '';
 }
-function workerTitle(w) {
+// 状態の文（例「ターン終了・報告「完了」（27日前）・取り込み待ち 27日」）
+function workerStateText(w) {
   const days = staleDays(w);
-  return [`${w.id}${w.label && w.label !== w.id ? `「${w.label}」` : ''}`,
-    `${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}`,
-    w.title || null].filter(Boolean).join('\n');
+  return `${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}`;
 }
-// 詳細（縦の一覧）の1行
-function workerLine(w) {
-  const days = staleDays(w);
-  return h('li', { class: workerKind(w) },
-    h('b', { text: w.id }),
-    w.label && w.label !== w.id ? `「${w.label}」` : null,
-    h('span', { class: 'ws', text: ` ${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}` }),
-    w.title ? h('span', { class: 'wt', text: ` ${w.title}` }) : null);
+function workerTitle(w) {
+  return [`${w.id}${w.label && w.label !== w.id ? `「${w.label}」` : ''}`, workerStateText(w), w.title || null].filter(Boolean).join('\n');
 }
 function when(iso) {
   const d = new Date(iso);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
-const chiefOpen = () => { try { return new Set(JSON.parse(load('cos-inbox-ch-open') || '[]')); } catch { return new Set(); } };
 // CoS の構成図（chiefMap・paintChiefMap）と、ユーザーの片付けた数（youNode）は game.js
 
 function setKind(k) {
   state.kind = k;
   save('cos-inbox-kind', k);
+  pushView();
   render();
 }
 
 function setFilter(name) {
   state.filter = name;
   save('cos-inbox-filter', name);
+  pushView();
   render();
 }
 
@@ -1009,6 +1029,7 @@ function render() {
   syncFoldAll();
 }
 
+history.replaceState(null, '', viewUrl()); // 前に選んだ絞り込みで開いたときも URL に出す（再読み込み・戻るの起点）
 connect();
 refresh();
 setInterval(() => { if (state.items.length) render(); }, 60000); // 「3時間前」と赤の印を進める

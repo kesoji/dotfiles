@@ -1,25 +1,36 @@
 // CoS の状況を、ロードバランサーの構成図のような模式図で見せる。あなた → CoS（ロードバランサー）→ 作業セッション（後ろのサーバー）。
 // ノードは HTML、線はその上に重ねた SVG で、ノードの置かれた位置から引き直す（drawWires）。広い幅は左から右へ、狭い幅は上から下へ（style.css の @container lbmap）。
 // 線の状態: 作業中＝流れる破線、質問＝橙の点滅、完了＝青の実線、放置＝赤、待機＝薄い灰、見張りなしの CoS へ＝灰の点線。あなた → CoS の線に、あなたの番の件数。
-// 文字の詳細は、ホバー（title）と、図の下の「詳細」の開閉に残す。色・大きさ・動きは style.css の「ステータス画面」「構成図」の変数とクラスで差し替える。
-// app.js の関数（h・ago・when・chiefTag・workerKind・workerTitle・workerLine・staleDays・setFilter・chiefOpen・save・state・repliesOf・activeThread）を使う。
+// 作業セッションの詳細（ID・状態の文・題）は、その箱の右に同じ行で出す（workerDetail）。幅が足りないときは箱の下に折り返す（style.css の @container lbmap）。
+// 状態の色の凡例は図の下に1か所だけ。色・大きさ・動きは style.css の「ステータス画面」「構成図」の変数とクラスで差し替える。
+// app.js の関数（h・ago・when・chiefTag・workerKind・workerTitle・workerStateText・staleDays・setFilter・state・repliesOf・activeThread）を使う。
 'use strict';
 
 const KIND_STATUS_JA = { work: '作業中', wait: '質問・承認待ち', done: '完了（CoS の取り込み待ち）', stale: '完了のまま放置（取り込み待ち）', idle: '待機（ターン終了）' };
 const KIND_SHORT = { work: '作業中', wait: '質問', done: '完了', stale: '放置', idle: '待機' };
 const W_KINDS = ['work', 'wait', 'done', 'stale', 'idle'];
 
-// 作業セッション1本＝後ろのサーバー1台。状態の灯と、ラベル・状態。big（CoS を選んだとき）は題も出す
-function workerNode(w, big) {
+// 作業セッション1本＝後ろのサーバー1台。状態の灯と、ラベル・状態
+function workerNode(w) {
   const k = workerKind(w) || 'idle';
   const name = String(w.label || w.id);
   const days = staleDays(w);
-  return h('div', { class: `lb-node lb-server k-${k}`, role: 'listitem', title: `${KIND_STATUS_JA[k]}\n${workerTitle(w)}`, 'aria-label': `${name}: ${KIND_STATUS_JA[k]}` },
+  return h('div', { class: `lb-node lb-server k-${k}`, title: `${KIND_STATUS_JA[k]}\n${workerTitle(w)}`, 'aria-label': `${name}: ${KIND_STATUS_JA[k]}` },
     h('i', { class: 'led', 'aria-hidden': 'true' }),
     h('span', { class: 'sv-name', text: name }),
-    h('span', { class: 'sv-state', text: k === 'stale' && days ? `放置 ${days}日` : KIND_SHORT[k] }),
-    big && w.title ? h('span', { class: 'sv-title', text: w.title }) : null);
+    h('span', { class: 'sv-state', text: k === 'stale' && days ? `放置 ${days}日` : KIND_SHORT[k] }));
 }
+// 箱の右に出す詳細: ID（箱のラベルと違うときだけ）・状態の文・題。長いと1行で切る（全文は title）
+function workerDetail(w) {
+  const k = workerKind(w) || 'idle';
+  return h('span', { class: `lb-detail k-${k}`, title: workerTitle(w) },
+    w.label && w.label !== w.id ? h('b', { class: 'dt-id', text: w.id }) : null,
+    h('span', { class: 'dt-state', text: workerStateText(w) }),
+    w.title ? h('span', { class: 'dt-title', text: w.title }) : null);
+}
+// 状態の色の凡例（図の下に1か所）
+const lbLegend = () => h('p', { class: 'legend lb-legend', 'aria-label': '作業セッションの状態の色' },
+  W_KINDS.map((k) => h('span', { class: `member mini k-${k}` }, h('span', { class: 'av' }), h('span', { class: 'lg-t', text: KIND_STATUS_JA[k] }))));
 
 // 返事待ちの件数を玉（pip）で。多いほど色が強くなる（data-level）
 const PIP_MAX = 8;
@@ -45,33 +56,14 @@ function retroBar(r) {
     h('span', { class: 'stat-v', text: label }));
 }
 
-// CoS 1人の詳細（図の下に置く開閉）。CoS を選んでいるときは開いておく
-function chiefMore(c, wait, picked) {
-  const ws = c.workers || [];
-  const alive = Boolean(c.watch && c.watch.alive);
-  return h('details', { class: 'ch-more', open: picked || chiefOpen().has(c.name), ontoggle: (e) => {
-    const cur = chiefOpen();
-    if (e.target.open) cur.add(c.name); else cur.delete(c.name);
-    save('cos-inbox-ch-open', JSON.stringify([...cur]));
-    if (e.target.lbBtn) e.target.lbBtn.setAttribute('aria-expanded', String(e.target.open));
-  } },
-  h('summary', {}, '詳細 ', chiefTag(c.name)),
-  h('p', { class: 'legend' }, W_KINDS.map((k) => h('span', { class: `member mini k-${k}` }, h('span', { class: 'av' }), h('span', { class: 'lg-t', text: KIND_STATUS_JA[k] })))),
-  h('ul', { class: 'workers' }, ws.length ? ws.map(workerLine) : h('li', { class: 'ws', text: '作業セッションはありません' })),
-  h('p', { class: 'ws', text: [alive ? '見張り中' : '見張りなし', `未読の指示 ${c.unread || 0}`, `返事待ち ${wait}`, c.retro ? `振り返り ${when(c.retro.dueAt)}${c.retro.due ? '（期限超過）' : ''}` : null].filter(Boolean).join('・') }));
-}
-
-// CoS 1人＝ロードバランサー。見張り（脈）・名前（押すと絞り込み）・未読の指示・返事待ち・稼働数・振り返り・詳細の開閉
-function chiefNode(c, wait, more) {
+// CoS 1人＝ロードバランサー。見張り（脈）・名前（押すと絞り込み）・未読の指示・返事待ち・稼働数・振り返り
+function chiefNode(c, wait) {
   const picked = state.filter === c.name;
   const ws = c.workers || [];
   const alive = Boolean(c.watch && c.watch.alive);
   const n = (k) => ws.filter((w) => (workerKind(w) || 'idle') === k).length;
   const mix = ws.length ? `作業セッション ${ws.length} 本: ${W_KINDS.filter(n).map((k) => `${KIND_STATUS_JA[k]} ${n(k)}`).join('・')}` : '作業セッションはありません';
   const watchText = alive ? `見張り中${c.watch.since ? `（${ago(c.watch.since)}から）` : ''}。指示はすぐ届きます` : `見張りなし${c.watch && c.watch.lastAt ? `（最後は${ago(c.watch.lastAt)}）` : ''}。指示は、この CoS が次に cos watch を張ったときに届きます`;
-  const btn = h('button', { class: 'lb-more-btn', type: 'button', 'aria-expanded': String(more.open), title: '作業セッションの一覧を開く・閉じる（図の下）', text: '詳細',
-    onclick: () => { more.open = !more.open; if (more.open) more.scrollIntoView({ block: 'nearest' }); } });
-  more.lbBtn = btn;
   return h('div', { class: `lb-node lb-chief${picked ? ' picked' : ''}`, 'data-watch': alive ? 'on' : 'off', title: [`CoS ${c.name}`, watchText, mix, `あなたの返事待ち ${wait} 件`].join('\n') },
     h('div', { class: 'ch-head' },
       h('span', { class: `vital ${alive ? 'on' : 'off'}`, title: watchText }, h('i', { class: 'heart', 'aria-hidden': 'true' }), h('span', { class: 'vital-t', text: alive ? '見張り中' : '眠っている' })),
@@ -82,29 +74,30 @@ function chiefNode(c, wait, more) {
       h('span', { class: 'stat wait-stat', title: `あなたの返事待ち ${wait} 件（要返事・確認依頼・やること・作業セッションの質問）` },
         h('span', { class: 'stat-l', text: '返事待ち' }), pips(wait), h('b', { class: 'stat-v', text: String(wait) })),
       h('span', { class: 'stat', title: mix }, h('span', { class: 'stat-l', text: '稼働' }), h('span', { class: 'stat-v', text: ws.length ? `${n('work')} / ${ws.length}` : 'なし' })),
-      retroBar(c.retro),
-      btn));
+      retroBar(c.retro)));
 }
 
-// 図全体。返すのは [図, 詳細の並び]。線を引く組（from → to）は図の lbLinks に持たせ、drawWires が位置を測って引く
+// 図全体。返すのは [図, 凡例]（作業セッションがどこにも無ければ凡例は出さない）。線を引く組（from → to）は図の lbLinks に持たせ、drawWires が位置を測って引く
 let lbMap = null;
 function chiefMap(chiefs, waitOf) {
   const big = Boolean(state.filter);
   const waits = chiefs.map((c) => waitOf(c.name));
   const you = youNode(waits.reduce((a, b) => a + b, 0));
   const links = [];
-  const mores = [];
   const branches = chiefs.map((c, i) => {
     const wait = waits[i];
     const alive = Boolean(c.watch && c.watch.alive);
-    const more = chiefMore(c, wait, state.filter === c.name);
-    mores.push(more);
-    const node = chiefNode(c, wait, more);
+    const node = chiefNode(c, wait);
     links.push({ from: you, to: node, cls: `up ${alive ? 'up-on' : 'up-off'}`, z: 0,
       label: { text: String(wait), level: wait === 0 ? 'zero' : wait <= 3 ? 'low' : 'high', title: `${c.name}: あなたの番（返事待ち） ${wait} 件${alive ? '' : '・この CoS は見張りなし'}` } });
     const ws = c.workers || [];
     const servers = ws.length
-      ? ws.map((w) => { const el = workerNode(w, big); const k = workerKind(w) || 'idle'; links.push({ from: node, to: el, cls: `down k-${k}`, z: 1 + ['idle', 'done', 'stale', 'work', 'wait'].indexOf(k) }); return el; })
+      ? ws.map((w) => {
+        const el = workerNode(w);
+        const k = workerKind(w) || 'idle';
+        links.push({ from: node, to: el, cls: `down k-${k}`, z: 1 + ['idle', 'done', 'stale', 'work', 'wait'].indexOf(k) });
+        return h('div', { class: 'lb-row', role: 'listitem' }, el, workerDetail(w));
+      })
       : [h('div', { class: 'lb-node lb-server empty', role: 'listitem', title: 'この CoS には作業セッションがありません' }, h('span', { class: 'sv-name', text: '作業セッションなし' }))];
     if (!ws.length) links.push({ from: node, to: servers[0], cls: 'down empty', z: 0 });
     return h('div', { class: 'lb-branch' }, node, h('div', { class: 'lb-servers', role: 'list', 'aria-label': `${c.name} の作業セッション` }, servers));
@@ -116,7 +109,7 @@ function chiefMap(chiefs, waitOf) {
     wires, h('div', { class: 'lb-labels' }), you, h('div', { class: 'lb-tier' }, branches));
   map.lbLinks = links;
   lbMap = map;
-  return [map, h('div', { class: `lb-more${big ? ' big' : ''}` }, mores)];
+  return [map, chiefs.some((c) => (c.workers || []).length) ? lbLegend() : null].filter(Boolean);
 }
 
 // 線を引き直す。向き（--lb-dir: h／v）は CSS の @container で決まり、ここはそれを読むだけ。
