@@ -270,9 +270,6 @@ body.view main { display: block; max-width: 1100px; }
 /* CoS の状況と指示（全幅） */
 main > .chiefs { flex: 1 1 100%; }
 main > .chiefs[hidden] { display: none; }
-.chief-cards { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
-.chief-card { flex: 1 1 var(--card-min, 320px); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px 7px; min-width: 0; font-size: 13px; }
-.chief-card.picked { border-color: var(--accent); }
 .ch-head { display: flex; gap: 4px 10px; align-items: center; flex-wrap: wrap; }
 .ch-name { border: 0; background: none; padding: 0; cursor: pointer; font-size: 13.5px; }
 .ch-more { margin-top: 4px; }
@@ -303,13 +300,12 @@ main > .chiefs[hidden] { display: none; }
 .row > summary .t { order: 5; flex: 1 1 100%; min-width: 0; }
 .title a, .row > summary .t a { color: var(--accent); }
 
-/* CoS を1つ選んでいるときは、カードを全幅にし、作業セッションの詳細を開いて横に並べる */
-.chief-card.picked { flex-basis: 100%; }
-.chief-card.picked .workers {
+/* CoS を1つ選んでいるときは、図の下の詳細を開き、作業セッションを横に並べる */
+.lb-more.big .workers {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--worker-col-min, 360px), 1fr));
   gap: 6px 18px; padding-left: 0; list-style: none;
 }
-.chief-card.picked .workers > li { border-left: 3px solid var(--line); padding-left: 8px; margin: 0; }
+.lb-more.big .workers > li { border-left: 3px solid var(--line); padding-left: 8px; margin: 0; }
 
 /* スレッド（1つの指示から続く項目のまとまり。app.js の threadCard）: 見出し＝元の指示、小さい行＝前の読むだけ・済んだ項目、カード＝手が要る項目 */
 .thread { background: var(--card); border: 1px solid var(--line); border-radius: 8px; min-width: 0; overflow: hidden; }
@@ -384,7 +380,7 @@ main > .chiefs[hidden] { display: none; }
 }
 .tf-add-hint { color: var(--sub); font-size: 12.5px; margin: 4px 0 8px; }
 
-/* ───── ステータス画面（game.js）: CoS ごとの見張り・パーティ・返事待ち・振り返り、ユーザーの今日のクリア・連続日数、送った指示の段階 ─────
+/* ───── ステータス画面（game.js）: CoS ごとの見張り・作業セッションの状態・返事待ち・振り返り、ユーザーの今日のクリア・連続日数、送った指示の段階 ─────
    色・大きさ・動きはこの変数で差し替える。動き（脈・光）は prefers-reduced-motion: no-preference のときだけ */
 :root {
   --st-alive: var(--ok);          /* 見張り中の心臓 */
@@ -402,13 +398,10 @@ main > .chiefs[hidden] { display: none; }
   --st-track: var(--code);        /* バー・段の地 */
   --st-star: #e0a800;             /* 今日のクリア */
   --st-flame: #e8590c;            /* 連続日数 */
-  --st-avatar: 26px;              /* メンバーの丸の大きさ */
   --st-pip-size: 9px;
   --st-bar-w: 92px;
   --st-step-w: 14px;              /* 指示の段1つの幅 */
 }
-.chief-card.status { padding: 8px 12px 8px; }
-.chief-card.status .ch-head { gap: 6px 10px; }
 .vital { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--sub); }
 .vital .heart { position: relative; width: 10px; height: 10px; border-radius: 50%; background: var(--st-sleep); flex: none; }
 .vital.on { color: var(--st-alive); font-weight: 600; }
@@ -416,35 +409,21 @@ main > .chiefs[hidden] { display: none; }
 .vital.off .heart { background: transparent; border: 2px solid var(--st-sleep); }
 .vital.off { padding-right: 4px; }
 .vital.off .heart::after { content: "z"; position: absolute; left: 10px; top: -8px; font: italic 600 10px/1 ui-sans-serif, system-ui, sans-serif; color: var(--st-sleep); }
-.chief-card.status[data-watch="off"] { border-style: dashed; }
 .mail { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 10px; padding: 0 7px; }
 .mail i { width: 11px; height: 8px; border: 1.5px solid currentColor; border-radius: 1px; position: relative; overflow: hidden; }
 .mail i::after { content: ""; position: absolute; left: -1px; right: -1px; top: -5px; height: 8px; border: 1.5px solid currentColor; transform: scaleX(.75) rotate(45deg); transform-origin: center; border-radius: 1px; }
-.stats { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; margin-top: 6px; }
 .stat { display: inline-flex; align-items: center; gap: 6px; min-width: 0; cursor: default; }
 .stat-l { font-size: 11px; color: var(--sub); letter-spacing: .04em; white-space: nowrap; }
 .stat-v { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .stat-v.none { color: var(--sub); }
-.members { display: inline-flex; flex-wrap: wrap; gap: 4px 9px; padding-top: 4px; }
+/* 詳細の凡例（状態の色の丸） */
 .member { position: relative; display: inline-flex; align-items: center; }
-.member .av {
-  width: var(--st-avatar); height: var(--st-avatar); border-radius: 50%; display: inline-grid; place-items: center;
-  font: 600 10.5px/1 ui-sans-serif, system-ui, sans-serif; letter-spacing: -.02em; overflow: hidden; text-transform: uppercase;
-  color: #fff; background: var(--st-idle); border: 2px solid var(--card);
-}
+.member .av { display: inline-block; border-radius: 50%; background: var(--st-idle); }
 .member.k-work .av { background: var(--st-work); }
 .member.k-wait .av { background: var(--st-wait); }
 .member.k-done .av { background: var(--st-done); }
 .member.k-stale .av { background: var(--st-stale); }
 .member.k-idle .av { background: color-mix(in srgb, var(--st-idle) 70%, var(--card)); }
-.mbadge {
-  position: absolute; right: -5px; top: -5px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px;
-  font: 700 9.5px/15px ui-sans-serif, system-ui, sans-serif; text-align: center; color: #fff; border: 1.5px solid var(--card);
-  background: var(--st-idle);
-}
-.member.k-wait .mbadge { background: var(--st-wait); }
-.member.k-done .mbadge { background: var(--st-done); }
-.member.k-stale .mbadge { background: var(--st-stale); }
 .member.mini .av { width: 10px; height: 10px; border: 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 4px 0; font-size: 11.5px; color: var(--sub); }
 .legend .member { gap: 4px; }
@@ -461,7 +440,6 @@ main > .chiefs[hidden] { display: none; }
 .retro-stat[data-level="over"] .stat-v { color: var(--st-bar-over); font-weight: 600; }
 
 /* ユーザー側 */
-.player { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0 0 8px; padding: 6px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
 .pl-name { font-weight: 650; }
 .clear, .streak { display: inline-flex; align-items: center; gap: 5px; }
 .clear b, .streak b { font-size: 15px; font-variant-numeric: tabular-nums; }
@@ -473,6 +451,112 @@ main > .chiefs[hidden] { display: none; }
 .week i { width: 6px; height: var(--h); border-radius: 2px; background: color-mix(in srgb, var(--st-star) 60%, var(--card)); }
 .week i.today { background: var(--st-star); }
 .week i.none { background: var(--st-track); }
+
+/* ───── 構成図（game.js の chiefMap）: あなた → CoS（ロードバランサー）→ 作業セッション（後ろのサーバー） ─────
+   ノードは HTML、線は .lb-wires（SVG）。向きは #chief-map の幅で決まる（広い＝左から右、720px 以下＝上から下）。
+   色・大きさ・線・動きはこの変数で差し替える。線の動き（流れ・点滅）は prefers-reduced-motion: no-preference のときだけ */
+:root {
+  --lb-you-w: 168px;              /* あなたのノードの幅（横向き） */
+  --lb-chief-w: 248px;            /* CoS のノードの幅 */
+  --lb-sv-w: 300px;               /* 作業セッションのノードの最大幅 */
+  --lb-sv-h: 26px;                /* 作業セッションのノードの高さ */
+  --lb-gap-you: 92px;             /* あなた ↔ CoS の間（線のラベルが入る） */
+  --lb-gap-sv: 56px;              /* CoS ↔ 作業セッションの間 */
+  --lb-row-gap: 16px;             /* CoS の枝と枝の間 */
+  --lb-indent: 56px;              /* 縦向きの字下げ */
+  --lb-wire: var(--line);         /* 待機の線 */
+  --lb-wire-on: var(--accent);    /* 見張り中の CoS への線 */
+  --lb-wire-off: var(--st-sleep); /* 見張りなしの CoS への線（点線） */
+  --lb-wire-w: 2px;
+  --lb-flow-dash: 6 5;            /* 作業中の線の破線（線の長さ・すき間。合計を lb-flow の動く量と揃える） */
+  --lb-flow-speed: 1.1s;
+  --lb-blink-speed: 1.2s;
+}
+.lb-wrap { container: lbmap / inline-size; }
+.lb {
+  --lb-dir: h; --lb-trunk: 18px;
+  position: relative; display: grid; grid-template-columns: var(--lb-you-w) minmax(0, 1fr); column-gap: var(--lb-gap-you);
+  align-items: center; padding: 8px 2px 10px; font-size: 13px;
+}
+.lb-wires { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 0; }
+.lb-labels { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.lb-node { position: relative; z-index: 1; background: var(--card); border: 1px solid var(--line); min-width: 0; }
+.lb-tier { display: grid; gap: var(--lb-row-gap); min-width: 0; }
+.lb-branch { display: grid; grid-template-columns: var(--lb-chief-w) minmax(0, 1fr); column-gap: var(--lb-gap-sv); align-items: center; min-width: 0; }
+.lb-servers { display: grid; gap: 5px; justify-items: start; min-width: 0; }
+
+/* あなた */
+.lb-you { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 8px 12px; border-radius: 10px; border-width: 1.5px; border-color: var(--ink); }
+.pl-name { font-weight: 650; }
+.you-turn b { font-size: 15px; font-variant-numeric: tabular-nums; color: var(--st-pip); }
+.you-turn.zero { color: var(--sub); }
+.you-turn.zero b { color: var(--ok); }
+
+/* CoS（ロードバランサー） */
+.lb-chief { width: var(--lb-chief-w); max-width: 100%; padding: 7px 10px 8px; border-radius: 10px; border: 1.5px solid var(--lb-wire-on); font-size: 12.5px; }
+.lb-chief .ch-head { gap: 4px 8px; }
+.lb-chief.picked { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+.lb-chief[data-watch="off"] { border-style: dashed; border-color: var(--lb-wire-off); background: color-mix(in srgb, var(--lb-wire-off) 9%, var(--card)); color: var(--sub); }
+.lb-chief[data-watch="off"] .tag { filter: grayscale(1); }
+.lb-stats { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-top: 5px; }
+.lb-stats .retro-stat .bar { width: 64px; }
+.lb-more-btn { margin-left: auto; border: 1px solid var(--line); background: none; border-radius: 999px; padding: 0 8px; font-size: 11.5px; color: var(--sub); cursor: pointer; }
+.lb-more-btn[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+.lb-more:empty { display: none; }
+.lb-more { display: grid; gap: 2px; margin-top: 2px; font-size: 13px; }
+
+/* 作業セッション（後ろのサーバー）。--k が状態の色 */
+.lb-server { --k: var(--st-idle); display: flex; align-items: center; gap: 6px; width: min(100%, var(--lb-sv-w)); min-height: var(--lb-sv-h); padding: 1px 8px; border-radius: 5px; font-size: 12px; line-height: 1.4; cursor: default; }
+.lb-server .led { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
+.lb-server .sv-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-server .sv-state { flex: none; color: var(--k); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.lb-server .sv-title { flex: 1 1 100%; color: var(--sub); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-server.k-work { --k: var(--st-work); }
+.lb-server.k-wait { --k: var(--st-wait); border-color: color-mix(in srgb, var(--st-wait) 60%, var(--line)); }
+.lb-server.k-done { --k: var(--st-done); border-color: color-mix(in srgb, var(--st-done) 45%, var(--line)); }
+.lb-server.k-stale { --k: var(--st-stale); border-color: color-mix(in srgb, var(--st-stale) 50%, var(--line)); }
+.lb-server.k-idle { color: var(--sub); }
+.lb-server.k-idle .led { background: transparent; border: 1.5px solid var(--k); }
+.lb-server.empty { border-style: dashed; color: var(--sub); background: none; }
+.lb-server.empty .sv-name { font-weight: 400; }
+
+/* 線 */
+.wire { fill: none; stroke: var(--lb-wire); stroke-width: var(--lb-wire-w); stroke-linecap: round; }
+.wire.up-on { stroke: var(--lb-wire-on); }
+.wire.up-off { stroke: var(--lb-wire-off); stroke-dasharray: 1 8; opacity: .8; }
+.wire.k-work { stroke: var(--st-work); stroke-dasharray: var(--lb-flow-dash); stroke-linecap: butt; }
+.wire.k-wait { stroke: var(--st-wait); stroke-width: calc(var(--lb-wire-w) + .5px); }
+.wire.k-done { stroke: var(--st-done); }
+.wire.k-stale { stroke: var(--st-stale); }
+.wire.k-idle { stroke: var(--lb-wire); }
+.wire.empty { stroke: var(--lb-wire); stroke-dasharray: 1 8; }
+.lb-label {
+  position: absolute; transform: translate(-50%, -50%); pointer-events: auto; cursor: default;
+  min-width: 22px; padding: 0 6px; border-radius: 10px; text-align: center;
+  font: 700 11px/17px ui-sans-serif, system-ui, sans-serif; font-variant-numeric: tabular-nums;
+  background: var(--card); color: var(--st-pip); border: 1.5px solid var(--st-pip);
+}
+.lb-label[data-level="zero"] { color: var(--sub); border-color: var(--line); }
+.lb-label[data-level="high"] { color: #fff; background: var(--st-pip-high); border-color: var(--st-pip-high); }
+
+/* CoS を選んだとき: その枝を大きく */
+.lb.big { --lb-chief-w: 300px; --lb-sv-w: 520px; --lb-sv-h: 40px; --lb-gap-sv: 72px; font-size: 14px; }
+.lb.big .lb-chief { font-size: 13.5px; padding: 10px 14px; }
+.lb.big .lb-server { flex-wrap: wrap; padding: 4px 10px; font-size: 13px; column-gap: 8px; row-gap: 0; }
+.lb.big .lb-server .led { width: 10px; height: 10px; }
+.lb.big .lb-servers { gap: 8px; }
+
+/* 狭い幅: 上から下へ。あなた → 字下げした CoS → さらに字下げした作業セッション（木の形） */
+@container lbmap (max-width: 720px) {
+  .lb { --lb-dir: v; grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
+  .lb-you { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 14px; justify-self: stretch; }
+  .lb-tier { padding-left: var(--lb-indent); }
+  .lb-branch { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+  .lb-chief { width: 100%; }
+  .lb-servers { padding-left: calc(var(--lb-indent) - 16px); }
+  .lb-server { width: 100%; }
+  .lb.big { --lb-sv-h: 34px; }
+}
 
 /* 送った指示の段階（送った → CoS が読んだ → 作業中 → 返事あり） */
 .steps { display: inline-flex; gap: 2px; align-items: center; align-self: center; }
@@ -531,19 +615,18 @@ main > .chiefs[hidden] { display: none; }
   .tf-row > .tag { grid-column: 4; }
 }
 
-/* 狭い画面: 統計は縦に積み、バーを伸ばす */
+/* 狭い画面: 送った指示の段は行の終わりへ */
 @media (max-width: 520px) {
-  .stats { flex-direction: column; align-items: stretch; gap: 6px; }
-  .stat { justify-content: flex-start; }
-  .stat-l { width: 4.5em; }
-  .retro-stat .bar { flex: 1; width: auto; }
   .steps { order: 6; }
 }
 
-/* 動き: 見張り中の心臓が脈打つ・作業中のメンバーの輪が光る・クリアが増えたら星が跳ねる（減らす設定では動かさない） */
+/* 動き: 見張り中の心臓が脈打つ・作業中の灯が光る・クリアが増えたら星が跳ねる（減らす設定では動かさない） */
 @media (prefers-reduced-motion: no-preference) {
   .vital.on .heart::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--st-alive); animation: st-pulse 2.4s ease-out infinite; }
-  .member.k-work .av { animation: st-glow 3s ease-in-out infinite; }
+  .lb-server.k-work .led { animation: st-glow 3s ease-in-out infinite; }
+  .wire.k-work { animation: lb-flow var(--lb-flow-speed) linear infinite; }
+  .wire.k-wait { animation: lb-blink var(--lb-blink-speed) ease-in-out infinite; }
+  .lb-server.k-wait .led { animation: lb-blink var(--lb-blink-speed) ease-in-out infinite; }
   .clear.bump .star { animation: st-bump .8s cubic-bezier(.3, 1.6, .5, 1); }
   .bar > i { transition: width .4s ease-out; }
   .tf-talk .talk { transition: opacity .12s; }
@@ -551,3 +634,5 @@ main > .chiefs[hidden] { display: none; }
 @keyframes st-pulse { 0% { transform: scale(1); opacity: .55; } 70%, 100% { transform: scale(2.4); opacity: 0; } }
 @keyframes st-glow { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--st-work) 0%, transparent); } 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-work) 35%, transparent); } }
 @keyframes st-bump { 0% { transform: scale(1); } 40% { transform: scale(1.6) rotate(20deg); } 100% { transform: scale(1); } }
+@keyframes lb-flow { from { stroke-dashoffset: 11; } to { stroke-dashoffset: 0; } }
+@keyframes lb-blink { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }

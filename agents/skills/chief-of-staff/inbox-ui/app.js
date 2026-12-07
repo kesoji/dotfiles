@@ -562,7 +562,7 @@ function when(iso) {
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 const chiefOpen = () => { try { return new Set(JSON.parse(load('cos-inbox-ch-open') || '[]')); } catch { return new Set(); } };
-// CoS のカード（chiefCard）と、ユーザーの片付けた数（playerCard）は game.js
+// CoS の構成図（chiefMap・paintChiefMap）と、ユーザーの片付けた数（youNode）は game.js
 
 function setKind(k) {
   state.kind = k;
@@ -924,8 +924,7 @@ function render() {
   // CoS の状況と、指示の入力欄・送った指示
   const cards = state.chiefs.filter((c) => !state.filter || c.name === state.filter);
   const waitOf = (name) => open.filter((x) => WAIT_KINDS.includes(x.kind) && x.chief.name === name).length + wqN(name);
-  $('chief-cards').replaceChildren(...cards.map((x) => chiefCard(x, waitOf(x.name))));
-  $('player-slot').replaceChildren(playerCard());
+  paintChiefMap($('chief-map'), cards, waitOf);
   if (!$('compose-slot').firstChild) $('compose-slot').append(compose.form, ...compose.extra);
   compose.update();
   const msgsAll = all.filter((x) => x.kind === 'message' && seen(x)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
