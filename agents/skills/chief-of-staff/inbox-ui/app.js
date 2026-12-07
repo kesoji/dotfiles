@@ -223,10 +223,12 @@ function whoBlock(item) {
 // 要返事・確認依頼・やること・作業セッションの質問のカードは、最初は閉じて出す（頭の行と題だけ）。題か頭の行を押すと開き、もう一度で閉じる。
 // details/summary なのでキーボード（Tab で移って Enter・Space）でも開け閉めできる。開いたものは state.openCards に覚え、描き直し・再読み込みでも閉じ直さない。
 function saveOpenCards() { save('cos-inbox-open-cards', JSON.stringify([...state.openCards])); }
+// key が null（構成図のポップアップの中のカード）は、最初から開いて出し、開閉は覚えない。
 function foldCard(key, head, ...rest) {
-  const d = h('details', { class: 'cfold', open: state.openCards.has(key) },
+  const d = h('details', { class: 'cfold', open: key === null || state.openCards.has(key) },
     h('summary', { class: 'chead', title: '押すと開く・閉じる' }, ...head),
     h('div', { class: 'cbody' }, ...rest));
+  if (key === null) return d;
   d.dataset.key = key;
   d.addEventListener('toggle', () => {
     if (d.open === state.openCards.has(key)) return;
@@ -321,7 +323,7 @@ function draftOf(id) {
   return state.drafts.get(id);
 }
 
-function askCard(item) {
+function askCard(item, inPop = false) {
   const d = draftOf(item.id);
   const opts = item.options || [];
   const send = h('button', { class: 'btn primary', type: 'submit', text: '返す', title: `Enter か ${MOD_ENTER} でも返せる` });
@@ -347,10 +349,10 @@ function askCard(item) {
     o.detail ? h('span', { class: 'detail', text: o.detail }) : null))) : null,
   h('div', { class: 'reply' }, text, send, h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' })));
   sync();
-  return h('article', { class: 'card', id: `item-${item.id}` }, foldCard(item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), form));
+  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), form));
 }
 
-function reviewCard(item) {
+function reviewCard(item, inPop = false) {
   // 一言は承認でも差し戻しでも書ける（承認は任意・差し戻しは必須）。Enter は承認と差し戻しのどちらか決められないので送らない。
   const d = draftOf(item.id);
   const reply = h('div', { class: 'reply' });
@@ -361,11 +363,11 @@ function reviewCard(item) {
     reply.replaceChildren(ta, approve, reject, h('span', { class: 'key-hint', text: 'Shift+Enter で改行・送るのはボタン' }));
   };
   draw();
-  return h('article', { class: 'card', id: `item-${item.id}` }, foldCard(item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
+  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
 }
 
 // やること: 「やった」（一言は任意）と「できない…」（コメント必須）。押すまで受け箱に残る。
-function todoCard(item) {
+function todoCard(item, inPop = false) {
   const d = draftOf(item.id);
   const reply = h('div', { class: 'reply' });
   const draw = () => {
@@ -383,7 +385,7 @@ function todoCard(item) {
       h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' }));
   };
   draw();
-  return h('article', { class: 'card', id: `item-${item.id}` }, foldCard(item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
+  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
 }
 
 const CHOICE_JA = { review: { approve: '承認', reject: '差し戻し' }, todo: { done: 'やった', cannot: 'できない' } };
@@ -398,7 +400,7 @@ function answerSummary(item) {
 // 1行の項目（読むだけ・済んだもの）。開くと本文。読むだけは開いたら既読にする。
 // compact はスレッドの中の小さい行（CoS の名前と元の指示は見出しにあるので出さず、種類を出す）。
 function row(item, compact = false) {
-  const el = h('details', { class: compact ? 'row compact' : 'row' },
+  const el = h('details', { class: compact ? 'row compact' : 'row', id: `item-${item.id}` },
     h('summary', {},
       compact ? h('span', { class: 'who', text: `${KIND_JA[item.kind] || item.kind}${item.worker ? ` / ${item.worker}` : ''}` }) : whoBlock(item),
       h('span', { class: 't' }, refLinks(item.title, item.repo)),
@@ -423,7 +425,7 @@ const CARD_OF = { ask: askCard, review: reviewCard, todo: todoCard };
 // 要返事の列にカードで出す。答えは、その CoS 宛ての指示（POST /api/messages の worker 付き）として送り、CoS が cos send で作業セッションに渡す。
 // 送った答えは、カードの中に指示と同じ印（送った（CoS は未読）→ CoS が読んだ）で並べる。
 const msgState = (m) => (m.status === 'open' ? '送った（CoS は未読）' : m.status === 'read' ? `CoS が読んだ（${ago(m.readAt || m.createdAt)}）` : '取り下げ');
-function wqCard(q) {
+function wqCard(q, inPop = false) {
   const d = draftOf(q.id);
   const w = q.worker;
   const send = h('button', { class: 'btn primary', type: 'submit', text: 'CoS に送る', title: `Enter か ${MOD_ENTER} でも送れる` });
@@ -455,7 +457,7 @@ function wqCard(q) {
   pics.attach(text, form);
   sync();
   const body = q.question ? bodyBlock({ id: q.id, body: q.question, repo: null }) : h('p', { class: 'body plain', text: '（報告書に質問の節が見つかりません。作業セッションのペインか報告書を見てください）' });
-  return h('article', { class: 'card wq', id: `item-${q.id}` }, foldCard(q.id, [
+  return h('article', { class: 'card wq', id: inPop ? null : `item-${q.id}` }, foldCard(inPop ? null : q.id, [
     h('div', { class: 'meta' },
       h('span', { class: 'wq-mark', text: '作業セッションの質問' }),
       h('span', { class: 'who' }, chiefTag(q.chief.name), ` / ${w.id}${w.label && w.label !== w.id ? `「${w.label}」` : ''}`),
@@ -765,11 +767,18 @@ async function todoAct(r, done, box) {
     refresh();
   }
 }
+// 項目の id → 列の要素（カードか1行。ポップアップの中のカードには id が無いので当たらない）
+const jumpTarget = (id) => document.getElementById(`item-${id}`);
 function jumpToItem(id) {
-  const el = document.getElementById(`item-${id}`);
-  if (!el) return;
+  const el = jumpTarget(id);
+  if (!el) return showError('その項目は、いまの列に出ていません');
   const fold = el.querySelector('details.cfold');
-  if (fold && !fold.open) fold.open = true; // TODO の行から飛んだら、その「やること」を開く（toggle で覚える）
+  if (fold && !fold.open) fold.open = true; // TODO の行・構成図のポップアップから飛んだら、そのカードを開く（toggle で覚える）
+  if (el.matches('details.row')) { // 1行の項目（読むだけ）は開く。スレッドの「前の項目」に畳まれていれば、それも開く
+    const prev = el.closest('details.thread-prev');
+    if (prev && !prev.open) prev.open = true;
+    el.open = true;
+  }
   el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1800);
@@ -780,7 +789,7 @@ function todoRow(r) {
   const note = dueNote(t);
   const due = t.state === 'unreadable' ? h('span', { class: 'tf-due', text: '期日が読めない', title: '頭の太字が期日でも「いつでも」でもない行です。TODO ファイルを手で直すと期日で並びます（この行の文字は変えません）' })
     : h('span', { class: 'tf-due', title: t.dueKind ? DUE_KIND_JA[t.dueKind] : '' }, h('span', { class: 'tf-due-text', text: t.dueText || 'いつでも' }), !t.done && note && note !== t.dueText ? h('b', { text: note }) : null);
-  const linked = (t.items || []).filter((id) => document.getElementById(`item-${id}`) || state.items.some((x) => x.id === id && x.status === 'open'));
+  const linked = (t.items || []).filter((id) => document.getElementById(`item-${id}`)?.classList.contains('card') || state.items.some((x) => x.id === id && x.status === 'open')); // 済んだものの1行（row）にも id があるので、カードだけ
   const talks = (t.talks || []).filter((id) => state.items.some((x) => x.id === id));
   // この行について CoS と話す（指示の入力欄へ。宛先と行の文面が入る）。話した指示があれば吹き出しと件数（押すと最新のスレッドか指示へ）
   const talk = h('span', { class: 'tf-talk' },
@@ -1027,6 +1036,7 @@ function render() {
   if (state.openCards.size !== before) saveOpenCards();
   if (!foldAllBtn.isConnected) $('conn').before(foldAllBtn);
   syncFoldAll();
+  syncWorkerPop(); // 構成図のポップアップが開いていれば、中身を今の項目に合わせる（wpop.js）
 }
 
 history.replaceState(null, '', viewUrl()); // 前に選んだ絞り込みで開いたときも URL に出す（再読み込み・戻るの起点）

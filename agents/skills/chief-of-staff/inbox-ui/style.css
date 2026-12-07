@@ -663,3 +663,70 @@ main > .chiefs[hidden] { display: none; }
 @keyframes lb-flow { from { stroke-dashoffset: 11; } to { stroke-dashoffset: 0; } }
 @keyframes ag-spin { to { transform: rotate(1turn); } }
 @keyframes lb-blink { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+
+/* ───── 構成図の作業セッションのポップアップ（wpop.js） ─────
+   箱と右の詳細の1行（.lb-row）がボタン。押すと #wpop（popover）が開く。広い幅は押した行の下に（anchor positioning。入らなければ上へ）、
+   狭い幅（640px 以下）は画面下からのシート。anchor positioning が使えないブラウザでは popover の既定どおり画面の真ん中に出る */
+:root {
+  --wp-w: 560px;          /* ポップアップの幅（広い幅） */
+  --wp-max-h: min(72vh, 680px);
+  --wp-sheet-max-h: 85vh; /* 狭い幅のシートの高さの上限 */
+}
+.lb-li { width: 100%; min-width: 0; }
+button.lb-row { font: inherit; color: inherit; text-align: left; background: none; border: 0; padding: 2px; margin: -2px; border-radius: 7px; cursor: pointer; }
+button.lb-row .lb-server { cursor: inherit; }
+button.lb-row:hover .lb-server, button.lb-row.wp-src .lb-server { border-color: var(--accent); }
+button.lb-row:hover .lb-detail .dt-title { text-decoration: underline; text-underline-offset: 2px; }
+button.lb-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transparent); anchor-name: --wpop; }
+
+.wpop {
+  width: min(var(--wp-w), calc(100vw - 24px)); max-height: var(--wp-max-h); overflow: auto; overscroll-behavior: contain;
+  padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .22), 0 2px 6px rgba(0, 0, 0, .12);
+}
+.wpop::backdrop { background: transparent; }
+@supports (anchor-name: --a) {
+  .wpop { position-anchor: --wpop; inset: auto; margin: 6px 0; position-area: block-end span-inline-end; position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }
+}
+.wp-head { position: sticky; top: 0; z-index: 1; display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px 8px 14px; background: var(--card); border-bottom: 1px solid var(--line); }
+.wp-titles { flex: 1 1 auto; min-width: 0; }
+.wp-who { margin: 0; font-size: 12px; color: var(--sub); }
+.wp-who b { color: var(--ink); font-weight: 600; }
+.wp-title { margin: 2px 0 0; font-size: 14.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.wp-state { --k: var(--st-idle); margin: 3px 0 0; font-size: 12px; color: var(--sub); display: flex; align-items: center; gap: 6px; }
+.wp-state .led { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
+.wp-state.k-work { --k: var(--st-work); } .wp-state.k-wait { --k: var(--st-wait); } .wp-state.k-done { --k: var(--st-done); } .wp-state.k-stale { --k: var(--st-stale); }
+.wp-state.k-idle .led { background: transparent; border: 1.5px solid var(--k); }
+.wp-x { flex: none; width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 50%; background: var(--card); color: var(--sub); font-size: 16px; line-height: 1; cursor: pointer; }
+.wp-x:hover { color: var(--ink); border-color: var(--ink); }
+.wp-sent { margin: 10px 12px 0; padding: 6px 10px; border-radius: 6px; font-size: 13px; color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); display: grid; gap: 2px; }
+.wp-sent[hidden] { display: none; }
+.wp-list { display: grid; gap: 10px; padding: 10px 12px; }
+.wp-list[hidden] { display: none; }
+.wp-list .card .meta .wp-jump { margin-left: auto; }
+.wp-foot { padding: 0 14px 12px; font-size: 13px; }
+.wp-foot:empty { display: none; }
+.wp-none { margin: 12px 0 4px; font-weight: 600; }
+.wp-l { color: var(--sub); margin: 4px 0 0; }
+.wp-tells { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; }
+.wp-tells .jump { white-space: normal; text-align: left; }
+.row.flash, .card.flash { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .card.flash, .row.flash, .thread.flash { animation: wp-flash 1.8s ease-out; }
+  .wpop:popover-open { animation: wp-in .14s ease-out; }
+}
+@keyframes wp-flash { 0%, 35% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 28%, transparent); } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes wp-in { from { opacity: 0; transform: translateY(-4px); } }
+
+/* 狭い幅: 画面下からのシート（anchor は使わない） */
+@media (max-width: 640px) {
+  .wpop, .wpop:popover-open {
+    position: fixed; inset: auto 0 0 0; margin: 0; width: 100%; max-width: none; max-height: var(--wp-sheet-max-h);
+    border-radius: 14px 14px 0 0; border-bottom: 0; padding-bottom: env(safe-area-inset-bottom);
+    position-area: none;
+  }
+  .wpop::backdrop { background: rgba(0, 0, 0, .35); }
+  @media (prefers-reduced-motion: no-preference) { .wpop:popover-open { animation: wp-up .18s ease-out; } }
+}
+@keyframes wp-up { from { transform: translateY(24px); opacity: .6; } }

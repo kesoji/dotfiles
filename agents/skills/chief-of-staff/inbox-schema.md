@@ -225,7 +225,7 @@ CoS の受け箱の項目の形は、このファイルだけに書く。形を�
 
 ## 画面を作り直すとき
 
-画面は `inbox-ui/`（`index.html`・`style.css`・`app.js`・`md.js`・`thread.js`＝スレッドの組み立て、`wq.js`＝作業セッションの質問のカード、報告書の表示の `view.html`・`view.js`、PWA の `manifest.webmanifest`・`icon.svg`・`icon-192.png`・`icon-512.png`。ビルド不要）。上の API だけを使っている。
+画面は `inbox-ui/`（`index.html`・`style.css`・`app.js`・`md.js`・`thread.js`＝スレッドの組み立て、`wq.js`＝作業セッションの質問のカード、`game.js`＝CoS の構成図、`wpop.js`＝構成図の作業セッションを押したときのポップアップ（その作業セッションの `worker` の項目を列と同じカードで出す）、`paste.js`＝画像の貼り付け、報告書の表示の `view.html`・`view.js`、PWA の `manifest.webmanifest`・`icon.svg`・`icon-192.png`・`icon-512.png`。ビルド不要）。上の API だけを使っている。
 
 - GitHub へのリンクは画面（`md.js` の `inline`）が作る。題・本文・報告書の表示（`view.html?src=…&repo=owner/name`）で同じ決まり:
   - 項目に `repo` があるときだけ: `PR #123`・`PR#123` → `/pull/123`、`#123`・`Issue #123` → `/issues/123`（PR なら GitHub が転送する）、コミットの SHA（7〜40 桁の16進で、数字と a-f の両方を含むもの）→ `/commit/<sha>`。

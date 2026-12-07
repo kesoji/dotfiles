@@ -10,12 +10,12 @@ const KIND_STATUS_JA = { work: '作業中', wait: '質問・承認待ち', done:
 const KIND_SHORT = { work: '作業中', wait: '質問', done: '完了', stale: '放置', idle: '待機' };
 const W_KINDS = ['work', 'wait', 'done', 'stale', 'idle'];
 
-// 作業セッション1本＝後ろのサーバー1台。状態の灯と、ラベル・状態
+// 作業セッション1本＝後ろのサーバー1台。状態の灯と、ラベル・状態（ボタンの中に入るので span）
 function workerNode(w) {
   const k = workerKind(w) || 'idle';
   const name = String(w.label || w.id);
   const days = staleDays(w);
-  return h('div', { class: `lb-node lb-server k-${k}`, title: `${KIND_STATUS_JA[k]}\n${workerTitle(w)}`, 'aria-label': `${name}: ${KIND_STATUS_JA[k]}` },
+  return h('span', { class: `lb-node lb-server k-${k}`, title: `${KIND_STATUS_JA[k]}\n${workerTitle(w)}` },
     h('i', { class: 'led', 'aria-hidden': 'true' }),
     h('span', { class: 'sv-name', text: name }),
     h('span', { class: 'sv-state', text: k === 'stale' && days ? `放置 ${days}日` : KIND_SHORT[k] }));
@@ -146,7 +146,13 @@ function chiefMap(chiefs, waitOf) {
         const el = workerNode(w);
         const k = workerKind(w) || 'idle';
         links.push({ from: node, to: el, cls: `down k-${k}`, z: 1 + ['idle', 'done', 'stale', 'work', 'wait'].indexOf(k) });
-        return h('div', { class: 'lb-row', role: 'listitem' }, el, workerDetail(w));
+        // 箱と右の詳細の1行が1つのボタン。押すと（Enter・Space でも）その作業セッションの項目をポップアップで出す（wpop.js）
+        const btn = h('button', {
+          class: 'lb-row', type: 'button', 'data-wkey': wpopKey(c, w), 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'aria-controls': 'wpop',
+          'aria-label': `${w.label || w.id}: ${KIND_STATUS_JA[k]}・${workerStateText(w)}${w.title ? `・${w.title}` : ''}。押すと確認・返事`,
+          onclick: () => wpop.toggle(btn, c, w),
+        }, el, workerDetail(w));
+        return h('div', { class: 'lb-li', role: 'listitem' }, btn);
       })
       : [h('div', { class: 'lb-node lb-server empty', role: 'listitem', title: 'この CoS には作業セッションがありません' }, h('span', { class: 'sv-name', text: '作業セッションなし' }))];
     if (!ws.length) links.push({ from: node, to: servers[0], cls: 'down empty', z: 0 });
@@ -213,7 +219,9 @@ function paintChiefMap(slot, chiefs, waitOf) {
   const sig = JSON.stringify([state.filter, chiefs, chiefs.map((c) => waitOf(c.name)), s.today, s.streak, s.week, Math.floor(Date.now() / 60000)]);
   if (slot.lbSig !== sig) {
     slot.lbSig = sig;
+    const focused = slot.contains(document.activeElement) && document.activeElement.dataset.wkey; // 作り直してもキーボードの位置を失わない
     slot.replaceChildren(...chiefMap(chiefs, waitOf));
+    if (focused) { const b = slot.querySelector(`.lb-row[data-wkey="${CSS.escape(focused)}"]`); if (b) b.focus({ preventScroll: true }); }
   }
   if (lbResize && !slot.lbObserved) { lbResize.observe(slot); slot.lbObserved = true; }
   drawWires();
