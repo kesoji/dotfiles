@@ -3551,6 +3551,7 @@ function chiefStatusFor(c) {
       const row = {
         id: w.id, label: w.label ?? null, title: w.title && w.title !== w.id ? w.title : null, state: w.state,
         status: w.lastSeen?.status ?? null, statusAt: w.lastSeenAt ?? null, report: rep.state, reportUpdated: rep.mtime, createdAt: w.createdAt ?? null,
+        replyTo: w.replyTo ?? null, // 元の指示（画面が、送った指示の段階に「作業中」を出す）
       };
       if (rep.state === '質問') row.question = reportQuestion(rep.text); // 画面が、CoS が受け箱に出していない質問をカードで出す
       if (rep.state === '完了') {
@@ -3700,7 +3701,9 @@ function answeredLine(ev) {
 }
 
 function messageLine(ev) {
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）`;
+  const imgs = ev.images?.length ? `。画像 ${ev.images.length} 枚が付いている（Read ツールで読む: ${ev.images.join(' ')}）` : '';
+  const tl = ev.todoLine ? `。TODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}`;
 }
 
 // git の外でも動く（一覧・返事・画面）。自分の CoS が分かれば印を付ける。
@@ -3748,7 +3751,11 @@ function cmdInbox(argv) {
   if (sub === 'service') return cmdInboxService(rest);
   if (sub === 'show') {
     if (!rest[0]) throw new UsageError('cos inbox show <id>');
-    return inboxGuard(() => console.log(JSON.stringify(getItem(dir, rest[0]), null, 2)));
+    return inboxGuard(() => {
+      const x = getItem(dir, rest[0]);
+      console.log(JSON.stringify(x, null, 2));
+      if (x.images?.length) console.error(`画像 ${x.images.length} 枚（Read ツールで読む）:\n${x.images.map((i) => `  ${i.path}`).join('\n')}`);
+    });
   }
   if (sub === 'read') {
     if (!rest[0]) throw new UsageError('cos inbox read <id>');
@@ -4565,7 +4572,9 @@ function selfTest() {
   {
     const mev = messageEvent({ id: 'm1', title: '題', body: '題\n本文', createdAt: 'T' });
     assert(watchStep({ events: [mev], retroNotify: false, timedOut: false }) === 'events' && alertFor(mev) === null, 'inbox: 指示が届いたら見張りが終わる・鳴らさない');
-    assert(messageLine(mev).includes('cos inbox ack m1') && messageLine(mev).includes('--reply-to m1'), 'inbox: 指示の出来事の案内');
+    assert(messageLine(mev).includes('cos inbox ack m1') && messageLine(mev).includes('--reply-to m1') && !mev.images && !messageLine(mev).includes('画像'), 'inbox: 指示の出来事の案内');
+    const iev = messageEvent({ id: 'm2', title: '題', body: '題', createdAt: 'T', images: [{ path: '/x/files/m2/1.png', type: 'image/png', size: 3 }] });
+    assert(iev.images.join() === '/x/files/m2/1.png' && messageLine(iev).includes('画像 1 枚') && messageLine(iev).includes('/x/files/m2/1.png'), 'inbox: 画像付きの指示は、出来事と案内に絶対パスを出す');
   }
   assert(slug('T-42') === 't-42', 'slug');
   assert(agentName('', 't-42') === 't-42', 'agentName 素');

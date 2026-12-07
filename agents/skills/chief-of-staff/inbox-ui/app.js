@@ -1,4 +1,4 @@
-// CoS 受け箱の画面。API（/api/items・/api/items/:id/answer・/api/items/:id/read・/api/chiefs・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
+// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer・/api/items/:id/read・/api/chiefs・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
 // 項目の形は ../inbox-schema.md。作り直すときは、このディレクトリを差し替える（cos inbox serve --ui-dir）。
 'use strict';
 
@@ -18,7 +18,7 @@ const state = {
   threads: new Map(), // 指示の id → スレッド（thread.js の buildThreads。render のたびに作り直す）
   busy: new Set(),
   chiefs: [], // GET /api/chiefs（記録されている CoS と状況）
-  compose: { to: '', text: '', sending: false }, // 指示の書きかけ（to は CoS の dir）
+  compose: { to: '', text: '', sending: false, images: [], todo: null }, // 指示の書きかけ（to は CoS の dir。images は貼った画像・todo は「話す」で選んだ TODO の行）
   todos: [], // GET /api/todos の chiefs（TODO ファイルを持つ CoS と、その行）
   todosLoaded: false,
   today: '', // サーバーの今日（YYYY-MM-DD）
@@ -401,10 +401,12 @@ function wqCard(q) {
   const d = draftOf(q.id);
   const w = q.worker;
   const send = h('button', { class: 'btn primary', type: 'submit', text: 'CoS に送る', title: `Enter か ${MOD_ENTER} でも送れる` });
-  const sync = () => { send.disabled = d.sending || !d.text.trim(); };
+  if (!d.images) d.images = [];
+  const sync = () => { send.disabled = d.sending || !(d.text.trim() || d.images.length); };
+  const pics = imagePicker({ list: d.images, onchange: () => sync(), onerror: showError });
   const text = autoText({
     value: d.text,
-    placeholder: q.answered ? '付け足す（CoS に指示として届きます）' : '答えを書く（CoS に指示として届き、CoS が作業セッションに渡します）',
+    placeholder: q.answered ? '付け足す（CoS に指示として届きます）' : '答えを書く（CoS に指示として届き、CoS が作業セッションに渡します。画像は Cmd+V で貼れる）',
     label: `作業セッション ${w.id} の質問への答え`,
     oninput: (v) => { d.text = v; sync(); },
     onsubmit: () => form.requestSubmit(),
@@ -415,15 +417,16 @@ function wqCard(q) {
       if (send.disabled) return;
       d.sending = true; sync();
       try {
-        await api('POST', '/api/messages', { to: q.chief.dir, text: d.text.trim(), worker: w.id });
-        d.text = ''; text.value = ''; grow(text);
+        await api('POST', '/api/messages', { to: q.chief.dir, text: d.text.trim(), worker: w.id, images: pics.count() ? pics.images() : undefined });
+        d.text = ''; text.value = ''; grow(text); pics.clear();
       } catch (err) {
         showError(err.message);
       } finally {
         d.sending = false; sync(); refresh();
       }
     },
-  }, h('div', { class: 'reply' }, text, send, h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' })));
+  }, pics.strip, h('div', { class: 'reply' }, text, pics.button, send, h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ' })));
+  pics.attach(text, form);
   sync();
   const body = q.question ? bodyBlock({ id: q.id, body: q.question, repo: null }) : h('p', { class: 'body plain', text: '（報告書に質問の節が見つかりません。作業セッションのペインか報告書を見てください）' });
   return h('article', { class: 'card wq', id: `item-${q.id}` }, foldCard(q.id, [
@@ -463,7 +466,7 @@ function threadCard(t) {
         h('span', { class: 'tt', text: t.root.title }),
         h('span', { class: 'th-n', text: `続き ${t.items.length} 件` }),
         h('span', { class: 'th-age' })),
-      h('p', { class: 'body plain', text: t.root.body })),
+      h('p', { class: 'body plain', text: t.root.body }), sentThumbs(t.root)),
     // 前の項目（読むだけ・済んだもの）は畳む。手が要る項目はカード（閉じて出る）
     t.prev.length ? foldPrev(t, t.prev.map((x) => part(row(x, true), x))) : null,
     t.focus.map((x) => part(CARD_OF[x.kind](x), x)));
@@ -506,31 +509,36 @@ function entriesOf(items, threads) {
 // ───── CoS への指示と CoS の状況 ─────
 const repliesOf = (id) => state.items.filter((x) => x.replyTo === id);
 const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ' };
+const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
 const activeThread = (id) => { const t = state.threads.get(id); return t && t.column ? t : null; };
 
 // 送った指示の1行。開くと全文と、CoS の返事（--reply-to で出された項目）。
+// 頭の行に段階のバー（送った → CoS が読んだ → 作業中 → 返事あり。game.js の paintSteps が touch で進める）。
 function msgRow(item) {
   const replies = repliesOf(item.id);
-  return h('details', { class: 'row msg' },
+  return h('details', { class: 'row msg', id: `msg-${item.id}` },
     h('summary', {},
       h('span', { class: 'who' }, '→ ', chiefTag(item.chief.name)),
-      h('span', { class: 't', text: item.title }),
+      h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, item.title),
       activeThread(item.id) ? h('button', { class: 'jump', type: 'button', text: `${KIND_JA[activeThread(item.id).column]}のスレッドへ ↓`, title: 'この指示から続く項目へ移る', onclick: (e) => { e.preventDefault(); jumpToThread(item.id); } }) : null,
+      stepsBar(),
       h('span', { class: 'state' }),
       h('span', { class: 'age' })),
     h('div', { class: 'inner' },
       h('p', { class: 'body plain', text: item.body }),
+      sentThumbs(item),
       replies.length ? h('ul', { class: 'replies' }, replies.map((r) => h('li', { text: `CoS の返事（${KIND_JA[r.kind] || r.kind}）: ${r.title}` }))) : null));
 }
-const msgSig = (x) => JSON.stringify([x.id, x.body, x.chief.name, repliesOf(x.id).map((r) => [r.id, r.title]), activeThread(x.id)?.column ?? null]);
+const msgSig = (x) => JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title]), activeThread(x.id)?.column ?? null]);
 
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };
 const workerStatusText = (w) => (w.state !== 'running' ? w.state : (WORKER_STATUS[w.status] || w.status || '?'));
 const staleDays = (w) => (w.staleDone != null ? Math.floor(w.staleDone / 86400000) : null);
-// 作業セッションの種別: stale＝取り込み待ち、wait＝質問・承認待ち、work＝作業中、他は空
+// 作業セッションの種別: stale＝完了のまま放置（取り込み待ちが長い）、wait＝質問・承認待ち、done＝報告書が「完了」（CoS の取り込み待ち）、work＝作業中、他は空（待機）
 function workerKind(w) {
   if (w.staleDone != null) return 'stale';
   if (w.report === '質問' || w.status === 'blocked') return 'wait';
+  if (w.report === '完了') return 'done';
   if (w.state === 'running' && w.status === 'working') return 'work';
   return '';
 }
@@ -549,46 +557,12 @@ function workerLine(w) {
     h('span', { class: 'ws', text: ` ${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}` }),
     w.title ? h('span', { class: 'wt', text: ` ${w.title}` }) : null);
 }
-// 小さいチップ（サイドバーの名前だけ。詳細は title）
-function workerChip(w) {
-  const days = staleDays(w);
-  return h('span', { class: `wchip ${workerKind(w)}`, title: workerTitle(w) },
-    w.label || w.id,
-    days ? h('small', { text: `${days}日` }) : null);
-}
 function when(iso) {
   const d = new Date(iso);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 const chiefOpen = () => { try { return new Set(JSON.parse(load('cos-inbox-ch-open') || '[]')); } catch { return new Set(); } };
-function chiefCard(c) {
-  const picked = state.filter === c.name;
-  const ws = c.workers || [];
-  const watch = c.watch && c.watch.alive
-    ? h('span', { class: 'watch on', text: '見張り中' })
-    : h('span', { class: 'watch off', text: `見張りなし${c.watch && c.watch.lastAt ? `（最後は${ago(c.watch.lastAt)}）` : ''}`, title: '指示は、この CoS が次に cos watch を張ったときに届きます' });
-  const n = (k) => ws.filter((w) => workerKind(w) === k).length;
-  const count = (k, label) => (n(k) ? h('span', { class: `cnt ${k}`, title: label, text: `${label} ${n(k)}` }) : null);
-  const open = chiefOpen();
-  const more = ws.length ? h('details', { class: 'ch-more', open: picked || open.has(c.name), ontoggle: (e) => {
-    const cur = chiefOpen();
-    if (e.target.open) cur.add(c.name); else cur.delete(c.name);
-    save('cos-inbox-ch-open', JSON.stringify([...cur]));
-  } },
-    h('summary', { text: '詳細' }),
-    h('ul', { class: 'workers' }, ws.map(workerLine))) : null;
-  return h('article', { class: `chief-card${picked ? ' picked' : ''}` },
-    h('div', { class: 'ch-head' },
-      h('button', { class: 'ch-name', type: 'button', title: picked ? '絞り込みを外す' : 'この CoS に絞り込んで指示を書く', onclick: () => setFilter(picked ? '' : c.name) }, chiefTag(c.name)),
-      watch,
-      h('span', { class: 'ch-n', text: ws.length ? `作業 ${ws.length} 本` : '作業なし' }),
-      count('stale', '取り込み待ち'), count('work', '作業中'), count('wait', '質問'),
-      c.unread ? h('span', { class: 'unread-n', text: `未読の指示 ${c.unread}` }) : null,
-      c.retro ? h('span', { class: `retro${c.retro.due ? ' due' : ''}`, text: c.retro.due ? `振り返り 期限超過（${when(c.retro.dueAt)}）` : `振り返り ${when(c.retro.dueAt)}` }) : null),
-    c.error ? h('p', { class: 'ch-error', text: `状況を読めません: ${c.error}` }) : null,
-    ws.length ? h('div', { class: 'wchips' }, ws.map(workerChip)) : null,
-    more);
-}
+// CoS のカード（chiefCard）と、ユーザーの片付けた数（playerCard）は game.js
 
 function setKind(k) {
   state.kind = k;
@@ -643,30 +617,60 @@ document.addEventListener('keydown', (e) => {
 });
 
 // 指示の入力欄（1つだけ作って使い回す＝描き直しても書きかけを失わない）
+// 画像は Cmd+V・ドラッグ・「画像」ボタンで足す（paste.js）。TODO の行の「話す」から来たときは、その行を todoLine として一緒に送る。
+// 空のときは、何を書けばよいかの例を薄いボタンで出す（押すとその書き出しが入る）。
+const COMPOSE_EXAMPLES = [
+  ['進み具合を聞く', '〇〇の件、いまどこまで進んでいる？'],
+  ['頼む', '〇〇を調べて、結果を受け箱に出して'],
+  ['TODO を足す', 'TODO: 金曜までに〇〇'],
+  ['画面を見せる', 'この画面（画像を貼る）の〇〇がおかしい。直して'],
+];
 const compose = (() => {
   const c = state.compose;
   const to = h('select', { id: 'compose-to', 'aria-label': '宛先の CoS', onchange: () => { c.to = to.value; sync(); } });
   const send = h('button', { class: 'btn primary', type: 'submit', text: '送る', title: `Enter か ${MOD_ENTER} でも送れる` });
+  const pics = imagePicker({ list: c.images, onchange: () => sync(), onerror: showError });
   const text = autoText({ placeholder: '', label: 'CoS への指示', oninput: (v) => { c.text = v; sync(); }, onsubmit: () => form.requestSubmit() });
   const target = () => (state.filter ? state.chiefs.find((x) => x.name === state.filter) : state.chiefs.find((x) => x.dir === c.to));
-  function sync() { send.disabled = c.sending || !target() || !c.text.trim(); }
+  const todoChip = h('p', { class: 'todo-link', hidden: true });
+  const examples = h('p', { class: 'examples' }, h('span', { class: 'ex-l', text: '例:' }), COMPOSE_EXAMPLES.map(([label, body]) => h('button', {
+    type: 'button', class: 'ex', text: label, title: body,
+    onclick: () => { // 書き出しを入れ、〇〇を選んだ状態にする（そのまま打てば置き換わる）
+      c.text = body; text.value = body; grow(text); text.focus();
+      const at = body.indexOf('〇〇');
+      if (at >= 0) text.setSelectionRange(at, at + 2);
+      sync();
+    },
+  })));
+  function sync() {
+    const t = target();
+    if (c.todo && (!t || t.dir !== c.todo.dir)) c.todo = null; // 宛先を変えたら TODO の行とのつながりは外す
+    send.disabled = c.sending || !t || !(c.text.trim() || c.images.length);
+    examples.hidden = Boolean(c.text || c.images.length);
+    todoChip.hidden = !c.todo;
+    if (c.todo) {
+      todoChip.replaceChildren(h('span', { class: 'todo-mark', text: `☑ TODO「${c.todo.title}」の話として送る` }),
+        h('button', { type: 'button', class: 'thumb-x', 'aria-label': 'TODO の行とのつながりを外す', title: 'TODO の行とのつながりを外す', text: '×', onclick: () => { c.todo = null; sync(); } }));
+    }
+  }
   const form = h('form', {
     class: 'compose',
     onsubmit: async (e) => {
       e.preventDefault();
       const t = target();
-      if (c.sending || !t || !c.text.trim()) return;
+      if (c.sending || !t || !(c.text.trim() || c.images.length)) return;
       c.sending = true; sync();
       try {
-        await api('POST', '/api/messages', { to: t.dir, text: c.text });
-        c.text = ''; text.value = ''; grow(text);
+        await api('POST', '/api/messages', { to: t.dir, text: c.text, images: pics.count() ? pics.images() : undefined, todoLine: c.todo ? { file: c.todo.file, id: c.todo.id } : undefined });
+        c.text = ''; text.value = ''; grow(text); c.todo = null; pics.clear();
       } catch (err) {
         showError(err.message);
       } finally {
         c.sending = false; sync(); refresh();
       }
     },
-  }, to, text, send);
+  }, to, text, pics.button, send);
+  pics.attach(text, $('compose-box'));
   // 宛先の選択肢と見出しを今の絞り込みに合わせる（入力中の文字には触らない）
   function update() {
     const want = JSON.stringify(state.chiefs.map((x) => [x.dir, x.name]));
@@ -677,7 +681,7 @@ const compose = (() => {
       c.to = to.value;
     }
     to.hidden = Boolean(state.filter);
-    text.placeholder = state.filter ? `${state.filter} への指示（Enter で送る・Shift+Enter で改行）` : '指示を書く（Enter で送る・Shift+Enter で改行）';
+    text.placeholder = state.filter ? `${state.filter} への指示（Enter で送る・Shift+Enter で改行・画像は Cmd+V）` : '指示を書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V）';
     const t = target();
     $('compose-note').textContent = t && !(t.watch && t.watch.alive)
       ? `${t.name} は見張り（cos watch）を張っていません。指示は、次に見張りを張ったときに届きます。`
@@ -685,7 +689,21 @@ const compose = (() => {
     $('compose-note').hidden = !$('compose-note').textContent;
     sync();
   }
-  return { form, update };
+  // TODO の行の「話す」: 宛先をその CoS にし、本文の頭に行の文面と id を入れて、入力欄へ移る
+  function talkAbout(r) {
+    if (state.filter && state.filter !== r.chief) setFilter(r.chief);
+    c.to = r.dir; to.value = r.dir;
+    c.todo = { dir: r.dir, file: r.file, id: r.t.id, title: r.t.title || r.t.dueText || r.t.id };
+    const head = `TODO「${c.todo.title}」（${r.t.id}）について: `;
+    if (!c.text.startsWith(head)) c.text = head + c.text;
+    text.value = c.text;
+    update();
+    $('compose-box').scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    text.focus();
+    text.setSelectionRange(text.value.length, text.value.length);
+    grow(text);
+  }
+  return { form, extra: [todoChip, pics.strip, examples], update, talkAbout };
 })();
 
 // ───── TODO（CoS の TODO ファイルの行。受け箱の項目とは別で、足しても済にしても CoS は起きない） ─────
@@ -743,6 +761,11 @@ function todoRow(r) {
   const due = t.state === 'unreadable' ? h('span', { class: 'tf-due', text: '期日が読めない', title: '頭の太字が期日でも「いつでも」でもない行です。TODO ファイルを手で直すと期日で並びます（この行の文字は変えません）' })
     : h('span', { class: 'tf-due', title: t.dueKind ? DUE_KIND_JA[t.dueKind] : '' }, h('span', { class: 'tf-due-text', text: t.dueText || 'いつでも' }), !t.done && note && note !== t.dueText ? h('b', { text: note }) : null);
   const linked = (t.items || []).filter((id) => document.getElementById(`item-${id}`) || state.items.some((x) => x.id === id && x.status === 'open'));
+  const talks = (t.talks || []).filter((id) => state.items.some((x) => x.id === id));
+  // この行について CoS と話す（指示の入力欄へ。宛先と行の文面が入る）。話した指示があれば吹き出しと件数（押すと最新のスレッドか指示へ）
+  const talk = h('span', { class: 'tf-talk' },
+    talks.length ? h('button', { class: 'talks', type: 'button', title: `この行について話した指示 ${talks.length} 件（押すと最新へ）`, 'aria-label': `この行について話した指示 ${talks.length} 件。最新へ移る`, onclick: () => jumpToTalk(talks[talks.length - 1]) }, h('i', { class: 'bubble', 'aria-hidden': 'true' }), String(talks.length)) : null,
+    t.done ? null : h('button', { class: 'talk', type: 'button', text: '話す', title: 'この TODO について CoS と話す（指示の入力欄に、この行が入る）', onclick: () => compose.talkAbout(r) }));
   return h('div', { class: 'tf-row', 'data-state': t.state },
     h('label', { class: 'tf-box' }, box),
     due,
@@ -752,9 +775,20 @@ function todoRow(r) {
       t.note ? h('span', { class: 'tf-note' }, inline(t.note, null)) : null,
       t.done && t.doneOn ? h('span', { class: 'tf-note', text: `済 ${t.doneOn}${t.doneNote ? `: ${t.doneNote}` : ''}` }) : null,
       linked.length ? h('button', { class: 'jump', type: 'button', text: 'やることに出ている ↓', title: 'この行から CoS が出した「やること」へ移る', onclick: () => jumpToItem(linked[0]) }) : null),
+    talk,
     state.todos.length > 1 && !state.filter ? chiefTag(r.chief) : null);
 }
 const todoSig = (r) => JSON.stringify([r.id, r.t, state.todos.length > 1 && !state.filter, state.today]);
+// 話した指示へ: 続く項目が列に出ていればそのスレッドへ、無ければ「送った指示」の行を開いて移る
+function jumpToTalk(id) {
+  if (activeThread(id)) return jumpToThread(id);
+  const el = document.getElementById(`msg-${id}`);
+  if (!el) return showError('その指示は「送った指示」の一覧から外れています（新しい5件と未読だけを出しています）');
+  el.open = true;
+  el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  el.classList.add('flash');
+  setTimeout(() => el.classList.remove('flash'), 1800);
+}
 
 // TODO は画面からは足さない（ユーザーの決定: CoS に「TODO: 〜」と指示で頼み、CoS が cos todo-file で整えて足す）。
 // 画面でできるのは済にする・戻すだけ。ここには足し方の案内だけを出す。
@@ -775,6 +809,7 @@ function touch(el, item) {
     el.querySelector('.age').textContent = ago(item.createdAt);
     el.classList.toggle('pending', item.status === 'open');
     el.querySelector('.state').textContent = msgState(item);
+    paintSteps(el, item);
     return;
   }
   const age = el.querySelector('.age');
@@ -888,8 +923,10 @@ function render() {
 
   // CoS の状況と、指示の入力欄・送った指示
   const cards = state.chiefs.filter((c) => !state.filter || c.name === state.filter);
-  $('chief-cards').replaceChildren(...cards.map(chiefCard));
-  if (!$('compose-slot').firstChild) $('compose-slot').append(compose.form);
+  const waitOf = (name) => open.filter((x) => WAIT_KINDS.includes(x.kind) && x.chief.name === name).length + wqN(name);
+  $('chief-cards').replaceChildren(...cards.map((x) => chiefCard(x, waitOf(x.name))));
+  $('player-slot').replaceChildren(playerCard());
+  if (!$('compose-slot').firstChild) $('compose-slot').append(compose.form, ...compose.extra);
   compose.update();
   const msgsAll = all.filter((x) => x.kind === 'message' && seen(x)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const msgs = msgsAll.filter((x, i) => x.status === 'open' || i < 5);

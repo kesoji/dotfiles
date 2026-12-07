@@ -26,11 +26,22 @@
 
   <section id="sec-chiefs" class="chiefs" hidden>
     <h2>CoS の状況と指示</h2>
+    <div id="player-slot"></div>
     <div class="chief-cards" id="chief-cards"></div>
     <div class="compose-box" id="compose-box">
       <div id="compose-slot"></div>
-      <p class="hint">短い指示向けです。画像や長いやり取り、急ぎの用件は herdr のペインで（CoS が作業中だと、指示はそのターンが終わってから読まれます）。CoS の返事は下の受け箱に届きます。</p>
       <p class="hint warn" id="compose-note" hidden></p>
+      <details class="howto" id="howto">
+        <summary>この欄の使い方</summary>
+        <ol>
+          <li><b>何を書く:</b> CoS に頼みたいこと・聞きたいことを、チャットのように短く書いて Enter で送ります（Shift+Enter で改行）。画像は Cmd+V かドラッグで貼れます。</li>
+          <li><b>宛先:</b> 上の CoS の名前（または上の絞り込み）を押すと、その CoS 宛てになります。「全部」のときは左の欄で宛先を選びます。</li>
+          <li><b>届き方:</b> 見張り中（脈打つ緑の印）の CoS には、すぐ届きます。眠っている CoS には、次に見張りを張ったときに届きます。作業中なら、そのターンが終わってから読まれます。</li>
+          <li><b>どこまで進んだか:</b> 送った指示は下に並び、4つの段（送った → CoS が読んだ → 作業中 → 返事あり）で今どこかが分かります。橙の段は「あなたの番」です。</li>
+          <li><b>返事:</b> CoS の返事は下の列（要返事・確認依頼・やること・読むだけ）に、元の指示を見出しにしたスレッドで届きます。「〜のスレッドへ ↓」で移れます。</li>
+        </ol>
+        <p class="hint">長いやり取りや急ぎの用件は、herdr のペインで直接話すほうが早いです。TODO の行の「話す」からも、その行の話として送れます。</p>
+      </details>
     </div>
     <div class="list rows" id="list-msg" hidden></div>
   </section>
@@ -85,6 +96,8 @@
 <script src="md.js"></script>
 <script src="thread.js"></script>
 <script src="wq.js"></script>
+<script src="paste.js"></script>
+<script src="game.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

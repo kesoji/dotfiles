@@ -66,6 +66,13 @@ const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 const MAX_BODY = 1 << 20; // API に送れる本文（1MB）
 const LINK_IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 const MAX_LINK_FILE = 5 << 20; // リンクのファイルを画面に出す上限（5MB）
+// 指示に貼る画像（画面で Cmd+V・ドラッグ＆ドロップ）。種類は中身の先頭のバイトで確かめる（名前や申告の type は信じない）。
+// 置き場所は <受け箱>/files/<指示の id>/<n>.<拡張子>。項目の images[].path に絶対パスを持たせる（CoS は Read ツールで読む）。
+export const IMAGE_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+export const MAX_IMAGE_BYTES = 10 << 20; // 1枚 10MB
+export const MAX_IMAGES = 5; // 1件 5枚まで
+// POST /api/messages だけは画像を base64 で載せるので本文の上限を広げる（5枚 × 10MB × 4/3 ＋ 指示の文）。
+const MAX_MESSAGE_BODY = Math.ceil((MAX_IMAGES * MAX_IMAGE_BYTES * 4) / 3) + MAX_BODY;
 // 手元の HTML のリンクを HTML として出すときに付ける CSP。allow-same-origin を付けない＝その文書のオリジンは受け箱と別（null）になり、
 // 図のための JS は動くが、受け箱の API は読めず（別オリジンの応答は読めない）、POST も Origin の検査で断られる。
 export const LINK_HTML_CSP = 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox';
@@ -214,6 +221,34 @@ export function buildItem(input, { nowMs = Date.now(), rand = Math.random } = {}
   return item;
 }
 
+// 画像の種類を中身の先頭から決める（png・jpeg・gif・webp）。どれでもなければ null。
+export function sniffImage(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (/^GIF8[79]a$/.test(buf.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (buf.subarray(0, 4).toString('latin1') === 'RIFF' && buf.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return null;
+}
+
+// 画面から届いた画像（[{ name?, data }]。data は base64 か data: URL）を確かめて、バイト列にする。書き込まない。
+// 上限（MAX_IMAGES 枚・1枚 MAX_IMAGE_BYTES）と種類（IMAGE_EXT）を外れたら 400。
+export function decodeImages(list) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new InboxError(400, 'images は配列で送ってください');
+  if (list.length > MAX_IMAGES) throw new InboxError(400, `画像は ${MAX_IMAGES} 枚までです（${list.length} 枚）`);
+  return list.map((x, i) => {
+    const raw = String(x?.data ?? '').replace(/^data:[^,]*;base64,/, '');
+    if (!raw || !/^[A-Za-z0-9+/=\s]+$/.test(raw)) throw new InboxError(400, `${i + 1} 枚目の画像が base64 ではありません`);
+    const buf = Buffer.from(raw, 'base64');
+    if (buf.length > MAX_IMAGE_BYTES) throw new InboxError(400, `${i + 1} 枚目の画像が大きすぎます（${(buf.length / 1048576).toFixed(1)}MB。1枚 ${MAX_IMAGE_BYTES >> 20}MB まで）`);
+    const type = sniffImage(buf);
+    if (!type) throw new InboxError(400, `${i + 1} 枚目は使える画像ではありません（png・jpg・gif・webp だけ）`);
+    const name = String(x?.name ?? '').replace(/[\u0000-\u001f/\\]/g, '').slice(0, 120) || null;
+    return { buf, type, name };
+  });
+}
+
 // 指示の題（1行目を縮めたもの。一覧と見張りの出来事に出す）。
 export function messageTitle(text, max = 60) {
   const first = String(text ?? '').split('\n').map((l) => l.trim()).find(Boolean) ?? '';
@@ -225,9 +260,12 @@ export function messageTitle(text, max = 60) {
 // worker を付けると、その作業セッションの質問への答え（画面の自動の質問カードから送ったもの）。本文の先頭に「作業セッション <ID> の質問への答え: 」を付ける
 // （CoS が cos send <ID> で渡せばよいと分かるように。cos watch の動きは変えない）。
 export const workerAnswerPrefix = (worker) => `作業セッション ${worker} の質問への答え: `;
-export function buildMessage({ chief, text, worker = null, id = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
+// imageCount は貼った画像の枚数。画像があれば文が空でも送れる（本文は「（画像 N 枚）」）。
+// todoLine は、TODO の行から「話す」で書いた指示のときの、その行（{ file, id, title }。todoLineRef の形）。
+export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
   if (!chief?.dir || !chief?.name) throw new InboxError(400, '宛先の CoS（chief.name・chief.dir）がありません');
   if (worker != null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(String(worker))) throw new InboxError(400, `作業セッションの ID が不正です: ${worker}`);
+  if (!String(text ?? '').trim() && imageCount > 0) text = `（画像 ${imageCount} 枚）`;
   if (worker != null && String(text ?? '').trim()) text = `${workerAnswerPrefix(worker)}${String(text).trim()}`;
   const body = String(text ?? '').trim();
   if (!body) throw new InboxError(400, '指示が空です');
@@ -248,6 +286,7 @@ export function buildMessage({ chief, text, worker = null, id = null }, { nowMs 
     status: 'open',
     answer: null,
     supersedes: null,
+    ...(todoLine ? { todoLine: { file: String(todoLine.file), id: String(todoLine.id), title: String(todoLine.title ?? '') } } : {}),
   };
 }
 
@@ -333,8 +372,12 @@ export function unackedFor(items, chiefDir) {
 }
 
 // 見張りの出来事（指示が届いた）。
+// 画像を貼った指示なら images に絶対パスを並べる（CoS は Read ツールで読む）。
 export function messageEvent(item) {
-  return { event: 'message', id: item.id, title: item.title, text: item.body, at: item.createdAt };
+  const ev = { event: 'message', id: item.id, title: item.title, text: item.body, at: item.createdAt };
+  if (item.images?.length) ev.images = item.images.map((x) => x.path);
+  if (item.todoLine) ev.todoLine = item.todoLine;
+  return ev;
 }
 
 // 返事の choice の、人が読む名前（承認・差し戻し／やった・できない／選択肢のラベル）。無ければ null。
@@ -575,12 +618,23 @@ export function createItem(dir, input, opts = {}) {
 }
 
 // 指示を作る（画面の API から）。chief は宛先の CoS（listChiefs の1件）。
-export function createMessage(dir, { chief, text, worker = null }, opts = {}) {
+// images は画面から届いた画像（decodeImages の入力の形）。<受け箱>/files/<id>/ に書き、項目の images に { path, type, size, name } を持たせる。
+export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null }, opts = {}) {
+  const imgs = decodeImages(images);
   return withInboxLock(dir, () => {
-    let item = buildMessage({ chief, text, worker }, opts);
+    let item = buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine }, opts);
     for (let i = 0; existsSync(join(dir, `${item.id}.json`)); i++) {
       if (i > 20) throw new InboxError(409, `受け箱に ${item.id} がもうあります`);
-      item = buildMessage({ chief, text, worker }, { ...opts, rand: Math.random });
+      item = buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine }, { ...opts, rand: Math.random });
+    }
+    if (imgs.length) {
+      const fdir = join(resolve(dir), 'files', item.id);
+      mkdirSync(fdir, { recursive: true });
+      item.images = imgs.map((x, n) => {
+        const path = join(fdir, `${n + 1}.${IMAGE_EXT[x.type]}`);
+        writeFileSync(path, x.buf);
+        return { path, type: x.type, size: x.buf.length, name: x.name };
+      });
     }
     writeItem(dir, item);
     return item;
@@ -737,12 +791,14 @@ export function listChiefs(cdir, { nowMs = Date.now(), alive = pidAlive, exists 
 
 // ───────── 画面の API（localhost の JSON over HTTP） ─────────
 
-// 画面に渡す形。file:// のリンクはブラウザから開けないので、API 経由で読める url を足す。
+// 画面に渡す形。file:// のリンクはブラウザから開けないので、API 経由で読める url を足す。貼った画像にも url を足す。
 export function publicItem(item) {
-  return {
+  const out = {
     ...item,
     links: (item.links ?? []).map((l, i) => ({ ...l, url: l.href.startsWith('file:') ? `/api/items/${item.id}/links/${i}` : l.href })),
   };
+  if (item.images?.length) out.images = item.images.map((x, i) => ({ ...x, url: `/api/items/${item.id}/images/${i}` }));
+  return out;
 }
 
 function closedAt(x) {
@@ -756,7 +812,10 @@ function closedAt(x) {
 //   POST /api/items/:id/answer  { choice, text }   ask は選択肢の key、review は approve / reject、todo は done / cannot
 //   POST /api/items/:id/read
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示）
-//   POST /api/messages  { to, text, worker? }   CoS 宛ての指示を作る（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき）
+//   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
+//   POST /api/messages  { to, text, worker?, images? }   CoS 宛ての指示を作る（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
+//                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
+//                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
 //   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）
 //   POST /api/todos  { to, text, due?, note?, file? }      TODO に1行足す（to は GET /api/chiefs の dir。期日は due か、text の文頭から拾う）
 //   POST /api/todos/done  { to, file, id, done, note? }    行を済にする（done: true）・未完了に戻す（false）
@@ -811,7 +870,13 @@ export function handleApi(dir, method, pathname, {
       if (method !== 'POST') throw new InboxError(405, 'そういう API はありません');
       const chief = chiefs().find((c) => sameDir(c.dir, body?.to));
       if (!chief) throw new InboxError(400, `宛先の CoS が見つかりません（to は GET /api/chiefs の dir）: ${body?.to ?? '(なし)'}`);
-      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null })) };
+      let todoLine = null;
+      if (body?.todoLine) {
+        const file = todoFiles(chief).find((f) => f === body.todoLine.file);
+        if (!file) throw new InboxError(400, `${chief.name} の TODO ファイルではありません: ${body.todoLine.file ?? '(なし)'}`);
+        todoLine = todoLineRef([file], String(body.todoLine.id ?? ''), today);
+      }
+      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null, images: body?.images ?? null, todoLine })) };
     }
     if (seg[0] !== 'api' || seg[1] !== 'items') throw new InboxError(404, 'そういう API はありません');
     if (seg.length === 2 && method === 'GET') {
@@ -835,6 +900,16 @@ export function handleApi(dir, method, pathname, {
     }
     const id = seg[2];
     if (seg.length === 3 && method === 'GET') return { status: 200, json: publicItem(getItem(dir, id)) };
+    if (seg.length === 5 && seg[3] === 'images' && method === 'GET') {
+      const img = getItem(dir, id).images?.[Number(seg[4])];
+      const root = join(resolve(dir), 'files') + sep;
+      if (!img || !String(img.path).startsWith(root) || !IMAGE_EXT[img.type]) throw new InboxError(404, 'その画像はありません');
+      try {
+        return { status: 200, text: readFileSync(img.path), type: img.type };
+      } catch {
+        throw new InboxError(404, `画像のファイルがありません: ${img.path}`);
+      }
+    }
     if (seg.length === 5 && seg[3] === 'links' && method === 'GET') {
       const link = getItem(dir, id).links?.[Number(seg[4])];
       if (!link || !link.href.startsWith('file:')) throw new InboxError(404, 'そのリンクは手元のファイルではありません');
@@ -891,7 +966,10 @@ export function todoBoards(chiefList, todoFiles, today, items = [], read = (f) =
   for (const c of chiefList) {
     const files = todoFiles(c);
     if (files.length === 0) continue;
-    const linked = items.filter((x) => x.todoLine && x.status === 'open' && sameDir(x.chief?.dir, c.dir));
+    const linked = items.filter((x) => x.todoLine && x.kind !== 'message' && x.status === 'open' && sameDir(x.chief?.dir, c.dir));
+    // その行から「話す」で送った指示（取り下げたものを除く・古い順）。画面が行に吹き出しと件数を出す
+    const talks = items.filter((x) => x.todoLine && x.kind === 'message' && x.status !== 'withdrawn' && sameDir(x.chief?.dir, c.dir))
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
     out.push({
       name: c.name,
       dir: c.dir,
@@ -901,6 +979,7 @@ export function todoBoards(chiefList, todoFiles, today, items = [], read = (f) =
           const todos = sortTodos(parseTodos(read(path), today).todos, today).map((t) => ({
             ...publicTodo(t, today),
             items: linked.filter((x) => x.todoLine.id === t.id && x.todoLine.file === path).map((x) => x.id),
+            talks: talks.filter((x) => x.todoLine.id === t.id && x.todoLine.file === path).map((x) => x.id),
           }));
           return { path, label, error: null, todos };
         } catch (e) {
@@ -1049,12 +1128,14 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
       if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) return sendJson(res, 415, { error: 'Content-Type: application/json で送ってください' });
       const chunks = [];
       let size = 0;
+      const limit = url.pathname === '/api/messages' ? MAX_MESSAGE_BODY : MAX_BODY; // 指示は画像を載せられる
       req.on('data', (c) => {
         size += c.length;
-        if (size > MAX_BODY) req.destroy();
-        else chunks.push(c);
+        if (size <= limit) chunks.push(c);
+        else chunks.length = 0; // 上限を超えたら捨てながら読み切り、終わってから 413 を返す
       });
       req.on('end', () => {
+        if (size > limit) return sendJson(res, 413, { error: `送る中身が大きすぎます（${Math.round(limit / 1048576)}MB まで）` });
         let body = null;
         try {
           const raw = Buffer.concat(chunks).toString('utf8');
@@ -1439,6 +1520,28 @@ export function selfTestInbox(assert) {
     createItem(dir, { kind: 'ask', chief: { name: 'cos-a', dir: dA }, title: '聞き返し', replyTo: pm2.id });
     assert(getItem(dir, pm2.id).status === 'read', 'inbox: 返事を出したら元の指示は既読になる');
 
+    // 画像を貼った指示: 中身で種類を確かめ、<受け箱>/files/<id>/ に書き、項目に絶対パスを持たせる
+    {
+      const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16, 1)]);
+      const webp = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WEBPVP8 '), Buffer.alloc(8)]);
+      assert(sniffImage(png) === 'image/png' && sniffImage(webp) === 'image/webp' && sniffImage(Buffer.from('GIF89a......')) === 'image/gif' && sniffImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0])) === 'image/jpeg' && sniffImage(Buffer.from('<svg xmlns="x"></svg>')) === null, 'inbox 画像: 中身で種類を決める（svg は通さない）');
+      const im = capi('POST', '/api/messages', { body: { to: dA, text: 'この画面を見て', images: [{ name: 'a.png', data: `data:image/png;base64,${png.toString('base64')}` }, { name: 'b', data: webp.toString('base64') }] } });
+      const ip = im.json.images || [];
+      assert(im.status === 200 && ip.length === 2 && ip[0].path === join(resolve(dir), 'files', im.json.id, '1.png') && ip[1].path.endsWith('/2.webp') && ip[0].type === 'image/png' && ip[0].size === png.length && ip[0].name === 'a.png' && readFileSync(ip[0].path).equals(png) && ip[0].url === `/api/items/${im.json.id}/images/0`, `inbox 画像: 指示に付けて保存する ${JSON.stringify(ip)}`);
+      assert(getItem(dir, im.json.id).images[0].path === ip[0].path && messageEvent(getItem(dir, im.json.id)).images.join() === ip.map((x) => x.path).join(), 'inbox 画像: 項目と見張りの出来事に絶対パス');
+      const g = api('GET', `/api/items/${im.json.id}/images/1`);
+      assert(g.status === 200 && g.type === 'image/webp' && Buffer.from(g.text).equals(webp) && api('GET', `/api/items/${im.json.id}/images/5`).status === 404 && api('GET', `/api/items/${mid}/images/0`).status === 404, 'inbox 画像: API で画像を出す（無いものは 404）');
+      const only = capi('POST', '/api/messages', { body: { to: dA, text: ' ', images: [{ data: png.toString('base64') }] } });
+      assert(only.status === 200 && only.json.body === '（画像 1 枚）' && only.json.images.length === 1, 'inbox 画像: 画像だけでも送れる');
+      const n0 = listItems(dir).items.length;
+      const bad = (images) => capi('POST', '/api/messages', { body: { to: dA, text: 'x', images } }).status;
+      assert(bad([{ data: Buffer.from('<svg></svg>xxxxxx').toString('base64') }]) === 400 && bad(Array(MAX_IMAGES + 1).fill({ data: png.toString('base64') })) === 400 && bad([{ data: '!!' }]) === 400 && bad('x') === 400 && listItems(dir).items.length === n0, 'inbox 画像: 種類・枚数・形が違えば断る（項目を作らない）');
+      assert(throws(() => decodeImages([{ data: Buffer.concat([png, Buffer.alloc(MAX_IMAGE_BYTES)]).toString('base64') }]), 400), 'inbox 画像: 1枚の大きさの上限');
+      // 置き場所の外を指す images は出さない（項目を手で書き換えられても）
+      writeItem(dir, { ...getItem(dir, im.json.id), images: [{ path: join(dir, '..', 'secret.png'), type: 'image/png' }] });
+      assert(api('GET', `/api/items/${im.json.id}/images/0`).status === 404, 'inbox 画像: files の外のパスは出さない');
+    }
+
     // 作業セッションの質問のカード（inbox-ui/wq.js。画面と同じ関数を読んで試す）: 出る → 答えを送る → CoS が ask を出したら消える
     {
       const workerQuestions = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/wq.js', import.meta.url)), 'utf8')}\nreturn workerQuestions;`)();
@@ -1624,6 +1727,15 @@ export function selfTestTodoApi(assert) {
     const it2 = createItem(dir, { kind: 'todo', chief: { ...H, session: null }, title: '別の件', body: 'b' });
     assert(it.todoLine.id === id && it2.todoLine === undefined, 'todo api: 項目に todoLine を持たせる（無ければ持たない）');
     assert(get().json.chiefs[0].files[0].todos.find((t) => t.id === id).items.join() === it.id, 'todo api: 行に、そこから出た未対応の項目をつなぐ');
+    // TODO の行から「話す」: 指示に todoLine を持たせ、行に talks で返す
+    {
+      const tk = handleApi(dir, 'POST', '/api/messages', opts({ to: hub, text: 'TODO「請求書」について: いつ出す？', todoLine: { file, id } }));
+      assert(tk.status === 200 && tk.json.kind === 'message' && tk.json.todoLine.id === id && tk.json.todoLine.file === file && tk.json.todoLine.title === '請求書' && messageEvent(tk.json).todoLine.id === id, `todo api: 話した指示は todoLine を持つ ${JSON.stringify(tk.json)}`);
+      const row = get().json.chiefs[0].files[0].todos.find((t) => t.id === id);
+      assert(row.talks.join() === tk.json.id && row.items.join() === it.id, 'todo api: 行に、その行で話した指示（talks）をつなぐ（items とは別）');
+      assert(handleApi(dir, 'POST', '/api/messages', opts({ to: hub, text: 'x', todoLine: { file: join(root, 'secret.md'), id: '1' } })).status === 400 && handleApi(dir, 'POST', '/api/messages', opts({ to: hub, text: 'x', todoLine: { file, id: 'zzzzzz' } })).status === 400, 'todo api: よそのファイル・無い行の todoLine は断る');
+      withdrawItem(dir, tk.json.id);
+    }
     const no = handleApi(dir, 'POST', `/api/items/${it.id}/answer`, opts({ choice: 'cannot', text: '切手が無い' }));
     assert(no.status === 200 && !readFileSync(file, 'utf8').includes('[x] **11/20'), 'todo api: 「できない」では TODO の行は済にしない');
     const it3 = createItem(dir, { kind: 'todo', chief: { ...H, session: null }, title: '請求書を郵送する（もう一度）', body: 'b', todoLine: ref });
