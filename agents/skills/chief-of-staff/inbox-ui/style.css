@@ -494,9 +494,29 @@ main > .chiefs[hidden] { display: none; }
 .lb-detail > * + * { margin-left: .7em; }
 .lb-detail .dt-id { color: var(--ink); font-weight: 600; }
 .lb-detail .dt-title { color: var(--ink); }
-.lb-detail.k-wait .dt-state { color: var(--ask); }
-.lb-detail.k-stale .dt-state { color: var(--danger); }
-.lb-detail.k-done .dt-state { color: var(--review); }
+.lb-detail .dt-marks { display: inline-flex; align-items: center; gap: 5px; vertical-align: -0.15em; cursor: default; }
+.lb-detail .dt-age { min-width: 2.9em; font-size: .92em; font-variant-numeric: tabular-nums; color: var(--sub); }
+.lb-detail .dt-age[data-age="days"] { opacity: .75; }
+.lb-detail .dt-age[data-age="old"] { opacity: .5; }
+/* 詳細の記号（game.js の agentGlyph・reportSteps）。大きさは文字に合わせる */
+.ag, .rp { display: inline-flex; flex: none; line-height: 0; }
+.ag svg { width: 1.2em; height: 1.2em; overflow: visible; }
+.rp svg { width: 3.2em; height: 1.2em; overflow: visible; }
+.ag-work { color: var(--st-work); }
+.ag-idle { color: var(--sub); }
+.ag-block { color: var(--st-wait); padding: 1px; border-radius: 4px; background: color-mix(in srgb, var(--st-wait) 18%, transparent); outline: 1px solid color-mix(in srgb, var(--st-wait) 55%, transparent); }
+.ag-gone { color: var(--sub); opacity: .8; }
+.rp { color: var(--sub); }
+.rp .off { opacity: .55; }
+.rp-done { color: var(--st-done); }
+.rp .q { color: var(--st-wait); }
+.rp .x { color: var(--danger); }
+.rp-none { opacity: .7; }
+.lb-legend .lg-g { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.lb-legend .lg-h { font-weight: 600; color: var(--ink); opacity: .7; }
+.lb-legend .lg-i { display: inline-flex; align-items: center; gap: 4px; }
+.lb-legend .lg-note { font-size: 11px; }
+.lb-legend { gap: 4px 22px; }
 .lb-server { --k: var(--st-idle); display: flex; align-items: center; gap: 6px; width: min(100%, var(--lb-sv-w)); min-height: var(--lb-sv-h); padding: 1px 8px; border-radius: 5px; font-size: 12px; line-height: 1.4; cursor: default; }
 .lb-server .led { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
 .lb-server .sv-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -628,6 +648,7 @@ main > .chiefs[hidden] { display: none; }
 @media (prefers-reduced-motion: no-preference) {
   .vital.on .heart::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--st-alive); animation: st-pulse 2.4s ease-out infinite; }
   .lb-server.k-work .led { animation: st-glow 3s ease-in-out infinite; }
+  .ag-work svg { animation: ag-spin 1.6s linear infinite; }
   .wire.k-work { animation: lb-flow var(--lb-flow-speed) linear infinite; }
   .wire.k-wait { animation: lb-blink var(--lb-blink-speed) ease-in-out infinite; }
   .lb-server.k-wait .led { animation: lb-blink var(--lb-blink-speed) ease-in-out infinite; }
@@ -639,4 +660,5 @@ main > .chiefs[hidden] { display: none; }
 @keyframes st-glow { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--st-work) 0%, transparent); } 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-work) 35%, transparent); } }
 @keyframes st-bump { 0% { transform: scale(1); } 40% { transform: scale(1.6) rotate(20deg); } 100% { transform: scale(1); } }
 @keyframes lb-flow { from { stroke-dashoffset: 11; } to { stroke-dashoffset: 0; } }
+@keyframes ag-spin { to { transform: rotate(1turn); } }
 @keyframes lb-blink { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }

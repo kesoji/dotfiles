@@ -1,8 +1,8 @@
 // CoS の状況を、ロードバランサーの構成図のような模式図で見せる。あなた → CoS（ロードバランサー）→ 作業セッション（後ろのサーバー）。
 // ノードは HTML、線はその上に重ねた SVG で、ノードの置かれた位置から引き直す（drawWires）。広い幅は左から右へ、狭い幅は上から下へ（style.css の @container lbmap）。
 // 線の状態: 作業中＝流れる破線、質問＝橙の点滅、完了＝青の実線、放置＝赤、待機＝薄い灰、見張りなしの CoS へ＝灰の点線。あなた → CoS の線に、あなたの番の件数。
-// 作業セッションの詳細（ID・状態の文・題）は、その箱の右に同じ行で出す（workerDetail）。幅が足りないときは箱の下に折り返す（style.css の @container lbmap）。
-// 状態の色の凡例は図の下に1か所だけ。色・大きさ・動きは style.css の「ステータス画面」「構成図」の変数とクラスで差し替える。
+// 作業セッションの詳細（記号・ID・題）は、その箱の右に同じ行で出す（workerDetail）。状態の文はホバーと読み上げに残す。幅が足りないときは箱の下に折り返す（style.css の @container lbmap）。
+// 凡例（箱の色・詳細の記号）は図の下に1か所だけ。色・大きさ・動きは style.css の「ステータス画面」「構成図」の変数とクラスで差し替える。
 // app.js の関数（h・ago・when・chiefTag・workerKind・workerTitle・workerStateText・staleDays・setFilter・state・repliesOf・activeThread）を使う。
 'use strict';
 
@@ -20,17 +20,66 @@ function workerNode(w) {
     h('span', { class: 'sv-name', text: name }),
     h('span', { class: 'sv-state', text: k === 'stale' && days ? `放置 ${days}日` : KIND_SHORT[k] }));
 }
-// 箱の右に出す詳細: ID（箱のラベルと違うときだけ）・状態の文・題。長いと1行で切る（全文は title）
+// ───── 詳細の記号: エージェントの状態（1つ）・報告書の段階（3つの点）・更新からの日数 ─────
+// 文（workerStateText）は消さず、記号のまとまりの title と aria-label に残す。記号は SVG（文字のかわりに形で違いが分かる。絵文字は使わない）。
+// 色は currentColor で、style.css の .ag-*／.rp-* が決める。
+const AGENT_GLYPH = {
+  work: { ja: '作業中', svg: '<circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="17 9.4"/>' }, // 回る輪
+  idle: { ja: 'ターン終了', svg: '<circle cx="6" cy="6" r="3.3" fill="currentColor"/>' }, // 止まった点
+  block: { ja: '承認待ち', svg: '<path d="M4 5.6V4.2a2 2 0 0 1 4 0v1.4" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="2.4" y="5.4" width="7.2" height="5.2" rx="1.2" fill="currentColor"/>' }, // 鍵
+  gone: { ja: 'いない', svg: '<path d="M3.6 3.6l4.8 4.8M8.4 3.6l-4.8 4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>' }, // ×
+};
+const AGENT_KEYS = ['work', 'idle', 'block', 'gone'];
+const agentKey = (w) => (w.state !== 'running' ? 'gone' : ({ working: 'work', idle: 'idle', done: 'idle', blocked: 'block', gone: 'gone' })[w.status] || 'idle');
+const svgMark = (cls, vb, body) => h('span', { class: cls, 'aria-hidden': 'true', innerHTML: `<svg viewBox="${vb}" focusable="false">${body}</svg>` });
+const agentGlyph = (key) => svgMark(`ag ag-${key}`, '0 0 12 12', AGENT_GLYPH[key].svg);
+
+// 報告書の段階: 着手前 → 進行中 → 完了 の3つの点を、進んだところまで塗る。質問・中断は2つ目に「?」「×」、報告なしは全部空
+const REPORT_STEPS = { 着手前: ['on', 'off', 'off'], 進行中: ['on', 'on', 'off'], 完了: ['on', 'on', 'on'], 質問: ['on', 'q', 'off'], 中断: ['on', 'x', 'off'], なし: ['off', 'off', 'off'] };
+const REPORT_KEYS = ['着手前', '進行中', '完了', '質問', '中断', 'なし'];
+const REPORT_CLS = { 着手前: 'todo', 進行中: 'doing', 完了: 'done', 質問: 'q', 中断: 'x', なし: 'none' };
+function reportSteps(report) {
+  const r = REPORT_STEPS[report] ? report : 'なし';
+  const dot = (kind, i) => {
+    const x = 5 + i * 11;
+    if (kind === 'q') return `<g class="q"><circle cx="${x}" cy="6" r="5" fill="currentColor"/><path d="M${x - 1.6} 4.4a1.6 1.6 0 1 1 2.2 1.5c-.5.2-.6.5-.6 1v.3" fill="none" stroke="var(--card)" stroke-width="1.3" stroke-linecap="round"/><circle cx="${x}" cy="9" r=".8" fill="var(--card)"/></g>`;
+    if (kind === 'x') return `<g class="x"><circle cx="${x}" cy="6" r="5" fill="currentColor"/><path d="M${x - 2} 4l4 4M${x + 2} 4l-4 4" stroke="var(--card)" stroke-width="1.4" stroke-linecap="round"/></g>`;
+    return kind === 'on' ? `<circle class="on" cx="${x}" cy="6" r="3.4" fill="currentColor"/>` : `<circle class="off" cx="${x}" cy="6" r="3" fill="none" stroke="currentColor" stroke-width="1.2"/>`;
+  };
+  const k = REPORT_STEPS[r];
+  const line = (i) => `<path class="${k[i + 1] === 'on' ? 'on' : 'off'}" d="M${8.4 + i * 11} 6h4.2" stroke="currentColor" stroke-width="1.2"/>`;
+  return svgMark(`rp rp-${REPORT_CLS[r]}`, '0 0 32 12', line(0) + line(1) + k.map(dot).join(''));
+}
+
+// 報告書の更新からの日数を短く（「27日」）。古いほど薄く（data-age）
+function ageShort(iso) {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  const text = s < 3600 ? `${Math.max(1, Math.round(s / 60))}分` : s < 129600 ? `${Math.round(s / 3600)}時間` : `${Math.floor(s / 86400)}日`;
+  return { text, age: s < 86400 ? 'new' : s < 7 * 86400 ? 'days' : 'old' };
+}
+
+// 箱の右に出す詳細: 記号（エージェント・報告の段階・日数）・ID（箱のラベルと違うときだけ）・題。長いと1行で切る（全文は title）。
+// 取り込み待ちの日数は、箱の「放置 N日」と同じなので詳細には出さない（title の文には残る）。
 function workerDetail(w) {
   const k = workerKind(w) || 'idle';
+  const text = workerStateText(w);
+  const age = w.reportUpdated ? ageShort(w.reportUpdated) : null;
   return h('span', { class: `lb-detail k-${k}`, title: workerTitle(w) },
+    h('span', { class: 'dt-marks', role: 'img', title: text, 'aria-label': text },
+      agentGlyph(agentKey(w)), reportSteps(w.report || 'なし'),
+      h('span', { class: 'dt-age', 'data-age': age ? age.age : null, 'aria-hidden': 'true', text: age ? age.text : '' })), // 日数が無くても幅は取る（題の頭を揃える）
     w.label && w.label !== w.id ? h('b', { class: 'dt-id', text: w.id }) : null,
-    h('span', { class: 'dt-state', text: workerStateText(w) }),
     w.title ? h('span', { class: 'dt-title', text: w.title }) : null);
 }
-// 状態の色の凡例（図の下に1か所）
-const lbLegend = () => h('p', { class: 'legend lb-legend', 'aria-label': '作業セッションの状態の色' },
-  W_KINDS.map((k) => h('span', { class: `member mini k-${k}` }, h('span', { class: 'av' }), h('span', { class: 'lg-t', text: KIND_STATUS_JA[k] }))));
+// 凡例（図の下に1か所）: 箱の色・エージェントの記号・報告の段階
+const lbLegend = () => h('p', { class: 'legend lb-legend', 'aria-label': '作業セッションの凡例' },
+  h('span', { class: 'lg-g' }, h('span', { class: 'lg-h', text: '箱の色' }),
+    W_KINDS.map((k) => h('span', { class: `member mini k-${k}` }, h('span', { class: 'av' }), h('span', { class: 'lg-t', text: KIND_STATUS_JA[k] })))),
+  h('span', { class: 'lg-g' }, h('span', { class: 'lg-h', text: 'エージェント' }),
+    AGENT_KEYS.map((k) => h('span', { class: 'lg-i' }, agentGlyph(k), h('span', { class: 'lg-t', text: AGENT_GLYPH[k].ja })))),
+  h('span', { class: 'lg-g' }, h('span', { class: 'lg-h', text: '報告' }),
+    REPORT_KEYS.map((r) => h('span', { class: 'lg-i' }, reportSteps(r), h('span', { class: 'lg-t', text: r }))),
+    h('span', { class: 'lg-i lg-note', text: '数字＝報告の更新から（古いほど薄い）' })));
 
 // 返事待ちの件数を玉（pip）で。多いほど色が強くなる（data-level）
 const PIP_MAX = 8;
