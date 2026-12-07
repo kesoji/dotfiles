@@ -88,8 +88,13 @@ export { resolveTodoPath };
 const ALERT_KINDS_DEFAULT = ['blocked', 'start-blocked', 'deploy-failed', 'stalled', 'gone', 'question'];
 const SKILL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SETTLED = new Set(['idle', 'done', 'blocked']);
-// 見張りの対象にする台帳の状態。setup-failed / start-failed は人が見るまで動かないので見張らない。
+// 見張りの対象にする台帳の状態。setup-failed は人が見るまで動かないので見張らない。
+// start-failed は、最初の指示が届いたか分からないまま止めたもの。そのときの状態（lastSeen）を残してあれば見張る＝
+// あとで動き出したら（人が Enter を押した等）、ターンの終わりを出来事として拾う（拾えずに cos status で見つけたことがあった）。
 const WATCHED = new Set(['running', 'start-blocked']);
+export function isWatched(w) {
+  return WATCHED.has(w.state) || (w.state === 'start-failed' && Boolean(w.lastSeen));
+}
 const DEFAULT_CFG = {
   worktreeDir: '.claude/worktrees',
   branchPrefix: 'cos/',
@@ -243,6 +248,23 @@ export function detectEvents(workers, agents) {
     }
   }
   return { events, seen };
+}
+
+// 最初の指示が、送られずに入力欄に残っているか（herdr の agent prompt が agent_prompt_stalled を返したとき）。
+// 入力欄は画面の最後の2本の横線のあいだ（Claude Code）。横線が無ければ画面の最後の 12 行を見る。
+// 折り返し・枠・行頭の「❯」を除いて、指示の頭か尻尾（24 字）があれば残っているとみなす。長い貼り付けの印でもよい。
+const INPUT_RULE_RE = /^\s*[╭╰]?[─━]{10,}[╮╯]?\s*$/;
+export function promptLeftInInput(screen, prompt) {
+  const lines = String(screen ?? '').split(/\r?\n/);
+  const rules = lines.map((l, i) => (INPUT_RULE_RE.test(l) ? i : -1)).filter((i) => i >= 0);
+  const box = (rules.length >= 2 ? lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]) : lines.slice(-12)).join('\n');
+  if (/\[Pasted text/.test(box)) return true;
+  const squash = (t) => String(t).replace(/[\s│|❯>]/g, '');
+  const got = squash(box);
+  const want = squash(prompt);
+  if (!got || !want) return false;
+  const n = Math.min(24, want.length);
+  return got.includes(want.slice(0, n)) || got.includes(want.slice(-n));
 }
 
 // 画面の末尾に API のエラーが出ているか（応答の途中で切れて、入力待ちのまま止まった印）。
@@ -1608,20 +1630,72 @@ function cmdSpawn(argv) {
 
 // 最初の指示を送り、エージェントが動き出したことを確かめて running にする。
 function sendFirst(ctx, w) {
+  let stalled = null;
   try {
     withAgentName(w, () => herdr(['agent', 'prompt', w.agent, firstPrompt(w), '--wait', '--timeout', '20000']));
   } catch (e) {
-    // timeout = まだ動いている（良い知らせ）。それ以外は届いたか分からない＝二重送信を避けて人に見せる。
-    if (e.code !== 'timeout') {
-      setWorker(ctx, w.id, { state: 'start-failed' });
-      die(`最初の指示が届いたか確かめられませんでした（${e.code}: ${e.message}）。もう一度送る前に cos read ${w.id} で画面を見てください`);
+    // timeout = まだ動いている（良い知らせ）。agent_prompt_stalled = 入れた指示で動き出さなかった（Enter が効かずに
+    // 入力欄に残ったことが2回あった）＝下で入力欄を見て Enter を送り直す。それ以外は届いたか分からない＝二重送信を避けて人に見せる。
+    if (e.code === 'agent_prompt_stalled') stalled = e;
+    else if (e.code !== 'timeout') failFirst(ctx, w, `最初の指示が届いたか確かめられませんでした（${e.code}: ${e.message}）。もう一度送る前に cos read ${w.id} で画面を見てください`);
+  }
+  if (stalled) {
+    const r = resubmitFirst(w);
+    logEvent(ctx, { id: w.id, kind: 'first-resubmit', ok: r.ok, enters: r.enters, why: r.why });
+    if (!r.ok) {
+      failFirst(ctx, w, `最初の指示が届いたか確かめられませんでした（${stalled.code}: ${stalled.message}）。${r.why === 'not-in-input'
+        ? '入力欄に指示が見当たらないので Enter は送っていません'
+        : `入力欄に残っていた指示に Enter を ${r.enters} 回送りましたが動き出しませんでした`}。cos read ${w.id} で画面を見てください（あとで動き出せば見張りが拾います）`);
     }
+    console.error(`cos: ${w.id} の最初の指示が入力欄に残っていたので、Enter を送り直しました（${r.enters} 回目で動き出しました）`);
   }
   const a = withAgentName(w, () => herdr(['agent', 'get', w.agent])).result.agent;
   // すでにターンが終わっていた（速い・承認待ち）なら lastSeen を空けておく＝見張りが出来事として拾う。
   const lastSeen = a.agent_status === 'working' ? { status: a.agent_status, seq: a.state_change_seq ?? null } : null;
   // 会話のセッション ID は、エージェント名が herdr から外れたときに付け直す先を探すのに使う（relinkTarget）。
   setWorker(ctx, w.id, { state: 'running', lastSeen, startedAt: now(), agentSession: a.agent_session?.value ?? w.agentSession ?? null });
+}
+
+// 最初の指示が入力欄に残って動かないとき、残っているのを確かめてから Enter を送り直す（tries 回まで）。
+// 入力欄が空なら送らない（Enter だけでは何も起きないが、届いたかどうか分からないものを人に見せる）。
+// 返すのは { ok, enters, why }。ok = working か blocked になった（blocked は承認の画面＝見張りが拾う）。
+function resubmitFirst(w, { tries = 3, waitMs = 8000 } = {}) {
+  let enters = 0;
+  for (let i = 0; i < tries; i++) {
+    let status = null;
+    try { status = withAgentName(w, () => herdr(['agent', 'get', w.agent])).result.agent.agent_status; } catch { /* 下で画面を見る */ }
+    if (status === 'working' || status === 'blocked') return { ok: true, enters, why: null };
+    let screen = '';
+    try { screen = herdr(['pane', 'read', w.pane, '--source', 'visible', '--lines', '60'], { json: false }); } catch { /* 空の画面＝送らない */ }
+    if (!promptLeftInInput(screen, firstPrompt(w))) return { ok: false, enters, why: 'not-in-input' };
+    try {
+      herdr(['pane', 'send-keys', w.pane, 'Enter'], { json: false });
+      enters++;
+    } catch {
+      return { ok: false, enters, why: 'send-keys-failed' };
+    }
+    try {
+      withAgentName(w, () => herdr(['agent', 'wait', w.agent, '--until', 'working', '--until', 'blocked', '--timeout', String(waitMs)]));
+      return { ok: true, enters, why: null };
+    } catch {
+      // まだ動かない＝もう一度画面を見る
+    }
+  }
+  return { ok: false, enters, why: 'still-idle' };
+}
+
+// 最初の指示が届いたか分からないまま止める。そのときのエージェントの状態を lastSeen に残す＝
+// 見張り（isWatched）が、あとで状態が変わったら出来事として拾い、動き出していれば running に戻す。
+function failFirst(ctx, w, msg) {
+  let lastSeen = null;
+  try {
+    const a = withAgentName(w, () => herdr(['agent', 'get', w.agent])).result.agent;
+    lastSeen = { status: a.agent_status, seq: a.state_change_seq ?? null };
+  } catch {
+    // 状態が読めなければ見張らない（従来どおり人が見る）
+  }
+  setWorker(ctx, w.id, { state: 'start-failed', lastSeen, lastSeenAt: lastSeen ? now() : undefined });
+  die(msg);
 }
 
 function cmdSend(argv) {
@@ -1690,7 +1764,7 @@ async function cmdWatch(argv) {
   // シグナルでも exit の後始末（lock・見張りの印）を走らせる
   for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) process.on(sig, () => process.exit(128 + n));
   // 時間切れ: --timeout が無ければ、動いている作業セッションが0本なら長く待つ（何も起きない起床を減らす）
-  const timeoutMs = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter((w) => WATCHED.has(w.state)).length) * 1000;
+  const timeoutMs = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter(isWatched).length) * 1000;
   const interval = ctx.cfg.retroIntervalDays;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'watch');
   // 期限の記録が無ければここで作る（期間の始まり＝台帳の最初の依頼）。
@@ -1713,7 +1787,7 @@ async function cmdWatch(argv) {
   for (;;) {
     beat();
     const led = readLedger(ctx);
-    const ws = Object.values(led.workers).filter((w) => WATCHED.has(w.state));
+    const ws = Object.values(led.workers).filter(isWatched);
     // 作業セッションが0本なら herdr に問い合わせない（0本でも見張りは終わらない＝振り返りの期限を待つ）。
     const agents = ws.length > 0 ? herdr(['agent', 'list']).result.agents : [];
     // エージェント名が herdr から外れた作業セッションは付け直す（付け直せなかったものはこの見張りでは試し直さない）
@@ -1727,7 +1801,16 @@ async function cmdWatch(argv) {
     const { events, seen } = ws.length > 0 ? detectEvents(ws, agents) : { events: [], seen: {} };
     if (Object.keys(seen).length > 0) {
       updateLedger(ctx, (l) => {
-        for (const [id, st] of Object.entries(seen)) if (l.workers[id]) Object.assign(l.workers[id], { lastSeen: st, lastSeenAt: now() });
+        for (const [id, st] of Object.entries(seen)) {
+          const x = l.workers[id];
+          if (!x) continue;
+          Object.assign(x, { lastSeen: st, lastSeenAt: now() });
+          // start-failed のまま状態が変わった＝最初の指示のあと動き出した。running に戻す（いなくなったものは戻さない）。
+          if (x.state === 'start-failed' && st.status !== 'gone') {
+            Object.assign(x, { state: 'running', startedAt: x.startedAt ?? now(), recoveredAt: now() });
+            logEvent(ctx, { id, kind: 'start-recovered', status: st.status });
+          }
+        }
       });
     }
     // 終わったまま「進行中」で動かない・「質問」が放置された作業セッション（同じ周で出来事が出ている作業セッションは除く）
@@ -1786,6 +1869,7 @@ async function cmdWatch(argv) {
         const w = led.workers[ev.id];
         ev.report = readReport(w).state;
         ev.startBlocked = w.state === 'start-blocked' || undefined;
+        ev.startFailed = (w.state === 'start-failed' && ev.status !== 'gone') || undefined; // 最初の指示が止まったあと動き出した
         if (ev.status === 'idle' || ev.status === 'done' || ev.status === 'stalled') {
           const a = findAgent(w, agents);
           try {
@@ -1829,7 +1913,7 @@ async function cmdWatch(argv) {
             ? `報告書が「質問」のまま ${ctx.cfg.stallMin} 分以上、誰も答えていない（ユーザーに伝えたか確かめ、答えが出ていれば cos send で渡す）`
             : `ターンが終わったまま ${ctx.cfg.stallMin} 分以上動いていない（止まった疑い。cos read で画面を見る）`,
         }[ev.status];
-        console.log(`${ev.id}（${ev.agent}）: ${what}・報告書の状態「${ev.report ?? '読めない'}」${ev.startBlocked ? '・まだ依頼書を渡していない（片付いたら cos send --first）' : ''}${ev.apiError ? `・画面に API のエラー（応答の途中で切れて止まった。cos send ${ev.id} --seen で続きを促す）` : ''}`);
+        console.log(`${ev.id}（${ev.agent}）: ${what}・報告書の状態「${ev.report ?? '読めない'}」${ev.startBlocked ? '・まだ依頼書を渡していない（片付いたら cos send --first）' : ''}${ev.startFailed ? '・最初の指示が止まっていたが、そのあと動き出した（running に戻しました）' : ''}${ev.apiError ? `・画面に API のエラー（応答の途中で切れて止まった。cos send ${ev.id} --seen で続きを促す）` : ''}`);
       }
       for (const ev of deployEvents) console.log(deployLine(ev));
       for (const ev of answeredEvents) console.log(ev.event === 'message' ? messageLine(ev) : answeredLine(ev));
@@ -1837,7 +1921,7 @@ async function cmdWatch(argv) {
       // 急ぐ種類は音と通知で知らせる（ユーザーが CoS の画面を見ていなくても気づけるように）
       const rang = [];
       // cos close で片付けた直後の作業セッションは gone として拾われるが、CoS が自分で終わらせたので鳴らさない
-      const closedNow = new Set(Object.values(readLedger(ctx).workers).filter((w) => !WATCHED.has(w.state)).map((w) => w.id));
+      const closedNow = new Set(Object.values(readLedger(ctx).workers).filter((w) => !isWatched(w)).map((w) => w.id));
       for (const ev of [...events, ...deployEvents]) {
         if (ev.status === 'gone' && closedNow.has(ev.id)) continue;
         const a = alertFor(ev, ctx.cfg.alertOn);
@@ -2949,27 +3033,51 @@ function lastTurnAssistantText(lines) {
 }
 
 // 同じく、assistant の記録ごとの文の並び（空の記録は除く）。最後の要素が、そのターンで最後に出した文。
-function lastTurnAssistantTexts(lines) {
-  let texts = [];
+// ターンの区切り: promptId（Stop フックの入力の prompt_id）があれば、user の記録の promptId が同じあいだの assistant の文だけ。
+// 無い・会話ログに見つからない（前の版の Claude Code）ときは、人の発言か、ターンを始めた記録（turnPromptId がある＝
+// 裏のコマンドの終わりの知らせ <task-notification> など）で区切る。人の発言だけで区切ると、知らせで始まったターンに
+// 前のターンの文が残り、前のターンの「進めているもの」を読んで止めた（12/5〜12/6 に3回）。
+export function lastTurnAssistantTexts(lines, promptId = null) {
+  const recs = [];
   for (const line of lines) {
     let rec;
     try { rec = JSON.parse(line); } catch { continue; }
-    if (rec.isSidechain) continue;
+    if (rec && !rec.isSidechain) recs.push(rec);
+  }
+  const byPrompt = promptId && recs.some((r) => r.type === 'user' && r.promptId === promptId);
+  let texts = [];
+  let cur = null;
+  for (const rec of recs) {
     const content = rec.message?.content;
-    if (rec.type === 'user' && !rec.isMeta) {
+    if (rec.type === 'user') {
+      if (byPrompt) {
+        if (rec.promptId) cur = rec.promptId;
+        continue;
+      }
+      if (rec.isMeta) continue;
       const isHuman = typeof content === 'string'
         ? !content.startsWith('<')
         : Array.isArray(content) && !content.some((c) => c?.type === 'tool_result')
           && content.some((c) => c?.type === 'text' && !String(c.text).startsWith('<'));
-      if (isHuman) texts = [];
+      if (isHuman || rec.turnPromptId) texts = [];
       continue;
     }
+    if (byPrompt && cur !== promptId) continue;
     if (rec.type === 'assistant' && Array.isArray(content)) {
       const t = content.filter((c) => c?.type === 'text' && c.text).map((c) => c.text);
       if (t.some((x) => x.trim())) texts.push(t.join('\n'));
     }
   }
   return texts;
+}
+
+// Stop フックの入力の last_assistant_message（このターンの最後の文）を、会話ログから読んだ文の並びの最後に足す。
+// フックが走る時点では、最後の文がまだ会話ログに書き込まれていないことがある（12/5 の記録: 最後の文の行は、
+// フックの止めた記録より前の時刻なのに、フックは一つ前の文を読んでいた）。同じ文がもう最後にあれば足さない。
+export function withLastMessage(texts, lastMessage) {
+  if (typeof lastMessage !== 'string' || !lastMessage.trim()) return texts;
+  if (texts.length && texts[texts.length - 1].trim() === lastMessage.trim()) return texts;
+  return [...texts, lastMessage];
 }
 
 // ---- 「進めているもの」の各項目に、実際に動いているものの印を求める（同じ Stop フックで見る）----
@@ -3356,11 +3464,13 @@ function answerHook() {
     let input = {};
     try { input = JSON.parse(readFileSync(0, 'utf8') || '{}'); } catch { input = {}; }
     if (input.stop_hook_active) return;
-    if (!input.transcript_path || !existsSync(input.transcript_path)) return;
+    const hasLog = Boolean(input.transcript_path) && existsSync(input.transcript_path);
+    if (!hasLog && !input.last_assistant_message) return;
     let ctx;
     try { ctx = repoCtx(input.cwd || startDir()); } catch { return; }
     const env = process.env;
-    const texts = lastTurnAssistantTexts(readFileSync(input.transcript_path, 'utf8').split('\n'));
+    const logTexts = hasLog ? lastTurnAssistantTexts(readFileSync(input.transcript_path, 'utf8').split('\n'), input.prompt_id ?? null) : [];
+    const texts = withLastMessage(logTexts, input.last_assistant_message);
     // 片方の材料が読めなくても、もう片方は見る
     let pending = null;
     try { pending = pendingAnswers(ctx); } catch { /* 回答の検査だけ飛ばす */ }
@@ -4304,6 +4414,95 @@ function selfTestWatchGuards(assert) {
   }
 }
 
+// 最初の指示が入力欄に残ったか（cos spawn の Enter の送り直し）と、start-failed を見張るか。
+function selfTestFirstPrompt(assert) {
+  const w = { brief: '/r/.cos/x/brief.md', report: '/r/.cos/x/report.md' };
+  const P = firstPrompt(w);
+  const rule = '─'.repeat(60);
+  const screen = (box) => ['', '✻ Welcome', '', rule, ...box, rule, '  ⏵⏵ auto mode on'].join('\n');
+  // 折り返して入力欄に残っている
+  const half = Math.floor(P.length / 2);
+  assert(promptLeftInInput(screen([`❯ ${P.slice(0, half)}`, `  ${P.slice(half)}`]), P), 'first: 折り返して入力欄に残った指示を見つける');
+  assert(promptLeftInInput(screen([`❯ ${P}`]), P), 'first: 1行で残った指示を見つける');
+  assert(!promptLeftInInput(screen(['❯ ']), P), 'first: 入力欄が空なら残っていない');
+  // 送った指示が上の会話に出ていても、入力欄が空なら残っていない
+  assert(!promptLeftInInput([`> ${P}`, '', '⏺ 読みます', rule, '❯ ', rule, 'x'].join('\n'), P), 'first: 会話の中の指示は数えない');
+  assert(!promptLeftInInput(screen(['❯ 別の文']), P), 'first: 別の文なら残っていない');
+  assert(promptLeftInInput(screen(['❯ [Pasted text #1 +3 lines]']), P), 'first: 長い貼り付けの印');
+  // 枠の角がある入力欄（前の版の Claude Code）・横線の無い画面
+  assert(promptLeftInInput([`╭${'─'.repeat(40)}╮`, `│ > ${P.slice(0, 30)} │`, `│ ${P.slice(30)} │`, `╰${'─'.repeat(40)}╯`].join('\n'), P), 'first: 角のある枠');
+  assert(promptLeftInInput(`xx\n> ${P}\n`, P) && !promptLeftInInput('', P) && !promptLeftInInput(null, P), 'first: 横線が無ければ最後の行を見る・空の画面');
+  // 見張りの対象: start-failed は止めたときの状態が残っていれば見張る
+  assert(isWatched({ state: 'running' }) && isWatched({ state: 'start-blocked' }), 'first: running / start-blocked は見張る');
+  assert(isWatched({ state: 'start-failed', lastSeen: { status: 'idle', seq: 4 } }), 'first: 状態を残した start-failed は見張る');
+  assert(!isWatched({ state: 'start-failed', lastSeen: null }) && !isWatched({ state: 'setup-failed' }) && !isWatched({ state: 'closed' }), 'first: 状態の無い start-failed・setup-failed・closed は見張らない');
+  // 止めたときの状態（idle の seq 4）から変わったら、出来事として拾う（人が Enter を押してターンが終わった）
+  const sf = { id: 'S', agent: 's', state: 'start-failed', lastSeen: { status: 'idle', seq: 4 } };
+  assert(detectEvents([sf], [{ name: 's', agent_status: 'idle', state_change_seq: 4 }]).events.length === 0, 'first: 止めたときのままなら出さない');
+  const moved = detectEvents([sf], [{ name: 's', agent_status: 'idle', state_change_seq: 6 }]);
+  assert(moved.events.length === 1 && moved.events[0].status === 'idle', 'first: 動いて終わったら idle を拾う');
+  const working = detectEvents([sf], [{ name: 's', agent_status: 'working', state_change_seq: 5 }]);
+  assert(working.events.length === 0 && working.seen.S?.status === 'working', 'first: 動き出したことは記録する（running に戻す材料）');
+}
+
+// Stop フックが読むのは今のターンの文だけ（裏のコマンドの知らせで始まったターン・最後の文が会話ログにまだ無いとき）。
+// 12/5 の再現: ターン A の最後の文に「見張り bdead0001」（今は終わっている）、ターン B は知らせで始まり、
+// 見張りを張り直して「見張り blive0001」だけを書いた。会話ログに B の最後の文がまだ無くても止めない。
+function selfTestStopHookTurn(assert) {
+  const J = (o) => JSON.stringify(o);
+  const A = '## 進めているもの\n- 見張り bdead0001';
+  const B = '張り直しました。\n\n**進めているもの**\n- 見張り blive0001';
+  const turnA = [
+    J({ type: 'user', promptId: 'pA', turnPromptId: 'pA', message: { content: '様子は？' } }),
+    J({ type: 'assistant', message: { content: [{ type: 'text', text: A }] } }),
+  ];
+  const turnB = [
+    J({ type: 'user', promptId: 'pB', turnPromptId: 'pB', promptSource: 'system', message: { content: '<task-notification>\n<task-id>bdead0001</task-id>\n</task-notification>' } }),
+    J({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }] } }),
+    J({ type: 'user', promptId: 'pB', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'running in background with ID: blive0001' }] } }),
+  ];
+  const finalB = J({ type: 'assistant', message: { content: [{ type: 'text', text: B }] } });
+  const noLast = [...turnA, ...turnB];
+  // ターンの区切り
+  assert(lastTurnAssistantTexts(noLast, 'pB').length === 0, 'turn: prompt_id のターンの文だけ（A の文を持ち込まない）');
+  assert(lastTurnAssistantTexts(noLast).length === 0, 'turn: prompt_id が無くても、知らせで始まったターンで区切る');
+  assert(JSON.stringify(lastTurnAssistantTexts([...noLast, finalB], 'pB')) === JSON.stringify([B]), 'turn: 書き込まれていれば B の最後の文');
+  assert(JSON.stringify(lastTurnAssistantTexts(noLast, 'pA')) === JSON.stringify([A]), 'turn: prompt_id で前のターンも選べる');
+  assert(JSON.stringify(lastTurnAssistantTexts(turnA, 'pZ')) === JSON.stringify([A]), 'turn: 会話ログに無い prompt_id なら従来の区切り');
+  // フックで止めた続き（isMeta の user・同じ promptId）は同じターン
+  const cont = [...noLast, finalB, J({ type: 'user', isMeta: true, promptId: 'pB', message: { content: 'Stop hook feedback: …' } }), J({ type: 'assistant', message: { content: [{ type: 'text', text: '直しました' }] } })];
+  assert(lastTurnAssistantTexts(cont, 'pB').length === 2 && lastTurnAssistantTexts(cont).length === 2, 'turn: フックの続きは同じターン');
+  // last_assistant_message を最後に足す（同じ文は二重にしない）
+  assert(JSON.stringify(withLastMessage([], B)) === JSON.stringify([B]) && withLastMessage([B], `${B}\n`).length === 1, 'turn: 最後の文を足す・同じなら足さない');
+  assert(withLastMessage(['x'], undefined).length === 1 && withLastMessage(['x'], '  ').length === 1, 'turn: 最後の文が無ければそのまま');
+  // フックを実際に動かす（会話ログに B の最後の文が無く、入力の last_assistant_message にだけある）
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-stop-turn-selftest-'));
+  try {
+    const sid = 'sess-turn';
+    const proj = join(tmp, 'projects', 'proj');
+    mkdirSync(proj, { recursive: true });
+    const transcript = join(proj, `${sid}.jsonl`);
+    writeFileSync(transcript, `${noLast.join('\n')}\n`);
+    const tasks = join(tmp, `claude-${process.getuid?.() ?? 0}`, 'proj', sid, 'tasks');
+    mkdirSync(tasks, { recursive: true });
+    writeFileSync(join(tasks, 'bdead0001.output'), '{"event":"timeout"}\n[exited with code 0]\n');
+    writeFileSync(join(tasks, 'blive0001.output'), '');
+    const env = { ...process.env, COS_CHIEF: '1', COS_DIR: join(tmp, 'state'), CLAUDE_CODE_TMPDIR: tmp, COS_INBOX_DIR: join(tmp, 'inbox'), COS_INBOX_NOTIFY: '0' };
+    delete env.COS_WORKER_ID;
+    delete env.COS_ROOT;
+    const hook = (input) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'answer', 'hook'], { cwd: SKILL_DIR, env, input: JSON.stringify({ cwd: SKILL_DIR, transcript_path: transcript, session_id: sid, ...input }), encoding: 'utf8', timeout: 20_000 });
+    const ok = hook({ prompt_id: 'pB', last_assistant_message: B });
+    assert(ok.status === 0 && ok.stdout === '', `turn: 張り直した見張りだけなら止めない（12/5 の再現） ${JSON.stringify([ok.stdout, ok.stderr])}`);
+    const old = hook({ last_assistant_message: B });
+    assert(old.status === 0 && old.stdout === '', `turn: prompt_id が無くても止めない ${JSON.stringify(old.stdout)}`);
+    // 本当に終わった見張りを書いたなら止める（検査そのものは効いている）
+    const bad = hook({ prompt_id: 'pB', last_assistant_message: A });
+    assert(bad.status === 0 && bad.stdout.includes('"block"') && bad.stdout.includes('bdead0001'), `turn: 終わった見張りを書けば止める ${JSON.stringify(bad.stdout)}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // cos inbox pending-hook: 答えあり未配達→出る／配達済み→出ない／他の CoS 宛て→出ない／壊れていても終了コード 0。
 function selfTestPendingHook(assert) {
   const tmp = mkdtempSync(join(tmpdir(), 'cos-pending-hook-selftest-'));
@@ -4354,6 +4553,8 @@ function selfTest() {
   selfTestAlert(assert);
   selfTestLand(assert);
   selfTestWatchGuards(assert);
+  selfTestFirstPrompt(assert);
+  selfTestStopHookTurn(assert);
   selfTestPendingHook(assert);
   selfTestInbox(assert);
   selfTestTodoFile(assert);
