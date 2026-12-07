@@ -141,6 +141,8 @@ const DEFAULT_CFG = {
   askCategories: [],
   // 受け箱: 報告書が「完了」のままこの日数たっても片付いていない作業セッションに、cos watch が確認依頼（review）を出す（0 で出さない）。
   staleDoneReviewDays: 3,
+  // cos send: 同じ作業セッションへの追加の指示がこの回数を超えたら、区切って取り込むよう注意する（止めない・0 で出さない）。
+  sendWarnAt: 8,
   // 受け箱: 画面に出す CoS の名前（空ならリポジトリの名前。サブディレクトリの CoS は <名前>/<sub>）。
   chiefName: '',
   // cos spawn: 道具が作業ツリーに残す作業ファイルの置き場所。対象のリポジトリの info/exclude に足す（未コミットで land・close が止まらないように）。
@@ -566,6 +568,14 @@ export function briefBody(rendered) {
   const mark = '\n## 依頼\n\n';
   const i = rendered.indexOf(mark);
   return i < 0 ? null : rendered.slice(i + mark.length).trim();
+}
+
+// cos send の注意。追加の指示が limit 回を超えたら、区切って取り込む・残りは別の依頼で立てる、を促す文を返す（無ければ null）。
+// 1つの作業セッションに感想を送り足し続けると、どこで何が決まったか追えなくなり、取り込みも遅れる。
+export function sendWarning(id, count, limit) {
+  const n = Number(limit);
+  if (!(n > 0) || count <= n) return null;
+  return `注意: ${id} への追加の指示はこれで ${count} 回目です（sendWarnAt ${n}）。いったん区切って取り込み、残りの直しは別の項目で立てることを考えてください。`;
 }
 
 // 台帳の1件と出来事の記録から、振り返りの数字を出す。
@@ -1765,6 +1775,8 @@ function cmdSend(argv) {
   setWorker(ctx, id, { lastSendAt: now() });
   noteChiefSession(ctx, chiefSessionFromEnv(), 'send');
   console.log(`${id}（${w.agent}）に送りました`);
+  const warn = sendWarning(id, requestStats(w, readEvents(ctx)).sends, ctx.cfg.sendWarnAt);
+  if (warn) console.error(warn);
 }
 
 async function cmdWatch(argv) {
@@ -4780,6 +4792,7 @@ function selfTest() {
   ];
   const rs = requestStats({ id: 'P', createdAt: '2026-11-08T06:35:23.415Z' }, evs);
   assert(rs.sends === 1 && rs.questions === 2 && rs.blocked === 1, 'requestStats 回数');
+  assert(sendWarning('x', 8, 8) === null && sendWarning('x', 9, 8)?.includes('9 回目') && sendWarning('x', 99, 0) === null, 'sendWarning');
   assert(rs.doneAt === '2026-11-08T08:00:00Z' && rs.forced === false, 'requestStats 完了と片付け方');
   // 会話ログからユーザーが打った発言だけを拾う
   const at = (hms) => `2026-11-08T12:${hms}.000Z`;
