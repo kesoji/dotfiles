@@ -571,7 +571,7 @@ function workerKind(w) {
 // 状態の文（例「ターン終了・報告「完了」（27日前）・取り込み待ち 27日」）
 function workerStateText(w) {
   const days = staleDays(w);
-  return `${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}`;
+  return `${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}${w.direct ? '・ユーザーが直接やり取り中' : ''}`;
 }
 function workerTitle(w) {
   return [`${w.id}${w.label && w.label !== w.id ? `「${w.label}」` : ''}`, workerStateText(w), w.title || null].filter(Boolean).join('\n');

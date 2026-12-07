@@ -5,6 +5,7 @@
 //   cos spawn <ID> --brief <file> --label <短い名前> [--title T] [--model M] [--kind claude] [--base REF]
 //                  [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [-- <エージェントへの引数>]
 //   cos rename <ID> <短い名前>
+//   cos direct <ID> [--off]   ユーザーが作業セッションと直接やり取り中の印（見張りがターンの終わりで CoS を起こさない）
 //   cos send <ID> (<text> | --file <file> | --first) [--seen]
 //   cos watch [--timeout 秒(既定 3000)] [--interval 秒(既定 5)]
 //   cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...] | --cancel <ID>
@@ -291,6 +292,20 @@ export function detectStalled(workers, nowMs, stallMs, reportStateOf) {
     out.push({ id: w.id, agent: w.agent, status: 'stalled', seq: ls.seq, report: state });
   }
   return out;
+}
+
+// ユーザーが直接やり取りしている作業セッション（台帳の direct: true＝cos direct <ID>）の出来事を CoS に渡すか。
+// ターンの終わり（idle・done）は報告書が「完了」「進行中」「質問」のどれでも渡さない（ユーザーがその場で見ている）。
+// stalled は画面に API のエラーがあるときだけ渡す。blocked（start-blocked を含む）・gone は今までどおり渡す。
+export function keepDirectEvent(ev) {
+  if (ev.status === 'idle' || ev.status === 'done') return false;
+  if (ev.status === 'stalled') return Boolean(ev.apiError);
+  return true;
+}
+
+// cos watch の時間切れの自動の秒数を決めるときに数える作業セッション（見張りの対象で、direct でないもの）。
+export function countsForTimeout(w) {
+  return isWatched(w) && !w.direct;
 }
 
 // ───── 急ぎの知らせ（cos alert） ─────
@@ -1300,6 +1315,7 @@ export function releaseWatchLock(file, pid = process.pid) {
 }
 
 // cos watch の時間切れ（秒）。--timeout が無ければ、動いている作業セッションが0本なら 10800・いれば 3000。
+// running は countsForTimeout で数えた本数（direct の作業セッションは数えない）。
 export function watchTimeoutSec(optTimeout, running) {
   if (optTimeout != null && optTimeout !== true) return Number(optTimeout);
   return running > 0 ? 3000 : 10800;
@@ -1764,7 +1780,8 @@ async function cmdWatch(argv) {
   // シグナルでも exit の後始末（lock・見張りの印）を走らせる
   for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) process.on(sig, () => process.exit(128 + n));
   // 時間切れ: --timeout が無ければ、動いている作業セッションが0本なら長く待つ（何も起きない起床を減らす）
-  const timeoutMs = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter(isWatched).length) * 1000;
+  // direct（ユーザーが直接やり取り中）の作業セッションは数えない＝それだけなら夜のあいだも長く待つ
+  const timeoutMs = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter(countsForTimeout).length) * 1000;
   const interval = ctx.cfg.retroIntervalDays;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'watch');
   // 期限の記録が無ければここで作る（期間の始まり＝台帳の最初の依頼）。
@@ -1816,6 +1833,29 @@ async function cmdWatch(argv) {
     // 終わったまま「進行中」で動かない・「質問」が放置された作業セッション（同じ周で出来事が出ている作業セッションは除く）
     for (const ev of detectStalled(ws, Date.now(), ctx.cfg.stallMin * 60_000, (w) => readReport(w).state)) {
       if (!seen[ev.id]) events.push(ev);
+    }
+    // ユーザーが直接やり取りしている作業セッション（cos direct）の出来事を絞る（keepDirectEvent）。
+    // stalled は画面に API のエラーがあるときだけ残す。渡さない stalled にも印を付ける（同じ止まりで画面を読み直さない）。
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      const w = led.workers[ev.id];
+      if (!w?.direct) continue;
+      if (ev.status === 'stalled') {
+        const a = findAgent(w, agents);
+        try {
+          if (a) ev.apiError = screenShowsApiError(herdr(['agent', 'read', a.pane_id, '--source', 'recent-unwrapped', '--lines', '15'], { json: false })) || undefined;
+        } catch {
+          // 画面が読めなければ API のエラーは無いとみなす
+        }
+      }
+      if (keepDirectEvent(ev)) continue;
+      events.splice(i, 1);
+      if (ev.status === 'stalled') {
+        updateLedger(ctx, (l) => {
+          if (l.workers[ev.id]) l.workers[ev.id].stallNotified = String(ev.seq);
+        });
+      }
+      logEvent(ctx, { kind: 'direct-quiet', id: ev.id, status: ev.status, seq: ev.seq });
     }
     // 見張り中のデプロイ（登録が無ければ gh を呼ばない・問い合わせは deployPollSec ごと）
     const deployEvents = pollDeploys(ctx, { pollMs: Math.max(ctx.cfg.deployPollSec * 1000, intervalMs), missingMs: ctx.cfg.deployMissingSec * 1000 });
@@ -1870,7 +1910,7 @@ async function cmdWatch(argv) {
         ev.report = readReport(w).state;
         ev.startBlocked = w.state === 'start-blocked' || undefined;
         ev.startFailed = (w.state === 'start-failed' && ev.status !== 'gone') || undefined; // 最初の指示が止まったあと動き出した
-        if (ev.status === 'idle' || ev.status === 'done' || ev.status === 'stalled') {
+        if ((ev.status === 'idle' || ev.status === 'done' || ev.status === 'stalled') && ev.apiError === undefined) {
           const a = findAgent(w, agents);
           try {
             if (a) ev.apiError = screenShowsApiError(herdr(['agent', 'read', a.pane_id, '--source', 'recent-unwrapped', '--lines', '15'], { json: false })) || undefined;
@@ -2151,6 +2191,7 @@ function statusRows(ctx, led, agents, all, headOf, { events = [], staleHours = D
         nameLost: Boolean(a && relinkTarget(w, agents)) || undefined,
         report: rep.state, reportUpdated: rep.mtime, workspace: w.workspace, pane: w.pane,
         branch: w.branch, cwd: w.cwd, repo: w.repo ?? null,
+        direct: (w.state !== 'closed' && w.direct) || undefined,
       };
       if (w.state !== 'closed' && rep.state === '完了') {
         const doneMs = doneSinceMs({ id: w.id, createdAt: w.createdAt, events, reportMtimeMs: rep.mtime ? Date.parse(rep.mtime) : null });
@@ -2208,7 +2249,7 @@ function printRows(rows) {
     const rep = r.report ? `報告「${r.report}」${r.reportUpdated ? `（${ago(r.reportUpdated)}）` : ''}` : '報告なし';
     const st = r.state === 'running' ? r.status : `${r.state}${r.status !== '-' ? `／${r.status}` : ''}`;
     const stale = r.staleDone != null ? `  ${staleLabel(r.staleDone)}` : '';
-    console.log(`  ${r.id}「${r.label ?? '-'}」${r.repo ? ` [${basename(r.repo)}]` : ''}  ${r.agent}${r.nameLost ? '（名前なし・cos send で直る）' : ''}  ${st}  ${rep}  ${r.title !== r.id ? r.title : ''}${stale}`);
+    console.log(`  ${r.id}「${r.label ?? '-'}」${r.repo ? ` [${basename(r.repo)}]` : ''}${r.direct ? '  [直接]' : ''}  ${r.agent}${r.nameLost ? '（名前なし・cos send で直る）' : ''}  ${st}  ${rep}  ${r.title !== r.id ? r.title : ''}${stale}`);
     if (r.where === 'worktree' && r.commits !== undefined) {
       console.log(`      ${r.branch}  コミット ${r.commits}${r.commits ? (r.merged ? '（マージ済み）' : '（未マージ）') : ''}・未コミット ${r.dirty}  ワークスペース ${r.workspace}・ペイン ${r.pane}`);
     } else if (r.where === 'detached' && r.dirty !== undefined) {
@@ -2268,6 +2309,26 @@ function cmdStatus(argv) {
   console.log(retroLine(ctx));
   { const al = answersLine(ctx); if (al) console.log(al); }
   { const il = inboxLine(ctx); if (il) console.log(il); }
+}
+
+// cos direct <ID> [--off]: ユーザーがその作業セッションと直接やり取りしている印を付ける・外す。
+// 印のあいだ cos watch はターンの終わり（idle・done）と API のエラーの無い stalled を出さず、時間切れの本数にも数えず、
+// 完了のままの自動の確認依頼・自動の片付けもしない。blocked・start-blocked・gone・API のエラーは今までどおり出す。cos close で印も消える。
+function cmdDirect(argv) {
+  const { pos, opt } = parseArgs(argv, ['off']);
+  const id = checkId(pos[0]);
+  const ctx = repoCtx();
+  const w = getWorker(ctx, id);
+  const on = !opt.off;
+  if (Boolean(w.direct) === on) {
+    console.log(`${id} は${on ? 'もう直接やり取り中の印が付いています' : '直接やり取り中の印が付いていません'}`);
+    return;
+  }
+  setWorker(ctx, id, on ? { direct: true, directAt: now() } : { direct: undefined, directAt: undefined });
+  logEvent(ctx, { id, kind: on ? 'direct-on' : 'direct-off' });
+  console.log(on
+    ? `${id} に直接やり取り中の印を付けました。cos watch はこの作業セッションのターンの終わりで起こしません（承認待ち・いなくなった・API のエラーは出します）。CoS に戻すなら cos direct ${id} --off、終わったら cos close ${id}`
+    : `${id} の直接やり取り中の印を外しました。次のターンの終わりから cos watch がまた出します`);
 }
 
 function cmdRename(argv) {
@@ -2497,7 +2558,7 @@ function closeWorker(ctx, w, { merged, pushed, dirty, force = false, keepBranch 
   }
   // 片付け方も残す（振り返りの材料）。merged は worktree のときだけ意味がある（作業ツリーを分けない依頼は null）。
   setWorker(ctx, id, {
-    state: 'closed', closedAt: now(), archive,
+    state: 'closed', closedAt: now(), archive, direct: undefined,
     forced: Boolean(force), merged: w.where === 'worktree' ? merged : null,
     ...(pushed ? { pushed } : {}),
     ...(auto ? { autoClosed: auto } : {}),
@@ -3552,6 +3613,7 @@ function chiefStatusFor(c) {
         id: w.id, label: w.label ?? null, title: w.title && w.title !== w.id ? w.title : null, state: w.state,
         status: w.lastSeen?.status ?? null, statusAt: w.lastSeenAt ?? null, report: rep.state, reportUpdated: rep.mtime, createdAt: w.createdAt ?? null,
         replyTo: w.replyTo ?? null, // 元の指示（画面が、送った指示の段階に「作業中」を出す）
+        direct: w.direct || undefined, // ユーザーが直接やり取り中（cos direct）
       };
       if (rep.state === '質問') row.question = reportQuestion(rep.text); // 画面が、CoS が受け箱に出していない質問をカードで出す
       if (rep.state === '完了') {
@@ -4010,7 +4072,8 @@ function autoStaleReviews(ctx, led) {
   const none = { reviews: [], closed: [] };
   const days = Number(ctx.cfg.staleDoneReviewDays);
   if (!(days > 0)) return none;
-  const open = Object.values(led.workers).filter((w) => w.state !== 'closed');
+  // direct（ユーザーが直接やり取り中）の作業セッションには出さない・自動でも片付けない
+  const open = Object.values(led.workers).filter((w) => w.state !== 'closed' && !w.direct);
   if (open.length === 0) return none;
   const stale = staleWorkers({ ...ctx, cfg: { ...ctx.cfg, staleDoneHours: days * 24 } }, open);
   if (stale.length === 0) return none;
@@ -4238,6 +4301,33 @@ function selfTestAlert(assert) {
   assert(alertCommands('info', 'T', 'B', 'linux')[0][1].at(-1) === 'done' && alertCommands('info', 'T', 'B', 'linux').length === 1, 'alert: info は done の音・macOS 以外は予備なし');
   assert(c[1][0] === 'osascript' && c[1][1][1].includes('with title "T"'), 'alert: macOS の予備');
   assert(alertCommands('urgent', 'a"b', 'c\\d', 'darwin')[1][1][1].startsWith('display notification "c\\\\d" with title "a\\"b"'), 'alert: osascript の引用');
+}
+
+// cos direct: ユーザーが直接やり取りしている作業セッションでは、ターンの終わりで CoS を起こさない
+function selfTestDirect(assert) {
+  for (const status of ['idle', 'done']) {
+    for (const report of ['完了', '進行中', '質問']) {
+      assert(!keepDirectEvent({ id: 'D', status, report }), `direct: ${status}（報告書「${report}」）は出さない`);
+    }
+  }
+  assert(keepDirectEvent({ id: 'D', status: 'blocked' }) && keepDirectEvent({ id: 'D', status: 'blocked', startBlocked: true }), 'direct: blocked・start-blocked は出す');
+  assert(keepDirectEvent({ id: 'D', status: 'gone', report: '進行中' }), 'direct: gone は出す');
+  assert(keepDirectEvent({ id: 'D', status: 'stalled', apiError: true }) && !keepDirectEvent({ id: 'D', status: 'stalled', report: '進行中' }), 'direct: stalled は API のエラーのときだけ出す');
+  assert(alertFor({ id: 'D', status: 'blocked' })?.level === 'urgent' && alertFor({ id: 'D', status: 'stalled', apiError: true })?.level === 'urgent', 'direct: 残した出来事の音と通知は今までどおり');
+  // 見張りと同じ順で: detectEvents → keepDirectEvent で絞る
+  const workers = [
+    { id: 'D', agent: 'd', pane: 'pd', kind: 'claude', state: 'running', direct: true, lastSeen: { status: 'working', seq: 1 } },
+    { id: 'N', agent: 'n', pane: 'pn', kind: 'claude', state: 'running', lastSeen: { status: 'working', seq: 1 } },
+  ];
+  const pass = (agents) => detectEvents(workers, agents).events.filter((ev) => !workers.find((w) => w.id === ev.id).direct || keepDirectEvent(ev)).map((ev) => `${ev.id}:${ev.status}`).join();
+  assert(pass([{ name: 'd', pane_id: 'pd', agent: 'claude', agent_status: 'done', state_change_seq: 2 }, { name: 'n', pane_id: 'pn', agent: 'claude', agent_status: 'done', state_change_seq: 2 }]) === 'N:done', 'direct: direct の done は落とし、他の作業セッションの done は出す');
+  assert(pass([{ name: 'd', pane_id: 'pd', agent: 'claude', agent_status: 'blocked', state_change_seq: 2 }, { name: 'n', pane_id: 'pn', agent: 'claude', agent_status: 'working', state_change_seq: 1 }]) === 'D:blocked', 'direct: direct でも blocked は出す');
+  assert(pass([{ name: 'n', pane_id: 'pn', agent: 'claude', agent_status: 'working', state_change_seq: 1 }]) === 'D:gone', 'direct: direct でも gone は出す');
+  // 時間切れの本数
+  const n = (ws) => ws.filter(countsForTimeout).length;
+  assert(n([workers[0]]) === 0 && watchTimeoutSec(undefined, n([workers[0]])) === 10800, 'direct: direct だけなら時間切れは 10800（本数に数えない）');
+  assert(n(workers) === 1 && watchTimeoutSec(undefined, n(workers)) === 3000, 'direct: 他に動いている作業セッションがいれば 3000');
+  assert(n([{ id: 'C', state: 'closed', direct: true }]) === 0, 'direct: 片付けたものは数えない');
 }
 
 function selfTestLand(assert) {
@@ -4559,6 +4649,7 @@ function selfTest() {
   selfTestStall(assert);
   selfTestAlert(assert);
   selfTestLand(assert);
+  selfTestDirect(assert);
   selfTestWatchGuards(assert);
   selfTestFirstPrompt(assert);
   selfTestStopHookTurn(assert);
@@ -5144,6 +5235,9 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos spawn <ID> --brief <file> --label <短い名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [-- 引数]
                                             --repo: 作業ツリーを別のリポジトリに作る（台帳はこのリポジトリ・cos.json の repos で名前を付けられる）
   cos rename <ID> <短い名前>                サイドバーの名前を付け直す
+  cos direct <ID> [--off]                   ユーザーがその作業セッションと直接やり取り中の印（cos status に「直接」）。印のあいだ cos watch は
+                                            ターンの終わり（done・idle、報告書が質問でも）と API のエラーの無い stalled を出さず、時間切れの本数に数えず、
+                                            完了のままの自動の確認依頼・自動の片付けもしない。blocked・gone・API のエラーは今までどおり出す。--off で外す・cos close で消える
   cos send <ID> (<text> | --file <file> | --first) [--seen]   作業中の相手には画面を出して止まる（見たら --seen）
   cos watch [--timeout 秒] [--interval 秒]     出来事か振り返りの期限まで待つ（作業セッション0本でも待つ・CoS は裏で走らせる・CoS ごとに1本だけ・--timeout の既定は0本なら 10800・いれば 3000）
   cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...]
@@ -5208,7 +5302,7 @@ if (isMain) {
   const [cmd, ...rest] = process.argv.slice(2);
   const table = {
     spawn: cmdSpawn, send: cmdSend, watch: cmdWatch, 'deploy-watch': cmdDeployWatch, status: cmdStatus, ls: cmdStatus,
-    report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, answer: cmdAnswer,
+    report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, answer: cmdAnswer,
     'self-test': selfTest, alert: cmdAlert,
     ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a),
     inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile,

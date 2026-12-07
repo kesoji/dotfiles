@@ -493,6 +493,7 @@ main > .chiefs[hidden] { display: none; }
 .lb-detail { min-width: 0; color: var(--sub); font-size: 12px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lb-detail > * + * { margin-left: .7em; }
 .lb-detail .dt-id { color: var(--ink); font-weight: 600; }
+.lb-detail .dt-direct { font-size: .85em; padding: 0 .35em; border: 1px solid currentColor; border-radius: 3px; color: var(--sub); }
 .lb-detail .dt-title { color: var(--ink); }
 .lb-detail .dt-marks { display: inline-flex; align-items: center; gap: 5px; vertical-align: -0.15em; cursor: default; }
 .lb-detail .dt-age { min-width: 2.9em; font-size: .92em; font-variant-numeric: tabular-nums; color: var(--sub); }

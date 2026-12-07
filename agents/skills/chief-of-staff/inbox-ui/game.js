@@ -68,6 +68,7 @@ function workerDetail(w) {
     h('span', { class: 'dt-marks', role: 'img', title: text, 'aria-label': text },
       agentGlyph(agentKey(w)), reportSteps(w.report || 'なし'),
       h('span', { class: 'dt-age', 'data-age': age ? age.age : null, 'aria-hidden': 'true', text: age ? age.text : '' })), // 日数が無くても幅は取る（題の頭を揃える）
+    w.direct ? h('span', { class: 'dt-direct', title: 'ユーザーが直接やり取り中（cos direct。ターンの終わりで CoS を起こさない）', text: '直接' }) : null,
     w.label && w.label !== w.id ? h('b', { class: 'dt-id', text: w.id }) : null,
     w.title ? h('span', { class: 'dt-title', text: w.title }) : null);
 }
