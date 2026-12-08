@@ -516,6 +516,19 @@ export function autoClosedLine(ev) {
   return `${ev.id}${ev.title && ev.title !== ev.id ? `（${ev.title}）` : ''}: 完了のまま残っていたが、${why}で未コミットも無いので、聞かずに片付けた（cos close と同じ・控え ${ev.archive}）${wd}。ユーザーに一言伝える`;
 }
 
+// `gh pr list --head <branch> --state merged --json number,headRefOid` の出力から、先頭が sha と同じ PR を
+// 「PR #N（マージ済み）」の形で返す。無ければ null。
+export function mergedPrFor(out, sha) {
+  let list;
+  try {
+    list = JSON.parse(String(out ?? ''));
+  } catch {
+    return null;
+  }
+  const pr = Array.isArray(list) ? list.find((p) => p && p.headRefOid === sha) : null;
+  return pr ? `PR #${pr.number}（マージ済み）` : null;
+}
+
 // `git branch -r --contains <sha>` の出力から、そのコミットを含むリモートのブランチ名を返す（`origin/HEAD -> origin/main` の行は除く）。
 // 1つ以上あれば、ブランチの中身は push 済み＝cos close はマージ済みと同じに片付けてよい。
 export function remoteBranchesContaining(out) {
@@ -2911,6 +2924,16 @@ function workerGitState(ctx, w, { log = console.log, fetched = null } = {}) {
       const sha = git(['rev-parse', w.branch], gdir);
       const r = gitTry(['branch', '-r', '--contains', sha], gdir);
       pushed = r.ok ? (remoteBranchesContaining(r.out)[0] ?? null) : null;
+      // GitHub で squash マージし、ブランチを自動で消したとき: リモートのブランチは無いが、PR は MERGED。
+      // PR の先頭が手元のブランチの先頭と同じときだけマージ済みと同じに扱う（後から足したコミットを捨てない）。
+      if (!pushed) {
+        try {
+          const out = execFileSync('gh', ['pr', 'list', '--head', w.branch, '--state', 'merged', '--json', 'number,headRefOid'], { cwd: gdir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 });
+          pushed = mergedPrFor(out, sha);
+        } catch {
+          // gh が無い・認証切れ・通信の失敗は、今までどおり未マージとして断る
+        }
+      }
     }
   }
   return { hasBranch, merged, pushed, dirty };
@@ -4849,6 +4872,9 @@ function selfTestLand(assert) {
   assert(worktreeRemoveForce({ userForce: false, merged: false, pushed: 'origin/cos/x', dirty: '' }), 'close: push 済み・未コミット無しなら --force');
   assert(!worktreeRemoveForce({ userForce: false, merged: false, pushed: 'origin/cos/x', dirty: ' M a' }), 'close: push 済みでも未コミットがあれば付けない');
   // cos close の push 済みの判定（git branch -r --contains の出力）
+  assert(mergedPrFor('[{"number":7,"headRefOid":"abc"}]', 'abc') === 'PR #7（マージ済み）', 'close: squash マージ済みの PR は片付けてよい');
+  assert(mergedPrFor('[{"number":7,"headRefOid":"abc"}]', 'def') === null, 'close: PR の後にコミットを足したブランチは片付けない');
+  assert(mergedPrFor('[]', 'abc') === null && mergedPrFor('not json', 'abc') === null && mergedPrFor(null, 'abc') === null, 'close: PR が無い・読めなければ片付けない');
   assert(remoteBranchesContaining('').length === 0 && remoteBranchesContaining(null).length === 0, 'close: どのリモートにも無ければ push されていない');
   assert(remoteBranchesContaining('  origin/cos/x\n').join() === 'origin/cos/x', 'close: 1行あれば push 済み');
   assert(remoteBranchesContaining('  origin/HEAD -> origin/main\n  origin/main\n  up/feat\n').join() === 'origin/main,up/feat', 'close: HEAD の別名は除く');
