@@ -16,6 +16,7 @@
 //   cos land <ID>
 //   cos close <ID> [--force] [--keep-branch]
 //   cos retro status | collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force] | done [--file F]
+//   cos periodic status | done <name> [--at ISO]   定期の見回り（cos.json の periodic）の前回と次回・実施の記録
 //   cos reorient [--hook]   （フック用）起動時は振り返りの期限を、要約・/clear のあとは CoS の立て直しの手順を文脈に戻す
 //   cos reorient --hook --known-only   （ユーザー全体の設定のフック用）chief.json にあるセッションを `cos chief` 無しで再開したときだけ戻す
 //   cos alert "<件>" "<一言>" [--level urgent|info] [--window 分]
@@ -42,6 +43,7 @@
 //   <git-common-dir>/cos/alerts.json    急ぎの知らせを最後に鳴らした時刻（同じ件を短い間に二度鳴らさない）
 //   <git-common-dir>/cos/deploys.json   見張り中のデプロイ（cos deploy-watch で登録・cos watch が出来事を出したら消す）
 //   <git-common-dir>/cos/watch.lock     動いている cos watch の pid（CoS ごとに1本だけ。終わるときに消す）
+//   <git-common-dir>/cos/periodic.json  定期の見回り（cos.json の periodic）の前回の実施と、見張りが最後に出した時刻
 // 受け箱（全 CoS 共通・リポジトリの外）: ~/.cos/inbox/<id>.json（COS_INBOX_DIR で差し替えられる）。本体は inbox.mjs・形は inbox-schema.md。
 // CoS の記録（全 CoS 共通・リポジトリの外）: ~/.cos/chiefs/<鍵>.json（受け箱の画面が CoS の一覧と状況を出すため。COS_CHIEFS_DIR で差し替えられる）。
 // 依頼書と報告書は作業セッションの作業ツリーの `.cos/<slug>/` に置く（info/exclude で git から外す）。
@@ -147,6 +149,8 @@ const DEFAULT_CFG = {
   chiefName: '',
   // cos spawn: 道具が作業ツリーに残す作業ファイルの置き場所。対象のリポジトリの info/exclude に足す（未コミットで land・close が止まらないように）。
   ignoredToolDirs: ['.playwright-mcp/'],
+  // cos watch: 定期の見回り（[{ name, everyMin, hours?: "09:00-20:00", days?: "mon-fri" }]）。時間帯の中で everyMin を過ぎたら periodic を出す。
+  periodic: [],
 };
 const DAY_MS = 86_400_000;
 
@@ -555,12 +559,132 @@ export function retroDue(retro, intervalDays, nowMs) {
 }
 
 // 見張りの1周の判断。作業セッションが0本でも終わらない（期限の知らせを待つ＝起動しっぱなしの CoS でも週1回起こす）。
-// 作業セッションの出来事を先に出す（急ぐ）。振り返りは次の見張りで拾える。
-export function watchStep({ events, retroNotify, timedOut }) {
+// 作業セッションの出来事を先に出す（急ぐ）。定期の見回り（periodic）・振り返りは次の見張りで拾える。
+export function watchStep({ events, periodic = [], retroNotify, timedOut }) {
   if (events.length > 0) return 'events';
+  if (periodic.length > 0) return 'periodic';
   if (retroNotify) return 'retro-due';
   if (timedOut) return 'timeout';
   return 'wait';
+}
+
+// ───── 定期の見回り（cos.json の periodic） ─────
+// 例 { "name": "slack-check", "everyMin": 30, "hours": "09:00-20:00", "days": "mon-fri" }。
+// hours・days は省略でき、省略したら常に対象。時刻はローカル時刻で判定する（hours の終わりは含まない）。
+const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+// cos.json の periodic を読む。形が違えば Error（repoCtx が die にする）。
+// 返すのは [{ name, everyMin, hours: { from, to }（0:00 からの分）| null, days: Set<0..6> | null, hoursText, daysText }]。
+export function parsePeriodic(list) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new Error(`periodic が配列ではありません: ${JSON.stringify(list)}`);
+  const out = [];
+  for (const p of list) {
+    const where = `periodic の ${JSON.stringify(p)}`;
+    if (!p || typeof p !== 'object') throw new Error(`${where} がオブジェクトではありません`);
+    if (typeof p.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(p.name)) throw new Error(`${where}: name が不正です（英数字・. _ - の 1〜41 文字）`);
+    if (out.some((x) => x.name === p.name)) throw new Error(`periodic の name「${p.name}」が重なっています`);
+    const everyMin = Number(p.everyMin);
+    if (!(everyMin > 0)) throw new Error(`${where}: everyMin が正の数ではありません`);
+    let hours = null;
+    if (p.hours != null && p.hours !== '') {
+      const m = String(p.hours).match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+      const from = m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
+      const to = m ? Number(m[3]) * 60 + Number(m[4]) : NaN;
+      if (!m || Number(m[2]) > 59 || Number(m[4]) > 59 || !(from >= 0 && from < to && to <= 1440)) {
+        throw new Error(`${where}: hours は "09:00-20:00" の形で、始まりが終わりより前（日をまたがない・終わりは 24:00 まで）`);
+      }
+      hours = { from, to };
+    }
+    let days = null;
+    if (p.days != null && p.days !== '') {
+      days = new Set();
+      for (const part of String(p.days).toLowerCase().split(',').map((s) => s.trim())) {
+        const [a, b] = part.split('-').map((s) => WEEKDAYS.indexOf(s.trim()));
+        if (a < 0 || (part.includes('-') && !(b >= 0)) || part.split('-').length > 2) throw new Error(`${where}: days は "mon-fri"・"mon,wed,fri"・"sat-sun" の形（sun mon tue wed thu fri sat）`);
+        if (!part.includes('-')) days.add(a);
+        else for (let d = a; ; d = (d + 1) % 7) {
+          days.add(d);
+          if (d === b) break;
+        }
+      }
+    }
+    out.push({ name: p.name, everyMin, hours, days, hoursText: hours ? String(p.hours) : null, daysText: days ? String(p.days) : null });
+  }
+  return out;
+}
+
+// ms 以降で最初に時間帯の中にいる時刻（ms が時間帯の中なら ms）。見つからなければ null。
+export function periodicWindowFrom(p, ms) {
+  for (let i = 0; i <= 8; i++) {
+    const day = new Date(ms);
+    day.setHours(0, 0, 0, 0);
+    day.setDate(day.getDate() + i);
+    if (p.days && !p.days.has(day.getDay())) continue;
+    if (!p.hours) return i === 0 ? ms : day.getTime();
+    const start = new Date(day);
+    start.setHours(Math.floor(p.hours.from / 60), p.hours.from % 60, 0, 0);
+    const end = new Date(day);
+    end.setHours(Math.floor(p.hours.to / 60), p.hours.to % 60, 0, 0);
+    if (ms < start.getTime()) return start.getTime();
+    if (ms < end.getTime()) return ms;
+  }
+  return null;
+}
+
+export function inPeriodicWindow(p, ms) {
+  return periodicWindowFrom(p, ms) === ms;
+}
+
+// 今日の時間帯の始まり（dueSince の下限）。hours が無ければ、days があれば今日の 0:00・どちらも無ければ null。
+function periodicTodayStart(p, ms) {
+  if (!p.hours && !p.days) return null;
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  if (p.hours) d.setHours(Math.floor(p.hours.from / 60), p.hours.from % 60, 0, 0);
+  return d.getTime();
+}
+
+// periodic の1件が、いま出す時か。st は periodic.json の1件（{ lastDone, lastEmitted }・無ければ {}）。
+// 前回の実施（done）からも、前回出した時刻からも everyMin を過ぎ、いまが時間帯の中なら due。
+// dueSince は出すべきになった時刻（前回の実施 + everyMin と今日の時間帯の始まりの遅い方。実施の記録が無ければ時間帯の始まり）。
+export function periodicDue(p, st = {}, nowMs) {
+  const every = p.everyMin * 60_000;
+  const done = st.lastDone ? Date.parse(st.lastDone) : null;
+  const emitted = st.lastEmitted ? Date.parse(st.lastEmitted) : null;
+  const base = Math.max(done ?? -Infinity, emitted ?? -Infinity);
+  const inWindow = inPeriodicWindow(p, nowMs);
+  const due = inWindow && (base === -Infinity || nowMs - base >= every);
+  let dueSince = null;
+  if (due) {
+    const today = periodicTodayStart(p, nowMs);
+    const fromDone = done === null ? null : done + every;
+    dueSince = Math.max(fromDone ?? -Infinity, today ?? -Infinity);
+    if (dueSince === -Infinity || dueSince > nowMs) dueSince = nowMs;
+  }
+  return { due, inWindow, dueSince };
+}
+
+// 次に出す時刻（いま出す時ならいま）。base（前回の実施か出した時刻の遅い方）+ everyMin 以降で最初の時間帯の中。
+export function periodicNextAt(p, st = {}, nowMs) {
+  const done = st.lastDone ? Date.parse(st.lastDone) : null;
+  const emitted = st.lastEmitted ? Date.parse(st.lastEmitted) : null;
+  const base = Math.max(done ?? -Infinity, emitted ?? -Infinity);
+  const t0 = base === -Infinity ? nowMs : Math.max(base + p.everyMin * 60_000, nowMs);
+  return periodicWindowFrom(p, t0);
+}
+
+// 時間帯の外で起動した見張りの自動の時間切れ（秒）を、次にどれかの periodic の時間帯に入る時刻までに縮める。
+// いまどれかの時間帯の中なら縮めない（その間は見張りの1周ごとに due を見るので）。
+export function periodicTimeoutSec(autoSec, periodic, nowMs) {
+  if (!periodic.length || periodic.some((p) => inPeriodicWindow(p, nowMs))) return autoSec;
+  const starts = periodic.map((p) => periodicWindowFrom(p, nowMs)).filter((x) => x !== null);
+  if (!starts.length) return autoSec;
+  return Math.max(1, Math.min(autoSec, Math.ceil((Math.min(...starts) - nowMs) / 1000)));
+}
+
+export function periodicRule(p) {
+  return [`${p.everyMin} 分ごと`, p.hoursText, p.daysText].filter(Boolean).join('・');
 }
 
 // 依頼書のうち CoS が書いた部分（前置き・リポジトリの決まりを除く）。renderBrief が最初の「## 依頼」の後ろに置く。
@@ -947,6 +1071,11 @@ function repoCtx(cwd = startDir()) {
   if (!Array.isArray(cfg.askCategories) || cfg.askCategories.some((x) => typeof x !== 'string' || !x)) die(`${cfgFile} の askCategories が文字列の配列ではありません: ${JSON.stringify(cfg.askCategories)}`);
   if (!(Number(cfg.retroIntervalDays) > 0)) die(`${cfgFile} の retroIntervalDays が正の数ではありません: ${cfg.retroIntervalDays}`);
   cfg.retroIntervalDays = Number(cfg.retroIntervalDays);
+  try {
+    cfg.periodic = parsePeriodic(cfg.periodic);
+  } catch (e) {
+    die(`${cfgFile} の ${e.message}`);
+  }
   return {
     // root: cos.json のあるディレクトリ（workerRules・chiefRules の基準）。sub: 最上位からの相対（'' は最上位の CoS）。
     // worktreeDir は最上位（本体）の基準のまま（worktree はリポジトリ全体の写しなので）。
@@ -959,6 +1088,7 @@ function repoCtx(cwd = startDir()) {
     deploysFile: join(dir, 'deploys.json'),
     answersFile: join(dir, 'answers.json'),
     alertsFile: join(dir, 'alerts.json'),
+    periodicFile: join(dir, 'periodic.json'),
   };
 }
 
@@ -1196,6 +1326,114 @@ function retroLine(ctx) {
     return `振り返り: 期限を過ぎています（期限 ${fmtWhen(dueAt)}・${ctx.cfg.retroIntervalDays}日ごと・${last}${draft}）→ chief-of-staff スキルの「週1回の振り返り」`;
   }
   return `振り返り: 次は ${fmtWhen(dueAt)}（あと ${fmtDur(dueAt - Date.now())}・${ctx.cfg.retroIntervalDays}日ごと・${last}${draft}）`;
+}
+
+// ───── 定期の見回り（periodic）の記録: <状態の置き場所>/periodic.json ─────
+// { "version": 1, "items": { "<name>": { "lastDone": ISO|null, "lastEmitted": ISO|null } } }
+function readPeriodic(ctx) {
+  if (!existsSync(ctx.periodicFile)) return { version: 1, items: {} };
+  const x = JSON.parse(readFileSync(ctx.periodicFile, 'utf8'));
+  return { version: 1, ...x, items: x.items ?? {} };
+}
+
+function updatePeriodic(ctx, fn) {
+  return withLock(ctx, () => {
+    const st = readPeriodic(ctx);
+    const out = fn(st);
+    writeAtomic(ctx.periodicFile, `${JSON.stringify(st, null, 2)}\n`);
+    return out;
+  });
+}
+
+// 見張りの1周: 出す時の periodic を拾い、出した時刻を記録する（同じ periodic を done まで何度も出さない）。
+// 見張りが2本走っていても1本だけが出すよう、ロックの中で確かめ直す。periodic が無ければファイルを読まない。
+function claimPeriodic(ctx, nowMs = Date.now()) {
+  const ps = ctx.cfg.periodic;
+  if (!ps.length) return [];
+  const st0 = readPeriodic(ctx);
+  if (!ps.some((p) => periodicDue(p, st0.items[p.name], nowMs).due)) return [];
+  return updatePeriodic(ctx, (st) => {
+    const evs = [];
+    for (const p of ps) {
+      const cur = st.items[p.name] ?? {};
+      const d = periodicDue(p, cur, nowMs);
+      if (!d.due) continue;
+      evs.push({ event: 'periodic', name: p.name, last: cur.lastDone ?? null, dueSince: new Date(d.dueSince).toISOString() });
+      st.items[p.name] = { ...cur, lastEmitted: new Date(nowMs).toISOString() };
+    }
+    return evs;
+  });
+}
+
+function periodicEventLine(ctx, ev) {
+  const p = ctx.cfg.periodic.find((x) => x.name === ev.name);
+  const rule = p ? periodicRule(p) : '';
+  const last = ev.last ? `前回の実施 ${fmtWhen(Date.parse(ev.last))}` : '前回の実施の記録なし';
+  return `定期の見回り「${ev.name}」の時刻です（${rule}・${last}・${fmtWhen(Date.parse(ev.dueSince))} から）。このリポジトリの決まり（chiefRules や CLAUDE.md）の手順で行い、終わったら cos periodic done ${ev.name}（done まで、${p?.everyMin ?? '?'} 分ごとにもう一度出ます）`;
+}
+
+// cos status・cos reorient に出す1行（periodic が無ければ null）。
+function periodicLine(ctx, nowMs = Date.now()) {
+  const ps = ctx.cfg.periodic;
+  if (!ps.length) return null;
+  let st;
+  try {
+    st = readPeriodic(ctx);
+  } catch (e) {
+    return `定期の見回り: （記録が読めません: ${ctx.periodicFile}: ${e.message}）`;
+  }
+  const parts = ps.map((p) => {
+    const cur = st.items[p.name] ?? {};
+    const doneMs = cur.lastDone ? Date.parse(cur.lastDone) : null;
+    const lastDone = doneMs === null ? '前回 なし' : `前回 ${fmtWhen(doneMs)}`;
+    // 出したのにまだ done が無い＝見回りの途中か、打ち忘れ
+    const pending = cur.lastEmitted && (doneMs === null || Date.parse(cur.lastEmitted) > doneMs) ? `・${fmtWhen(Date.parse(cur.lastEmitted))} に出して done 待ち` : '';
+    const due = periodicDue(p, { lastDone: cur.lastDone }, nowMs);
+    const next = due.due ? 'いま（期限を過ぎている）' : (() => {
+      const t = periodicNextAt(p, { lastDone: cur.lastDone }, nowMs);
+      return t === null ? 'なし' : fmtWhen(t);
+    })();
+    return `${p.name} 次 ${next}（${lastDone}${pending}）`;
+  });
+  return `定期の見回り: ${parts.join('・')}`;
+}
+
+function cmdPeriodic(argv) {
+  const [sub, ...rest] = argv;
+  const ctx = repoCtx();
+  if (sub === 'status') {
+    if (!ctx.cfg.periodic.length) {
+      console.log(`定期の見回りはありません（${ctx.cfgFile} の periodic）`);
+      return;
+    }
+    const st = readPeriodic(ctx);
+    const nowMs = Date.now();
+    for (const p of ctx.cfg.periodic) {
+      const cur = st.items[p.name] ?? {};
+      const due = periodicDue(p, { lastDone: cur.lastDone }, nowMs);
+      const nextMs = periodicNextAt(p, { lastDone: cur.lastDone }, nowMs);
+      const next = due.due ? `いま（${fmtWhen(due.dueSince)} から）` : nextMs === null ? 'なし' : `${fmtWhen(nextMs)}（あと ${fmtDur(nextMs - nowMs)}）`;
+      console.log(`${p.name}  ${periodicRule(p)}  前回 ${cur.lastDone ? fmtWhen(Date.parse(cur.lastDone)) : 'なし'}  次 ${next}${cur.lastEmitted ? `  最後に出した ${fmtWhen(Date.parse(cur.lastEmitted))}` : ''}`);
+    }
+    console.log(`記録 ${ctx.periodicFile}`);
+    return;
+  }
+  if (sub === 'done') {
+    const { pos, opt } = parseArgs(rest, []);
+    const name = pos[0];
+    if (!name) throw new UsageError('cos periodic done <name> [--at ISO]');
+    const p = ctx.cfg.periodic.find((x) => x.name === name);
+    if (!p) die(`periodic に「${name}」がありません（${ctx.cfgFile}。あるもの: ${ctx.cfg.periodic.map((x) => x.name).join(', ') || 'なし'}）`);
+    const at = opt.at ? new Date(parseTime(opt.at, 'at')).toISOString() : now();
+    updatePeriodic(ctx, (st) => {
+      st.items[name] = { ...(st.items[name] ?? {}), lastDone: at };
+    });
+    logEvent(ctx, { kind: 'periodic-done', name, at });
+    const nextMs = periodicNextAt(p, { lastDone: at }, Date.now());
+    console.log(`${name} の実施を記録しました（${fmtWhen(Date.parse(at))}）。次は ${nextMs === null ? 'なし' : fmtWhen(nextMs)}`);
+    return;
+  }
+  throw new UsageError('cos periodic status | done <name> [--at ISO]');
 }
 
 // ── CoS だったセッションの記録（chief.json） ──
@@ -1793,7 +2031,10 @@ async function cmdWatch(argv) {
   for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) process.on(sig, () => process.exit(128 + n));
   // 時間切れ: --timeout が無ければ、動いている作業セッションが0本なら長く待つ（何も起きない起床を減らす）
   // direct（ユーザーが直接やり取り中）の作業セッションは数えない＝それだけなら夜のあいだも長く待つ
-  const timeoutMs = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter(countsForTimeout).length) * 1000;
+  // periodic があり、どれの時間帯にも入っていないときに起動したら、自動の時間切れを次に時間帯に入る時刻までに縮める。
+  const autoTimeout = opt.timeout == null || opt.timeout === true;
+  const baseTimeoutSec = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter(countsForTimeout).length);
+  const timeoutMs = (autoTimeout ? periodicTimeoutSec(baseTimeoutSec, ctx.cfg.periodic, Date.now()) : baseTimeoutSec) * 1000;
   const interval = ctx.cfg.retroIntervalDays;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'watch');
   // 期限の記録が無ければここで作る（期間の始まり＝台帳の最初の依頼）。
@@ -1895,8 +2136,19 @@ async function cmdWatch(argv) {
     const answeredEvents = [...inbox.answered.map(answeredEvent), ...inbox.messages.map(messageEvent)];
     // 見張りが聞かずに片付けた件（autoStaleReviews）。鳴らさず、CoS が会話で一言伝える。
     const autoClosedEvents = inbox.autoClosed;
+    const others = events.length + deployEvents.length + answeredEvents.length + autoClosedEvents.length;
+    // 定期の見回り（ほかの出来事が無い周だけ。拾ったら出した時刻を記録する＝出さずに終わる周では記録しない）
+    let periodicEvents = [];
+    if (others === 0) {
+      try {
+        periodicEvents = claimPeriodic(ctx);
+      } catch (e) {
+        if (!inbox.periodicWarned) console.error(`cos watch: 定期の見回りの記録（${ctx.periodicFile}）を扱えません: ${e.message}`);
+        inbox.periodicWarned = true;
+      }
+    }
     let retroNotify = false;
-    if (events.length === 0 && deployEvents.length === 0 && answeredEvents.length === 0 && autoClosedEvents.length === 0 && retroDue(peekRetro(ctx), interval, Date.now()).notify) {
+    if (others === 0 && periodicEvents.length === 0 && retroDue(peekRetro(ctx), interval, Date.now()).notify) {
       // 同じ日に二度出さない。見張りが2本走っていても1本だけが出すよう、ロックの中で確かめ直して印を付ける。
       retroNotify = updateRetro(ctx, (r) => {
         if (!retroDue(r, interval, Date.now()).notify) return false;
@@ -1904,7 +2156,18 @@ async function cmdWatch(argv) {
         return true;
       });
     }
-    const step = watchStep({ events: [...events, ...deployEvents, ...answeredEvents, ...autoClosedEvents], retroNotify, timedOut: Date.now() - t0 > timeoutMs });
+    const step = watchStep({ events: [...events, ...deployEvents, ...answeredEvents, ...autoClosedEvents], periodic: periodicEvents, retroNotify, timedOut: Date.now() - t0 > timeoutMs });
+    if (step === 'periodic') {
+      // 音は鳴らさない（alertOn の対象外。決まった時刻の仕事で、ユーザーの手は要らない）
+      for (const ev of periodicEvents) {
+        logEvent(ctx, { kind: 'periodic', name: ev.name, last: ev.last, dueSince: ev.dueSince });
+        console.log(JSON.stringify(ev));
+      }
+      console.log('');
+      for (const ev of periodicEvents) console.log(periodicEventLine(ctx, ev));
+      console.log('\n対応したら cos watch を張り直してください。');
+      return;
+    }
     if (step === 'retro-due') {
       const r = peekRetro(ctx);
       const { dueAt } = retroDue(r, interval, Date.now());
@@ -2295,7 +2558,15 @@ function cmdStatus(argv) {
     const r = peekRetro(ctx);
     const { dueAt, due } = retroDue(r, ctx.cfg.retroIntervalDays, Date.now());
     const retro = { since: r.since, dueAt: new Date(dueAt).toISOString(), due, notifiedAt: r.notifiedAt, draft: r.draft, stored: r.stored };
-    console.log(JSON.stringify({ workers: rows, herdrError: herdrErr, retro, repos, deploys: Object.values(readDeploys(ctx).deploys) }, null, 2));
+    const periodic = ctx.cfg.periodic.length ? (() => {
+      const st = readPeriodic(ctx);
+      return ctx.cfg.periodic.map((p) => {
+        const cur = st.items[p.name] ?? {};
+        const nextMs = periodicNextAt(p, { lastDone: cur.lastDone }, Date.now());
+        return { name: p.name, everyMin: p.everyMin, hours: p.hoursText, days: p.daysText, lastDone: cur.lastDone ?? null, lastEmitted: cur.lastEmitted ?? null, next: nextMs === null ? null : new Date(nextMs).toISOString() };
+      });
+    })() : undefined;
+    console.log(JSON.stringify({ workers: rows, herdrError: herdrErr, retro, periodic, repos, deploys: Object.values(readDeploys(ctx).deploys) }, null, 2));
     return;
   }
   if (herdrErr) console.log(`（herdr に問い合わせられません: ${herdrErr}）`);
@@ -2319,6 +2590,7 @@ function cmdStatus(argv) {
     }
   }
   console.log(retroLine(ctx));
+  { const pl = periodicLine(ctx); if (pl) console.log(pl); }
   { const al = answersLine(ctx); if (al) console.log(al); }
   { const il = inboxLine(ctx); if (il) console.log(il); }
 }
@@ -2713,7 +2985,7 @@ function cmdReorient(argv = []) {
   }
   const { retro, retroIsDue } = retroInfo(ctx);
   if (source === 'startup' || source === 'resume') {
-    emitHookContext([`[chief of staff] ${retro}`, ...dueTodoNotes(ctx), inputErr ? `（フックの入力が読めませんでした: ${inputErr}）` : ''].filter(Boolean).join('\n'));
+    emitHookContext([`[chief of staff] ${retro}`, ctx ? periodicLine(ctx) : '', ...dueTodoNotes(ctx), inputErr ? `（フックの入力が読めませんでした: ${inputErr}）` : ''].filter(Boolean).join('\n'));
     return;
   }
   emitHookContext(reorientText(ctx, {
@@ -2894,7 +3166,45 @@ function utterItem(u, star) {
   let t = chars.length > MAX ? `${chars.slice(0, MAX).join('')}…（全 ${chars.length} 字）` : u.text;
   t = t.replace(/<!--/g, '＜!--').replace(/-->/g, '--＞');
   const [first, ...more] = t.split('\n');
-  return [`- ${star ? '★ ' : ''}${fmtWhen(u.t)} [${u.sid.slice(0, 8)}] ${first}`, ...more.map((l) => `  ${l}`)].join('\n');
+  return [`- ${star ? '★ ' : ''}${fmtWhen(u.t)} ${utterTag(u)} ${first}`, ...more.map((l) => `  ${l}`)].join('\n');
+}
+
+// 発言の出どころの印。会話は [セッション ID の頭 8 桁]、受け箱の指示は [受け箱]（画像の数・TODO の行を添える）、
+// 受け箱の答えは [受け箱 要返事「題」→ 選んだもの]。
+function utterTag(u) {
+  if (u.src === 'inbox') {
+    const extra = [u.images ? `画像 ${u.images} 枚` : '', u.todoLine ? `TODO の行「${u.todoLine.title ?? u.todoLine.id}」` : ''].filter(Boolean);
+    return `[受け箱${extra.length ? `・${extra.join('・')}` : ''}]`;
+  }
+  if (u.src === 'answer') {
+    return `[受け箱 ${KIND_LABEL[u.kind] ?? u.kind}「${cell(u.title)}」${u.label ? `→ ${cell(u.label)}` : ''}]`;
+  }
+  return `[${u.sid.slice(0, 8)}]`;
+}
+
+// 振り返りの材料のうち受け箱の分。期間 [sinceMs, untilMs) の、この CoS（chiefDir）の項目だけ（他の CoS の分は入れない）。
+// messages: ユーザーが画面から書いた指示（kind: "message"・時刻は createdAt）。
+// answers: この CoS が出した要返事・確認依頼・やることへの答えのうち、一言（answer.text）があるもの（時刻は answer.at）。
+export function inboxRetroItems(items, chiefDir, sinceMs, untilMs) {
+  const inRange = (iso) => {
+    const t = Date.parse(iso);
+    return t >= sinceMs && t < untilMs ? t : null;
+  };
+  const mine = items.filter((x) => sameDir(x.chief?.dir, chiefDir));
+  const messages = [];
+  const answers = [];
+  for (const x of mine) {
+    if (x.kind === 'message') {
+      const t = inRange(x.createdAt);
+      if (t === null) continue;
+      messages.push({ t, text: String(x.body ?? x.title ?? ''), id: x.id, images: x.images?.length ?? 0, todoLine: x.todoLine ?? null });
+    } else if (['ask', 'review', 'todo'].includes(x.kind) && x.answer && String(x.answer.text ?? '').trim()) {
+      const t = inRange(x.answer.at);
+      if (t === null) continue;
+      answers.push({ t, text: String(x.answer.text).trim(), id: x.id, kind: x.kind, title: x.title, label: answerLabel(x) });
+    }
+  }
+  return { messages: messages.sort((a, b) => a.t - b.t), answers: answers.sort((a, b) => a.t - b.t) };
 }
 
 function median(xs) {
@@ -2965,8 +3275,22 @@ function retroCollect(argv) {
     sessions.push({ sid, file: f, n: us.length, bad });
     for (const u of us) utter.push({ ...u, sid });
   }
+  const talkN = utter.length;
+  const talkStars = utter.filter((u) => looksLikePushback(u.text)).length;
+  // 受け箱: 画面からの指示（message）を発言に足し、この CoS が出した項目への答えの一言を「ユーザーの答え」に集める。
+  let inboxMsgs = [];
+  let inboxAnswers = [];
+  let inboxErr = null;
+  try {
+    ({ messages: inboxMsgs, answers: inboxAnswers } = inboxRetroItems(listItems(inboxDir()).items, ctx.root, sinceMs, untilMs));
+  } catch (e) {
+    inboxErr = e.message;
+  }
+  for (const m of inboxMsgs) utter.push({ ...m, src: 'inbox' });
   utter.sort((a, b) => a.t - b.t);
   const stars = utter.filter((u) => looksLikePushback(u.text)).length;
+  const inboxStars = inboxMsgs.filter((u) => looksLikePushback(u.text)).length;
+  const answerStars = inboxAnswers.filter((u) => looksLikePushback(u.text)).length;
 
   // これまでの改善案
   const past = [];
@@ -3010,15 +3334,20 @@ function retroCollect(argv) {
   } else L.push('- なし');
   L.push('', '### これまでの改善案（同じ案を繰り返さない）', '');
   L.push(...(past.length ? past : ['- なし（最初の振り返り）']));
-  L.push('', `### ユーザーの発言（CoS の会話・${utter.length} 件・★ は訂正や問い直しらしいもの ${stars} 件）`, '');
-  L.push('<!-- ユーザーが打った発言だけ（ツールの出力・作業セッションの画面・他のセッションからのメッセージは入れていない）。 -->');
+  L.push('', `### ユーザーの発言（${utter.length} 件＝CoS の会話 ${talkN}・受け箱の指示 ${inboxMsgs.length}・★ は訂正や問い直しらしいもの ${stars} 件＝会話 ${talkStars}・受け箱 ${inboxStars}）`, '');
+  L.push('<!-- ユーザーが打った発言だけ（ツールの出力・作業セッションの画面・他のセッションからのメッセージは入れていない）。[受け箱] は受け箱の画面からこの CoS 宛てに書いた指示。 -->');
   for (const s of sessions) {
     const what = !s.file ? '会話ログが見つかりません' : s.old ? '期間より前のログ（読んでいない）' : `${s.n} 件${s.bad ? `・読めない行 ${s.bad}` : ''}`;
     L.push(`- 会話 ${s.sid}: ${what}`);
   }
   if (!sessions.length) L.push('- CoS のセッションの記録がありません（cos chief の起動フックか、cos watch/spawn を打ったセッションが記録されます。--session で足せます）');
+  L.push(`- 受け箱: ${inboxErr ? `読めません（${inboxErr}）` : `指示 ${inboxMsgs.length} 件・答え ${inboxAnswers.length} 件`}（${inboxDir()}）`);
   L.push('');
   for (const u of utter) L.push(utterItem(u, looksLikePushback(u.text)));
+  L.push('', `### ユーザーの答え（受け箱・${inboxAnswers.length} 件・★ ${answerStars} 件）`, '');
+  L.push('<!-- この CoS が出した要返事・確認依頼・やることに、ユーザーが一言を付けて答えたもの（選んだ選択肢は → の後）。 -->');
+  if (inboxAnswers.length) for (const u of inboxAnswers) L.push(utterItem({ ...u, src: 'answer' }, looksLikePushback(u.text)));
+  else L.push('- なし');
   L.push('', '## 振り返り', '');
   L.push('<!-- 良かったこと・悪かったこと。材料のどの数字・どの発言からそう言えるかを添える。観点:');
   L.push('- 依頼書: 長さと手戻り（追加の指示）・質問の回数。質問の中身は依頼書で先に決められたか。');
@@ -3039,12 +3368,13 @@ function retroCollect(argv) {
   updateRetro(ctx, (x) => {
     x.draft = out;
   });
-  logEvent(ctx, { kind: 'retro-collect', file: out, requests: rows.length, utterances: utter.length });
+  logEvent(ctx, { kind: 'retro-collect', file: out, requests: rows.length, utterances: utter.length, inboxMessages: inboxMsgs.length, inboxAnswers: inboxAnswers.length });
 
   console.log(`振り返りの下書きを作りました: ${out}`);
   console.log(`  期間 ${fmtWhen(sinceMs)} 〜 ${fmtWhen(untilMs)}`);
   console.log(`  依頼 ${rows.length} 件（追加の指示 計 ${sum(rows, (x) => x.st.sends)}・質問で停止 計 ${sum(rows, (x) => x.st.questions)}）`);
-  console.log(`  ユーザーの発言 ${utter.length} 件（★ ${stars} 件）・CoS の会話 ${sessions.length} 本（見つからない ${sessions.filter((s) => !s.file).length} 本）`);
+  console.log(`  ユーザーの発言 ${utter.length} 件（★ ${stars} 件）＝会話 ${talkN} 件（★ ${talkStars}）・受け箱の指示 ${inboxMsgs.length} 件（★ ${inboxStars}）・CoS の会話 ${sessions.length} 本（見つからない ${sessions.filter((s) => !s.file).length} 本）`);
+  console.log(`  ユーザーの答え（受け箱・一言つき）${inboxAnswers.length} 件（★ ${answerStars} 件）${inboxErr ? `・受け箱が読めません: ${inboxErr}` : ''}`);
   console.log(`  これまでの改善案 ${past.length} 件`);
   console.log('中身（会話の本文を含む）はファイルで読んでください。会話に貼り込まない。');
 }
@@ -4613,6 +4943,123 @@ function selfTestStopHookTurn(assert) {
 }
 
 // cos inbox pending-hook: 答えあり未配達→出る／配達済み→出ない／他の CoS 宛て→出ない／壊れていても終了コード 0。
+// 定期の見回り（periodic）: 時間帯の判定（曜日・境目）・everyMin・done の記録・時間帯の外での時間切れの縮め方。
+// 日時はローカル時刻で作る（2026-12-07 は月曜・12-12 は土曜）。
+function selfTestPeriodic(assert) {
+  const at = (d, h, m = 0, s = 0) => new Date(2026, 11, d, h, m, s).getTime();
+  const iso = (ms) => new Date(ms).toISOString();
+  assert(parsePeriodic(undefined).length === 0 && parsePeriodic([]).length === 0, 'periodic: 無ければ空');
+  const [p] = parsePeriodic([{ name: 'slack-check', everyMin: 30, hours: '09:00-20:00', days: 'mon-fri' }]);
+  assert([...p.days].sort().join() === '1,2,3,4,5' && p.hours.from === 540 && p.hours.to === 1200, 'periodic: mon-fri と 09:00-20:00 を読む');
+  assert([...parsePeriodic([{ name: 'w', everyMin: 1, days: 'fri-mon' }])[0].days].sort().join() === '0,1,5,6', 'periodic: 曜日の範囲は週をまたげる');
+  assert([...parsePeriodic([{ name: 'w', everyMin: 1, days: 'mon, wed,FRI' }])[0].days].sort().join() === '1,3,5', 'periodic: 曜日の並び');
+  for (const bad of [
+    [{ name: 'x', everyMin: 0 }], [{ name: 'x', everyMin: 30, hours: '20:00-09:00' }], [{ name: 'x', everyMin: 30, hours: '9-20' }],
+    [{ name: 'x', everyMin: 30, days: 'weekday' }], [{ name: 'x', everyMin: 30 }, { name: 'x', everyMin: 10 }], [{ name: '', everyMin: 30 }], { name: 'x' },
+  ]) {
+    let threw = false;
+    try {
+      parsePeriodic(bad);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `periodic: 形が違えば止める ${JSON.stringify(bad)}`);
+  }
+  // 時間帯の境目と曜日
+  assert(!inPeriodicWindow(p, at(7, 8, 59, 59)) && inPeriodicWindow(p, at(7, 9)) && inPeriodicWindow(p, at(7, 19, 59, 59)) && !inPeriodicWindow(p, at(7, 20)), 'periodic: 始まりは含み、終わりは含まない');
+  assert(!inPeriodicWindow(p, at(12, 10)) && !inPeriodicWindow(p, at(13, 10)) && inPeriodicWindow(p, at(11, 10)), 'periodic: 土日は外・金曜は中');
+  assert(periodicWindowFrom(p, at(7, 20, 30)) === at(8, 9) && periodicWindowFrom(p, at(11, 20)) === at(14, 9) && periodicWindowFrom(p, at(12, 10)) === at(14, 9) && periodicWindowFrom(p, at(7, 6)) === at(7, 9), 'periodic: 次に時間帯に入る時刻（夜・金曜の夜・土曜・朝）');
+  const [always] = parsePeriodic([{ name: 'a', everyMin: 15 }]);
+  assert(inPeriodicWindow(always, at(12, 3)) && periodicWindowFrom(always, at(12, 3)) === at(12, 3), 'periodic: hours・days が無ければ常に対象');
+  const [weekend] = parsePeriodic([{ name: 'we', everyMin: 60, days: 'sat-sun' }]);
+  assert(inPeriodicWindow(weekend, at(12, 0)) && !inPeriodicWindow(weekend, at(11, 23, 59)) && periodicWindowFrom(weekend, at(11, 10)) === at(12, 0), 'periodic: days だけなら 0:00 から');
+  // everyMin・出した時刻・done
+  let d = periodicDue(p, {}, at(7, 9, 5));
+  assert(d.due && d.dueSince === at(7, 9), 'periodic: 記録が無ければ時間帯に入ったら出す（時間帯の始まりから）');
+  assert(!periodicDue(p, {}, at(7, 8, 30)).due && !periodicDue(p, {}, at(12, 10)).due, 'periodic: 時間帯の外では出さない');
+  assert(!periodicDue(p, { lastDone: iso(at(7, 9, 10)) }, at(7, 9, 39)).due, 'periodic: everyMin の前は出さない');
+  d = periodicDue(p, { lastDone: iso(at(7, 9, 10)) }, at(7, 9, 41));
+  assert(d.due && d.dueSince === at(7, 9, 40), 'periodic: everyMin を過ぎたら出す（前回 + everyMin から）');
+  assert(!periodicDue(p, { lastDone: iso(at(7, 9, 10)), lastEmitted: iso(at(7, 9, 41)) }, at(7, 10, 0)).due, 'periodic: 出したら done が無くても everyMin の間は出さない');
+  assert(periodicDue(p, { lastDone: iso(at(7, 9, 10)), lastEmitted: iso(at(7, 9, 41)) }, at(7, 10, 11)).due, 'periodic: done が無いまま everyMin たてば、もう一度出す');
+  assert(!periodicDue(p, { lastDone: iso(at(7, 9, 50)), lastEmitted: iso(at(7, 9, 41)) }, at(7, 10, 15)).due && periodicDue(p, { lastDone: iso(at(7, 9, 50)), lastEmitted: iso(at(7, 9, 41)) }, at(7, 10, 20)).due, 'periodic: done の後は done から everyMin');
+  d = periodicDue(p, { lastDone: iso(at(11, 19, 50)) }, at(14, 9, 1));
+  assert(d.due && d.dueSince === at(14, 9), 'periodic: 週末をはさむと月曜の時間帯の始まりから');
+  assert(periodicNextAt(p, { lastDone: iso(at(7, 19, 45)) }, at(7, 19, 50)) === at(8, 9) && periodicNextAt(p, { lastDone: iso(at(7, 10)) }, at(7, 10, 5)) === at(7, 10, 30), 'periodic: 次回（時間帯の外にかかれば翌日の始まり）');
+  // 時間帯の外で起動した見張りの時間切れ
+  assert(periodicTimeoutSec(10800, [p], at(7, 8)) === 3600 && periodicTimeoutSec(3000, [p], at(7, 8, 58, 30)) === 90, 'periodic: 朝の外なら時間帯に入る時刻までに縮める');
+  assert(periodicTimeoutSec(10800, [p], at(7, 10)) === 10800, 'periodic: 時間帯の中なら縮めない');
+  assert(periodicTimeoutSec(10800, [p], at(7, 21)) === 10800 && periodicTimeoutSec(3000, [p], at(12, 10)) === 3000, 'periodic: 次の時間帯が既定より先なら既定のまま（縮めるだけで延ばさない）');
+  assert(periodicTimeoutSec(10800, [], at(7, 8)) === 10800, 'periodic: periodic が無ければ今までどおり');
+  assert(watchStep({ events: [], periodic: [{ event: 'periodic' }], retroNotify: true, timedOut: true }) === 'periodic' && watchStep({ events: [{ id: 'x' }], periodic: [{ event: 'periodic' }], retroNotify: false, timedOut: false }) === 'events', 'periodic: 作業セッションの出来事の次・振り返りと時間切れより先');
+  assert(alertFor({ event: 'periodic', name: 'slack-check' }) === null, 'periodic: 音は鳴らさない');
+  // 記録（periodic.json）: 出した時刻を覚えて二度出さない・done の後は everyMin まで出さない
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-periodic-selftest-'));
+  try {
+    const ctx = { dir: tmp, periodicFile: join(tmp, 'periodic.json'), cfg: { periodic: [p] } };
+    assert(claimPeriodic({ ...ctx, cfg: { periodic: [] } }, at(7, 9, 5)).length === 0 && !existsSync(ctx.periodicFile), 'periodic: 設定が無ければ記録を作らない');
+    assert(claimPeriodic(ctx, at(7, 8)).length === 0, 'periodic: 時間帯の前は出さない');
+    const e1 = claimPeriodic(ctx, at(7, 9, 5));
+    assert(e1.length === 1 && e1[0].event === 'periodic' && e1[0].name === 'slack-check' && e1[0].last === null && e1[0].dueSince === iso(at(7, 9)), `periodic: 出来事の形 ${JSON.stringify(e1)}`);
+    assert(claimPeriodic(ctx, at(7, 9, 6)).length === 0 && claimPeriodic(ctx, at(7, 9, 34)).length === 0, 'periodic: 出した後は done まで everyMin の間は出さない');
+    updatePeriodic(ctx, (st) => {
+      st.items['slack-check'].lastDone = iso(at(7, 9, 20));
+    });
+    assert(claimPeriodic(ctx, at(7, 9, 45)).length === 0, 'periodic: done から everyMin の前は出さない');
+    const e2 = claimPeriodic(ctx, at(7, 9, 50));
+    assert(e2.length === 1 && e2[0].last === iso(at(7, 9, 20)) && e2[0].dueSince === iso(at(7, 9, 50)), `periodic: done から everyMin で出す ${JSON.stringify(e2)}`);
+    assert(periodicLine(ctx, at(7, 9, 55)).includes('slack-check 次') && periodicLine(ctx, at(7, 9, 55)).includes('done 待ち'), `periodic: status の行 ${periodicLine(ctx, at(7, 9, 55))}`);
+    assert(periodicLine({ ...ctx, cfg: { periodic: [] } }) === null, 'periodic: 設定が無ければ status に出さない');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// cos retro collect の受け箱の分: 期間の内外・他の CoS の指示が混ざらないこと（試験用の受け箱＝COS_INBOX_DIR で通しで試す）。
+function selfTestRetroInbox(assert) {
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-retro-inbox-selftest-'));
+  try {
+    const inbox = join(tmp, 'inbox');
+    mkdirSync(inbox, { recursive: true });
+    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_INBOX_NOTIFY: '0' };
+    delete env.COS_WORKER_ID;
+    delete env.COS_ROOT;
+    const me = realpathSync(locate(SKILL_DIR, env.COS_DIR).root);
+    const other = realpathSync(tmp);
+    const T = (h, m = 0) => new Date(2026, 11, 7, h, m).toISOString();
+    let n = 0;
+    const put = (x) => {
+      const id = `20261207-0000-t-${String(++n).padStart(3, '0')}`;
+      writeFileSync(join(inbox, `${id}.json`), JSON.stringify({ v: 1, id, worker: null, options: null, links: [], status: 'open', answer: null, supersedes: null, ...x }));
+      return id;
+    };
+    put({ kind: 'message', chief: { name: 'me', dir: me }, title: '見回りして', body: '見回りして\nSlack を', createdAt: T(10) });
+    put({ kind: 'message', chief: { name: 'me', dir: me }, title: '（画像 2 枚）', body: 'あれ？なんで止まってるの？', createdAt: T(11), status: 'read', images: [{ path: '/x/1.png' }, { path: '/x/2.png' }], todoLine: { file: '/x/TODO.md', id: 'cc1d6ee3', title: '請求書を出す' } });
+    put({ kind: 'message', chief: { name: 'me', dir: me }, title: '期間の前', body: '期間の前の指示', createdAt: T(8) });
+    put({ kind: 'message', chief: { name: 'me', dir: me }, title: '期間の後', body: '期間の後の指示', createdAt: T(21) });
+    put({ kind: 'message', chief: { name: 'other', dir: other }, title: '他の CoS', body: '他の CoS 宛ての指示', createdAt: T(12) });
+    put({ kind: 'ask', chief: { name: 'me', dir: me }, title: 'どちらで進める？', options: [{ key: 'a', label: '案 A' }], createdAt: T(9), status: 'answered', answer: { choice: 'a', text: 'A で。ただし B じゃなくて', at: T(13), via: 'ui' } });
+    put({ kind: 'review', chief: { name: 'me', dir: me }, title: '一言なしの承認', createdAt: T(9), status: 'answered', answer: { choice: 'approve', text: null, at: T(14), via: 'ui' } });
+    put({ kind: 'todo', chief: { name: 'other', dir: other }, title: '他の CoS のやること', createdAt: T(9), status: 'answered', answer: { choice: 'cannot', text: '他の CoS への答え', at: T(14), via: 'ui' } });
+    put({ kind: 'review', chief: { name: 'me', dir: me }, title: '期間の外の答え', createdAt: T(9), status: 'answered', answer: { choice: 'reject', text: '期間の外の答え', at: T(22), via: 'ui' } });
+    const r = inboxRetroItems(listItems(inbox).items, me, Date.parse(T(9)), Date.parse(T(20)));
+    assert(r.messages.map((x) => x.text).join('|') === '見回りして\nSlack を|あれ？なんで止まってるの？', `retro inbox: この CoS・期間の中の指示だけ ${JSON.stringify(r.messages.map((x) => x.text))}`);
+    assert(r.messages[1].images === 2 && r.messages[1].todoLine.title === '請求書を出す', 'retro inbox: 画像の数と TODO の行');
+    assert(r.answers.length === 1 && r.answers[0].label === '案 A' && r.answers[0].text === 'A で。ただし B じゃなくて', `retro inbox: 一言のある、この CoS・期間の中の答えだけ ${JSON.stringify(r.answers)}`);
+    const out = join(tmp, 'retro.md');
+    const res = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'retro', 'collect', '--since', T(9), '--until', T(20), '--out', out], { cwd: SKILL_DIR, env, encoding: 'utf8', timeout: 30_000 });
+    assert(res.status === 0, `retro inbox: collect が通る ${res.stderr}`);
+    const md = readFileSync(out, 'utf8');
+    assert(md.includes('[受け箱] 見回りして') && md.includes('★ 12/7 11:00 [受け箱・画像 2 枚・TODO の行「請求書を出す」] あれ？なんで止まってるの？'), `retro inbox: 発言に [受け箱] の印・画像・TODO の行・★ ${md}`);
+    assert(!md.includes('期間の前の指示') && !md.includes('期間の後の指示') && !md.includes('他の CoS 宛ての指示') && !md.includes('他の CoS への答え') && !md.includes('期間の外の答え'), 'retro inbox: 期間の外・他の CoS の分は入れない');
+    assert(md.includes('### ユーザーの答え（受け箱・1 件・★ 1 件）') && md.includes('[受け箱 要返事「どちらで進める？」→ 案 A] A で。ただし B じゃなくて'), 'retro inbox: ユーザーの答えの節（選んだラベル・★）');
+    assert(/### ユーザーの発言（2 件＝CoS の会話 0・受け箱の指示 2・★ は訂正や問い直しらしいもの 1 件＝会話 0・受け箱 1）/.test(md), 'retro inbox: 発言の見出しに受け箱の内訳');
+    assert(res.stdout.includes('受け箱の指示 2 件（★ 1）') && res.stdout.includes('ユーザーの答え（受け箱・一言つき）1 件（★ 1 件）'), `retro inbox: 件数の行に受け箱の内訳 ${res.stdout}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function selfTestPendingHook(assert) {
   const tmp = mkdtempSync(join(tmpdir(), 'cos-pending-hook-selftest-'));
   try {
@@ -4666,6 +5113,8 @@ function selfTest() {
   selfTestFirstPrompt(assert);
   selfTestStopHookTurn(assert);
   selfTestPendingHook(assert);
+  selfTestPeriodic(assert);
+  selfTestRetroInbox(assert);
   selfTestInbox(assert);
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
@@ -5253,6 +5702,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
                                             完了のままの自動の確認依頼・自動の片付けもしない。blocked・gone・API のエラーは今までどおり出す。--off で外す・cos close で消える
   cos send <ID> (<text> | --file <file> | --first) [--seen]   作業中の相手には画面を出して止まる（見たら --seen）
   cos watch [--timeout 秒] [--interval 秒]     出来事か振り返りの期限まで待つ（作業セッション0本でも待つ・CoS は裏で走らせる・CoS ごとに1本だけ・--timeout の既定は0本なら 10800・いれば 3000）
+                                            cos.json の periodic があれば、時間帯の中で everyMin を過ぎたら periodic を出す（時間帯の外で起動したら、既定の時間切れを次に時間帯に入る時刻までに縮める）
   cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...]
                                             push のあとに打つ（--event の既定は push,workflow_run）。そのコミットの workflow run を cos watch が見て deploy-done / deploy-failed / deploy-missing を出す
                                             repo は owner/name・cos.json の repos の名前・手元のパス。sha は手元のパスならブランチ名・HEAD も可
@@ -5265,8 +5715,10 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos close <ID> [--force] [--keep-branch]  （先に cos check の結果を出す。警告があっても止めない。HEAD にマージされていなくても push 済みなら片付ける。マージ済みか push 済みで未コミット無しなら worktree の削除に --force を自動で付ける）
   cos retro status                          週1回の振り返りの期限・前回
   cos retro collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force]
-                                            期間の材料（依頼ごとの数字・CoS の会話のユーザーの発言）を集めて記録の下書きを作る
+                                            期間の材料（依頼ごとの数字・CoS の会話と受け箱の指示のユーザーの発言・受け箱の答えの一言）を集めて記録の下書きを作る
   cos retro done [--file F]                 振り返りを締めて期限を進める（[未定] の改善案が残っていると断る）
+  cos periodic status                       定期の見回り（cos.json の periodic）の前回と次回
+  cos periodic done <name> [--at ISO]       定期の見回りを実施した時刻を記録する（見張りの periodic に対応したら打つ）
   cos reorient [--hook]                     （フック用）起動時・要約や /clear のあとに文脈を戻す
   cos reorient --hook --known-only          （ユーザー全体の設定のフック用）記録済みの CoS を cos chief 無しで再開したときだけ戻す
   cos chief [claude への引数]                CoS のセッションをいまのペインで起動する（60% で自動要約）
@@ -5318,7 +5770,7 @@ if (isMain) {
     report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, answer: cmdAnswer,
     'self-test': selfTest, alert: cmdAlert,
     ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a),
-    inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile,
+    inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic,
   };
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(HELP);
