@@ -153,6 +153,8 @@ const DEFAULT_CFG = {
   periodic: [],
 };
 const DAY_MS = 86_400_000;
+// 確認依頼を出し済みの作業セッションの自動の片付けを、見張りが試し直す間隔（1時間）。
+const AUTO_CLOSE_RETRY_MS = 3_600_000;
 
 // ───────── 純関数（self-test の対象） ─────────
 
@@ -445,10 +447,33 @@ export function autoCloseVia({ where, hasBranch, merged, pushed, dirty }) {
   return null;
 }
 
+// 見張りが取り込み待ちの作業セッションごとに何をするか（autoStaleReviews の段取り）。
+// stale は [{ id, ms }]、notYet は確認依頼をまだ出していない id の Set（staleReviewTargets）。
+// 返すのは [{ id, ms, tryClose, review }]: tryClose＝自動の片付けを試す、review＝片付かなければ確認依頼を出す。
+// 確認依頼を出し済みのもの（review false）も、自分の worktree を持つ依頼なら片付けを試す（push 済みのまま何週間も残っていた）。
+// ただし前に試してから retryMs たっていなければ飛ばす（10分ごとに fetch しない）。tried は id → 最後に試した時刻（ms）。
+export function autoClosePlan(stale, notYet, workers, { tried = new Map(), nowMs = Date.now(), retryMs = AUTO_CLOSE_RETRY_MS } = {}) {
+  const out = [];
+  for (const s of stale) {
+    const w = workers[s.id];
+    const review = notYet.has(s.id);
+    const canClose = w?.where === 'worktree';
+    if (!review && (!canClose || nowMs - (tried.get(s.id) ?? -Infinity) < retryMs)) continue;
+    out.push({ ...s, tryClose: canClose, review });
+  }
+  return out;
+}
+
+// 自動で片付けた作業セッションの、この CoS の未対応の確認依頼（取り下げる対象）。
+export function openReviewsOf(items, chiefDir, id) {
+  return items.filter((x) => x.kind === 'review' && x.status === 'open' && x.worker === id && sameDir(x.chief?.dir, chiefDir));
+}
+
 // 見張りが自動で片付けた件を CoS に渡す1行（会話でユーザーに一言伝える材料）。
 export function autoClosedLine(ev) {
   const why = ev.via === 'merged' ? `${ev.branch} が HEAD にマージ済み` : `${ev.branch} が push 済み（${ev.remote}）`;
-  return `${ev.id}${ev.title && ev.title !== ev.id ? `（${ev.title}）` : ''}: 完了のまま残っていたが、${why}で未コミットも無いので、聞かずに片付けた（cos close と同じ・控え ${ev.archive}）。ユーザーに一言伝える`;
+  const wd = ev.withdrawn?.length ? `。未対応だった確認依頼 ${ev.withdrawn.join('・')} は取り下げた` : '';
+  return `${ev.id}${ev.title && ev.title !== ev.id ? `（${ev.title}）` : ''}: 完了のまま残っていたが、${why}で未コミットも無いので、聞かずに片付けた（cos close と同じ・控え ${ev.archive}）${wd}。ユーザーに一言伝える`;
 }
 
 // `git branch -r --contains <sha>` の出力から、そのコミットを含むリモートのブランチ名を返す（`origin/HEAD -> origin/main` の行は除く）。
@@ -2042,7 +2067,8 @@ async function cmdWatch(argv) {
   const t0 = Date.now();
   const relinkTried = new Set();
   let awake = null;
-  const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0, autoClosed: [] };
+  // autoCloseTried: 確認依頼を出し済みの作業セッションの自動の片付けを最後に試した時刻（id → ms）。毎周 fetch しないため
+  const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0, autoClosed: [], autoCloseTried: new Map() };
   // 受け箱の画面に「見張りが動いている」と出すための印（~/.cos/chiefs/）。30 秒ごとに打ち直し、終わるときに外す。
   const startedAt = now();
   let beatAt = 0;
@@ -2117,7 +2143,7 @@ async function cmdWatch(argv) {
     try {
       if (Date.now() - inbox.staleCheckedAt > 600_000) {
         inbox.staleCheckedAt = Date.now();
-        const r = autoStaleReviews(ctx, led);
+        const r = autoStaleReviews(ctx, led, { tried: inbox.autoCloseTried });
         for (const it of r.reviews) logEvent(ctx, { kind: 'inbox-stale-review', worker: it.worker, item: it.id });
         inbox.autoClosed.push(...r.closed);
       }
@@ -2782,7 +2808,8 @@ function cmdCheck(argv) {
 // hasBranch・merged・pushed は where が worktree のときだけ意味がある（ほかは hasBranch false・merged true・pushed null）。
 // merged: ブランチが HEAD にマージ済み（ブランチが無ければ true）。pushed: マージされていないが中身を含むリモートのブランチ名。
 // GitHub でマージする PR（cos land で取り込まないもの）は、中身がリモートにあればマージ済みと同じに片付けてよい。
-function workerGitState(ctx, w, { log = console.log } = {}) {
+// fetched: 渡すと、同じ git ディレクトリでは fetch を1回だけにする（見張りが一度に何件も試すとき）。
+function workerGitState(ctx, w, { log = console.log, fetched = null } = {}) {
   let hasBranch = false;
   let merged = true;
   let pushed = null;
@@ -2793,8 +2820,11 @@ function workerGitState(ctx, w, { log = console.log } = {}) {
     hasBranch = gitOk(['show-ref', '--verify', '--quiet', `refs/heads/${w.branch}`], gdir);
     merged = !hasBranch || gitOk(['merge-base', '--is-ancestor', w.branch, 'HEAD'], gdir);
     if (!merged) {
-      const f = gitTry(['fetch', '--all', '--quiet'], gdir);
-      if (!f.ok) log(`git fetch できませんでした（手元のリモートの記録で判定します）: ${f.out.split('\n')[0]}`);
+      if (!fetched?.has(gdir)) {
+        fetched?.add(gdir);
+        const f = gitTry(['fetch', '--all', '--quiet'], gdir);
+        if (!f.ok) log(`git fetch できませんでした（手元のリモートの記録で判定します）: ${f.out.split('\n')[0]}`);
+      }
       const sha = git(['rev-parse', w.branch], gdir);
       const r = gitTry(['branch', '-r', '--contains', sha], gdir);
       pushed = r.ok ? (remoteBranchesContaining(r.out)[0] ?? null) : null;
@@ -4409,8 +4439,9 @@ function inboxLine(ctx) {
 
 // 報告書が「完了」のまま staleDoneReviewDays 日たっても片付いていない作業セッションに、確認依頼を1回だけ出す。
 // ただしブランチがマージ済みか push 済みで未コミットも無ければ（autoCloseVia）、聞かずに cos close と同じ片付けをする。
+// 確認依頼を出し済みでも同じ条件で片付け、未対応のまま残っている確認依頼は取り下げる（試すのは1時間に1回・autoClosePlan）。
 // { reviews: 出した項目, closed: 片付けた件の出来事（event 'auto-closed'） } を返す。cos watch が10分に1回呼ぶ（LLM を起こさずに、取り込み待ちをユーザーの画面に出す）。
-function autoStaleReviews(ctx, led) {
+function autoStaleReviews(ctx, led, { tried = new Map() } = {}) {
   const none = { reviews: [], closed: [] };
   const days = Number(ctx.cfg.staleDoneReviewDays);
   if (!(days > 0)) return none;
@@ -4422,22 +4453,37 @@ function autoStaleReviews(ctx, led) {
   const dir = inboxDir();
   const out = [];
   const closed = [];
-  for (const s of staleReviewTargets(stale, listItems(dir).items, ctx.root, led.workers)) {
+  const items = listItems(dir).items;
+  const notYet = new Set(staleReviewTargets(stale, items, ctx.root, led.workers).map((s) => s.id));
+  const fetched = new Set(); // fetch は git ディレクトリごとに1回
+  for (const s of autoClosePlan(stale, notYet, led.workers, { tried })) {
     const w = led.workers[s.id];
-    if (w.where === 'worktree') {
+    if (s.tryClose) {
+      tried.set(w.id, Date.now());
       try {
-        const st = workerGitState(ctx, w, { log: () => {} });
+        const st = workerGitState(ctx, w, { log: () => {}, fetched });
         const via = autoCloseVia({ where: w.where, ...st });
         if (via) {
           const { archive } = closeWorker(ctx, w, { ...st, auto: via });
-          closed.push({ event: 'auto-closed', id: w.id, title: w.title ?? w.id, via, branch: w.branch, ...(via === 'pushed' ? { remote: st.pushed } : {}), archive });
+          // 出してあった確認依頼が未対応で残っていれば取り下げる（片付いたものをユーザーに聞き続けない）
+          const withdrawn = [];
+          for (const x of openReviewsOf(items, ctx.root, w.id)) {
+            try {
+              withdrawItem(dir, x.id, { chiefDir: ctx.root });
+              withdrawn.push(x.id);
+            } catch (e) {
+              console.error(`cos watch: ${w.id} の確認依頼 ${x.id} を取り下げられませんでした: ${e.message}`);
+            }
+          }
+          closed.push({ event: 'auto-closed', id: w.id, title: w.title ?? w.id, via, branch: w.branch, ...(via === 'pushed' ? { remote: st.pushed } : {}), archive, ...(withdrawn.length ? { withdrawn } : {}) });
           continue;
         }
       } catch (e) {
         // 片付けられなければ今までどおり確認依頼を出す（ユーザーの承認の後に CoS が cos close で片付ける）
-        console.error(`cos watch: ${w.id} を自動で片付けられませんでした（確認依頼を出します）: ${e.message}`);
+        console.error(`cos watch: ${w.id} を自動で片付けられませんでした${s.review ? '（確認依頼を出します）' : ''}: ${e.message}`);
       }
     }
+    if (!s.review) continue; // 確認依頼は出し済み
     const rep = readReport(w);
     const summary = rep.text ? recordSection(rep.text, '要約') : null;
     const item = createItem(dir, {
@@ -4696,6 +4742,18 @@ function selfTestLand(assert) {
   assert(autoCloseVia({ where: 'shared', hasBranch: false, merged: true, pushed: null, dirty: null }) === null, 'auto-close: 引き継ぎ（shared）は確認依頼のまま');
   assert(autoCloseVia({ ...wt, hasBranch: false, merged: true }) === null, 'auto-close: ブランチが無ければ確認依頼のまま');
   assert(autoClosedLine({ id: 'p2', title: '片付け', via: 'pushed', branch: 'cos/p2', remote: 'origin/cos/p2', archive: '/a' }).includes('cos/p2 が push 済み（origin/cos/p2）'), 'auto-close: 知らせの1行');
+  assert(autoClosedLine({ id: 'p2', via: 'merged', branch: 'cos/p2', archive: '/a', withdrawn: ['i1'] }).includes('確認依頼 i1 は取り下げた'), 'auto-close: 取り下げた確認依頼も1行に');
+  // 段取り（autoClosePlan）: 確認依頼を出し済みでも worktree なら試す・1時間に1回
+  {
+    const W = { a: { where: 'worktree' }, b: { where: 'worktree' }, c: { where: 'detached' }, d: { where: 'shared' } };
+    const st = ['a', 'b', 'c', 'd'].map((id) => ({ id, ms: 1 }));
+    const plan = (notYet, o) => autoClosePlan(st, new Set(notYet), W, { nowMs: 10 * 3_600_000, ...o }).map((x) => `${x.id}:${x.tryClose ? 'T' : '-'}${x.review ? 'R' : '-'}`).join(' ');
+    assert(plan(['a', 'c']) === 'a:TR b:T- c:-R', `auto-close plan: 未依頼は試して確認依頼・出し済みの worktree は試すだけ・出し済みの worktree 以外は何もしない ${plan(['a', 'c'])}`);
+    const tried = new Map([['b', 10 * 3_600_000 - 60_000]]);
+    assert(plan([], { tried }) === 'a:T-', `auto-close plan: 出し済みは1時間たつまで試し直さない ${plan([], { tried })}`);
+    assert(plan([], { tried: new Map([['b', 8 * 3_600_000]]) }) === 'a:T- b:T-', 'auto-close plan: 1時間たてば試し直す');
+    assert(plan(['b'], { tried }) === 'a:T- b:TR', 'auto-close plan: 確認依頼をまだ出していなければ間隔に関係なく試す');
+  }
   // 一時リポジトリで git の状態の判定を通しで（マージ済み・push 済み・未コミットあり）
   {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'cos-autoclose-selftest-')));
@@ -4729,6 +4787,34 @@ function selfTestLand(assert) {
       assert(via(d) === null && workerGitState(ctx, d, quiet).dirty.includes('x.txt'), 'auto-close: 一時リポジトリで未コミットありは確認依頼のまま');
       assert(via(n) === null, 'auto-close: 一時リポジトリでマージも push もされていなければ確認依頼のまま');
       assert(via({ ...m, where: 'detached' }) === null, 'auto-close: 一時リポジトリで detached は確認依頼のまま');
+      // 確認依頼を出し済みの作業セッション: push 済みなら片付けの対象で、未対応の確認依頼を取り下げる／未コミットありは残す
+      {
+        const inbox = join(tmp, 'inbox');
+        mkdirSync(inbox);
+        const me = join(tmp, 'chief');
+        const rv = (worker, title) => createItem(inbox, { kind: 'review', chief: { name: 'selftest', dir: me }, worker, tag: `stale-done:${worker}`, title });
+        const rp = rv('p', 'p の確認');
+        const rd = rv('d', 'd の確認');
+        const ro = createItem(inbox, { kind: 'review', chief: { name: 'other', dir: join(tmp, 'other') }, worker: 'p', title: '他の CoS' });
+        const items = listItems(inbox).items;
+        const workers = { p: { ...p, createdAt: '2026-01-01T00:00:00Z' }, d: { ...d, createdAt: '2026-01-01T00:00:00Z' } };
+        const stale = [{ id: 'p', ms: 1 }, { id: 'd', ms: 1 }];
+        const notYet = new Set(staleReviewTargets(stale, items, me, workers).map((s) => s.id));
+        assert(notYet.size === 0, 'auto-close: 確認依頼を出し済みなら staleReviewTargets には出ない');
+        const plan = autoClosePlan(stale, notYet, workers);
+        assert(plan.map((x) => `${x.id}:${x.tryClose}:${x.review}`).join() === 'p:true:false,d:true:false', 'auto-close: 出し済みでも片付けを試す');
+        const fetched = new Set();
+        assert(via(workers.p) === 'pushed', 'auto-close: 出し済み＋push 済みは片付く');
+        assert(via(workers.d) === null, 'auto-close: 出し済み＋未コミットありは残す');
+        workerGitState(ctx, n, { ...quiet, fetched });
+        workerGitState(ctx, mk('n2'), { ...quiet, fetched });
+        assert(fetched.size === 1, 'auto-close: 同じリポジトリの fetch は1回にまとめる');
+        const ors = openReviewsOf(items, me, 'p');
+        assert(ors.map((x) => x.id).join() === rp.id, 'auto-close: 取り下げるのはこの CoS のその作業セッションの未対応の確認依頼だけ');
+        for (const x of ors) withdrawItem(inbox, x.id, { chiefDir: me });
+        assert(getItem(inbox, rp.id).status === 'withdrawn' && getItem(inbox, rd.id).status === 'open' && getItem(inbox, ro.id).status === 'open', 'auto-close: 片付けた分の確認依頼が取り下がり、ほかは残る');
+        assert(openReviewsOf(listItems(inbox).items, me, 'p').length === 0, 'auto-close: 取り下げた後はもう出ない');
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
