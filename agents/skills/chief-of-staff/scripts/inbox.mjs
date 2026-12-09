@@ -1617,8 +1617,19 @@ export function watchInbox(dir, onChange, { debounceMs = 40, pollMs = 2000 } = {
 
 // 画面と API を出す。127.0.0.1 にだけ bind する（認証は無い）。ほかのサイトのページから叩かれないように、
 // Host が自分でない要求と、JSON でない POST・よその Origin の POST は断る。
+// 127.0.0.1 のほかに許す Host を、受け箱のディレクトリの `.allowed-hosts`（1行1つ・# から後は無視）から読む。
+// 例: `tailscale serve` で自分の端末だけに出すときの `<マシン>.<tailnet>.ts.net`（ポート無し＝443 で受ける）。
+// 名前はリポジトリやスキルに書かない（公開リポジトリ）。ファイルが無ければ今までどおり 127.0.0.1 と localhost だけ。
+export function readAllowedHosts(dir) {
+  try {
+    return readFileSync(join(dir, '.allowed-hosts'), 'utf8').split('\n').map((l) => l.replace(/#.*/, '').trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null }) {
-  const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`]);
+  const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`, ...readAllowedHosts(dir)]);
   const send = (res, status, body, type, headers = {}) => {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
     res.end(body);
@@ -1996,6 +2007,10 @@ export function selfTestInbox(assert) {
 
   // 置き場所（一時ディレクトリ）: 作る・置き換える・答える・既読・取り下げ・API
   const dir = mkdtempSync(join(tmpdir(), 'cos-inbox-selftest-'));
+  assert(readAllowedHosts(dir).length === 0, 'inbox: .allowed-hosts が無ければ 127.0.0.1 と localhost だけ');
+  writeFileSync(join(dir, '.allowed-hosts'), '# コメント\nmac.example.ts.net  # 末尾のコメント\n\n');
+  assert(JSON.stringify(readAllowedHosts(dir)) === '["mac.example.ts.net"]', 'inbox: .allowed-hosts は1行1つ・# から後と空行を無視');
+  rmSync(join(dir, '.allowed-hosts'));
   try {
     const q1 = createItem(dir, { kind: 'ask', chief: { ...A, dir }, title: 'Q1', options: [{ key: 'y', label: 'はい' }, { key: 'n', label: 'いいえ' }] });
     const q2 = createItem(dir, { kind: 'ask', chief: { ...A, dir }, title: 'Q1 改', options: [{ key: 'y', label: 'はい' }], supersedes: q1.id });
