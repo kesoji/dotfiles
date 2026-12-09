@@ -533,12 +533,13 @@ function entriesOf(items, threads) {
 
 // ───── CoS への指示と CoS の状況 ─────
 const repliesOf = (id) => state.items.filter((x) => x.replyTo === id);
-const stateOf = (root) => threadState(root, threadLog(state.items, root.id));
+const stateOf = (root) => threadState(root, threadLog(state.items, root.id), Date.now());
 // スレッドのいまの番を1行で（thread.js の threadState）。続きがまだ無く、CoS も読んでいなければ ''（段階のバーが「送った」と出している）。
 function nowText(root) {
   const s = stateOf(root);
   if (s.turn === 'you') return `あなたの番: ${s.item.title}`;
   if (s.turn === 'done') return `完了: ${s.item.title}`;
+  if (s.turn === 'quiet') return `最後の知らせ ${when(s.at)}`;
   if (s.why === 'answer') return `CoS の番（最後の答え ${when(s.at)}・まだ報告なし）`;
   if (s.why === 'tell') return `CoS の番（最後の知らせ ${when(s.at)}・締めの報告なし）`;
   return root.status === 'open' ? '' : 'CoS の番（まだ返事なし）';

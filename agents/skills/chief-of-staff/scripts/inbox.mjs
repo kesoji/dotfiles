@@ -467,7 +467,7 @@ export function threadsWaitingCos(items, chiefDir, nowMs = Date.now(), { minMin 
   const out = [];
   for (const m of items) {
     if (m.kind !== 'message' || m.status === 'withdrawn' || !sameDir(m.chief?.dir, chiefDir)) continue;
-    const s = threadState(m, threadLog(items, m.id));
+    const s = threadState(m, threadLog(items, m.id), nowMs);
     if (s.turn !== 'cos' || s.why !== 'answer') continue;
     const age = nowMs - Date.parse(s.at);
     if (age >= minMin * 60000 && age < maxHours * 3600000) out.push({ id: m.id, title: m.title, at: s.at, item: s.item });
@@ -1765,6 +1765,14 @@ export function selfTestInbox(assert) {
       assert(threadsWaitingCos(listItems(dir).items, dA, later).some((x) => x.id === m4.id) && !threadsWaitingCos(listItems(dir).items, dA, Date.parse(s4.at) + 60000).some((x) => x.id === m4.id) && !threadsWaitingCos(listItems(dir).items, dB, later).some((x) => x.id === m4.id) && !threadsWaitingCos(listItems(dir).items, dA, Date.parse(s4.at) + 73 * 3600000).some((x) => x.id === m4.id), 'inbox thread: 答えから 30 分たっても続きが無ければ cos status で知らせる（宛先の CoS だけ・72 時間まで）');
       const t4 = createItem(dir, { kind: 'tell', chief: cA, title: '途中の知らせ', replyTo: m4.id });
       assert(threadState(m4, threadLog(listItems(dir).items, m4.id)).why === 'tell' && !threadsWaitingCos(listItems(dir).items, dA, later).some((x) => x.id === m4.id), 'inbox thread: 締めでない tell の後は「CoS の番（締めの報告なし）」・注意は止む');
+      // 古いスレッド: 最後が締めでない tell で 24 時間より前なら番を出さない（quiet）。最後がユーザーの答えなら古くても CoS の番のまま
+      const t4at = Date.parse(getItem(dir, t4.id).createdAt);
+      const q1 = threadState(m4, threadLog(listItems(dir).items, m4.id), t4at + 23 * 3600000);
+      const q2 = threadState(m4, threadLog(listItems(dir).items, m4.id), t4at + 25 * 3600000);
+      assert(q1.turn === 'cos' && q1.why === 'tell' && q2.turn === 'quiet' && q2.why === 'old-tell' && q2.item.id === t4.id, `inbox thread: 最後の tell が 24 時間より前なら quiet ${JSON.stringify([q1.turn, q2.turn])}`);
+      const old4 = threadLog(listItems(dir).items, m4.id).filter((x) => x.id !== t4.id);
+      const q3 = threadState(m4, old4, Date.parse(s4.at) + 30 * 86400000);
+      assert(q3.turn === 'cos' && q3.why === 'answer', 'inbox thread: 最後がユーザーの答えなら、古くても「CoS の番（まだ報告なし）」のまま');
       readItem(dir, t4.id);
       assert(throws(() => createItem(dir, { kind: 'ask', chief: cA, title: 'x', replyTo: m4.id, closes: true }), 400) && throws(() => createItem(dir, { kind: 'tell', chief: cA, title: 'x', closes: true }), 400), 'inbox thread: 締めの印は tell だけ・元の指示が要る');
       const c4 = createItem(dir, { kind: 'tell', chief: cA, title: '終わりました: 第1段', replyTo: m4.id, closes: true });

@@ -152,7 +152,7 @@ function paintYourTurn(slot, { boards, items }) {
         done.length ? foldBox(YT_DONE_KEY, 'yt-done-fold', [h('span', { class: 'yt-done-h', text: `済んだもの（${done.length} 件）` })], [h('div', { class: 'yt-list yt-compact' }, done.map((r) => ytTodo(r)))]) : null],
       other.length <= 6)) : null;
 
-  slot.replaceChildren(head, secToday, secSlack, secOther);
+  slot.replaceChildren(...[head, secToday, secSlack, secOther].filter(Boolean)); // replaceChildren は null を「null」という文字にする
   if (focusKey) { const el = [...slot.querySelectorAll('[aria-label]')].find((e) => e.getAttribute('aria-label') === focusKey); if (el) el.focus({ preventScroll: true }); }
   return true;
 }

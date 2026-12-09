@@ -282,7 +282,7 @@ function msgStage(item) {
   const workers = state.chiefs.flatMap((c) => c.workers || []).filter((w) => w.replyTo === item.id);
   const working = workers.some((w) => w.report !== '完了');
   const stage = item.status === 'withdrawn' ? -1 : working ? 2 : replies.length ? 3 : item.status === 'open' ? 0 : 1;
-  // 番は thread.js の threadState（未対応がある＝あなた・締めの報告がある＝済・それ以外＝CoS）
+  // 番は thread.js の threadState（未対応がある＝あなた・締めの報告がある＝済・古い読むだけで止まっている＝quiet（控えめ）・それ以外＝CoS）
   const now = replies.length ? stateOf(item).turn : '';
   const turn = now === 'you' ? 'you' : stage === 3 ? now : '';
   return { stage, turn, workers, replies };
@@ -292,6 +292,7 @@ function stepsLabel(s) {
   if (s.turn === 'you') return '返事あり・あなたの番';
   if (s.turn === 'done') return '返事あり・完了';
   if (s.turn === 'cos') return '返事あり・CoS の番';
+  if (s.turn === 'quiet') return '返事あり';
   return STEP_JA[s.stage] + (s.stage === 2 && s.workers.length ? `（${s.workers.map((w) => w.label || w.id).join('・')}）` : '');
 }
 function paintSteps(el, item) {
