@@ -15,7 +15,7 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { TodoError, addTodoToFile, dueState, findTodo, parseTodos, setTodoDoneInFile, sortTodos, todoFilesOf, watchTodoFiles } from './todofile.mjs';
+import { TodoError, addTodoToFile, blameLineTimes, dueState, findTodo, parseTodos, requesterOf, setTodoDoneInFile, slackRefs, sortTodos, todoFilesOf, watchTodoFiles } from './todofile.mjs';
 
 export const INBOX_V = 1;
 export const INBOX_DEFAULT_PORT = 7788;
@@ -816,7 +816,8 @@ function closedAt(x) {
 //   POST /api/messages  { to, text, worker?, images? }   CoS 宛ての指示を作る（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
-//   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）
+//   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）。
+//                                         行には、足した時刻（addedAt・addedBy）と補足の中の Slack のリンク（slack）・依頼者（from）も付ける（todoAddedAt・slackRefs・requesterOf）
 //   POST /api/todos  { to, text, due?, note?, file? }      TODO に1行足す（to は GET /api/chiefs の dir。期日は due か、text の文頭から拾う）
 //   POST /api/todos/done  { to, file, id, done, note? }    行を済にする（done: true）・未完了に戻す（false）
 //   GET  /api/events                      （serveInbox が出す）押し出し。SSE で、受け箱か TODO ファイルが変わるたびに `change` が届く
@@ -824,14 +825,14 @@ function closedAt(x) {
 // todoFiles は CoS 1件 → TODO ファイルの絶対パス（既定はその CoS の .claude/cos.json の todoFiles）。today はローカルの今日（YYYY-MM-DD）。
 export function handleApi(dir, method, pathname, {
   query = new URLSearchParams(), body = null, chiefs = () => listChiefs(chiefsDir()), chiefStatus = null,
-  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true,
+  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true, addedAt = todoAddedAtFor(dir),
 } = {}) {
   try {
     const seg = pathname.split('/').filter(Boolean).map(decodeURIComponent);
     if (seg[0] === 'api' && seg[1] === 'todos') {
       if (seg.length === 2 && method === 'GET') {
         const { items } = listItems(dir);
-        return { status: 200, json: { v: INBOX_V, now: new Date().toISOString(), today, chiefs: todoBoards(chiefs(), todoFiles, today, items) } };
+        return { status: 200, json: { v: INBOX_V, now: new Date().toISOString(), today, chiefs: todoBoards(chiefs(), todoFiles, today, items, undefined, addedAt) } };
       }
       if (method !== 'POST' || seg.length > 3 || (seg.length === 3 && seg[2] !== 'done')) throw new InboxError(seg.length > 3 ? 404 : 405, 'そういう API はありません');
       const chief = chiefs().find((c) => sameDir(c.dir, body?.to));
@@ -956,12 +957,93 @@ export function publicTodo(t, today) {
   return {
     id: t.id, n: t.n, done: t.done, state: t.done ? 'done' : dueState(t, today), due: t.due, dueKind: t.dueKind, dueText: t.dueText, title: t.title, note: t.note,
     doneOn: t.doneOn, doneNote: t.doneNote, items: [],
+    slack: slackRefs(`${t.title} ${t.note}`), from: requesterOf(t.note, t.title),
+  };
+}
+
+// 受け箱ごとに1つ（blame の使い回しを呼び出しをまたいで効かせる）
+const addedAtByDir = new Map();
+function todoAddedAtFor(dir) {
+  if (!addedAtByDir.has(dir)) addedAtByDir.set(dir, todoAddedAt(dir));
+  return addedAtByDir.get(dir);
+}
+
+// TODO の行を足した時刻（ISO）を返す関数を作る。画面の「Slack の返事待ち」の経過日数に使う（読むだけ。TODO ファイルは書き換えない）。
+//   1. git blame で、その行を最後に書き換えたコミットの時刻（cos todo-file add は足すたびにコミットする）
+//   2. コミットしていない行・git の外のファイルは、受け箱のサーバーがその行を初めて見た時刻（<受け箱>/.todo-seen.json に覚える。
+//      キーはファイルと行の id。id は行の中身から作るので、行を書き換えたら見た時刻もそこから数え直す。今のファイルに無い行は消す）
+// blame はファイルの更新時刻と大きさが変わらない間は 60 秒まで使い回す（コミットだけでは更新時刻が変わらないので、時間でも切る）。
+// addedBy は 'git' か 'seen'。
+export function todoAddedAt(dir, { now = () => Date.now(), blame = blameLineTimes, ttlMs = 60_000 } = {}) {
+  const cache = new Map();
+  const seenFile = join(dir, '.todo-seen.json');
+  let seen = null;
+  const loadSeen = () => {
+    if (seen) return seen;
+    try {
+      const j = JSON.parse(readFileSync(seenFile, 'utf8'));
+      seen = j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+    } catch {
+      seen = {};
+    }
+    return seen;
+  };
+  const times = (file) => {
+    let key = '';
+    try {
+      const st = statSync(file);
+      key = `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
+    const c = cache.get(file);
+    if (c && c.key === key && now() - c.at < ttlMs) return c.times;
+    const t = blame(file);
+    cache.set(file, { key, at: now(), times: t });
+    return t;
+  };
+  // 1ファイルぶんの行（parseTodos の todos）→ id → { addedAt, addedBy }
+  return (file, todos) => {
+    const lt = times(file);
+    const s = loadSeen();
+    const out = new Map();
+    let dirty = false;
+    const live = new Set();
+    for (const t of todos) {
+      const k = `${file}\n${t.id}`;
+      live.add(k);
+      const at = lt ? lt[t.line] : null;
+      if (at) {
+        out.set(t.id, { addedAt: new Date(at).toISOString(), addedBy: 'git' });
+        continue;
+      }
+      if (!s[k]) {
+        s[k] = new Date(now()).toISOString();
+        dirty = true;
+      }
+      out.set(t.id, { addedAt: s[k], addedBy: 'seen' });
+    }
+    for (const k of Object.keys(s)) {
+      if (k.startsWith(`${file}\n`) && !live.has(k)) {
+        delete s[k];
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      try {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(seenFile, `${JSON.stringify(s, null, 1)}\n`); // 置き換え（rename）にしない: 受け箱の見張りはディレクトリの更新時刻も見る
+      } catch {
+        // 覚えられなくても、今回の時刻は返す
+      }
+    }
+    return out;
   };
 }
 
 // TODO ファイルを持つ CoS と、その行。items は受け箱の項目（todoLine でその行から出た、未対応の「やること」などをつなぐ）。
 // 読めないファイルは error を入れて出す（消えた・権限が無い）。
-export function todoBoards(chiefList, todoFiles, today, items = [], read = (f) => readFileSync(f, 'utf8')) {
+export function todoBoards(chiefList, todoFiles, today, items = [], read = (f) => readFileSync(f, 'utf8'), addedAt = null) {
   const out = [];
   for (const c of chiefList) {
     const files = todoFiles(c);
@@ -976,8 +1058,12 @@ export function todoBoards(chiefList, todoFiles, today, items = [], read = (f) =
       files: files.map((path) => {
         const label = path.startsWith(c.dir + sep) ? path.slice(c.dir.length + 1) : basename(path);
         try {
-          const todos = sortTodos(parseTodos(read(path), today).todos, today).map((t) => ({
+          const parsed = parseTodos(read(path), today).todos;
+          const added = addedAt ? addedAt(path, parsed) : new Map();
+          const todos = sortTodos(parsed, today).map((t) => ({
             ...publicTodo(t, today),
+            addedAt: added.get(t.id)?.addedAt ?? null,
+            addedBy: added.get(t.id)?.addedBy ?? null,
             items: linked.filter((x) => x.todoLine.id === t.id && x.todoLine.file === path).map((x) => x.id),
             talks: talks.filter((x) => x.todoLine.id === t.id && x.todoLine.file === path).map((x) => x.id),
           }));
@@ -1695,6 +1781,27 @@ export function selfTestTodoApi(assert) {
     // 期日の種類: 着手日（以降・〜）は来ても赤くしない（startable）、締切は過ぎたら overdue、起きた日は noted。並びは 過ぎた → 着手できる → 先 → 起きた日
     assert(f2.todos.map((t) => `${t.state}:${t.dueKind}`).join() === 'overdue:deadline,startable:after,future:deadline,future:after,noted:since', `todo api: dueKind と state ${f2.todos.map((t) => `${t.state}:${t.dueKind}`)}`);
     assert(f1.todos[2].dueKind === null && f1.todos[3].dueKind === null, 'todo api: いつでも・読めない行の dueKind は null');
+    // 足した時刻: git の外なので、初めて見た時刻を <受け箱>/.todo-seen.json に覚え、次も同じ時刻を返す。行の中身が変われば数え直す
+    {
+      assert(f1.todos.every((t) => t.addedBy === 'seen' && typeof t.addedAt === 'string') && f1.todos[0].slack.length === 0 && f1.todos[0].from === null, `todo api: addedAt・slack・from ${JSON.stringify(f1.todos[0])}`);
+      const seen0 = JSON.parse(readFileSync(join(dir, '.todo-seen.json'), 'utf8'));
+      assert(Object.keys(seen0).length === 10 && Object.keys(seen0).every((k) => k.startsWith(`${file}\n`) || k.startsWith(`${file2}\n`)), `todo api: 見た時刻を行ごとに覚える ${Object.keys(seen0).length}`);
+      let t = Date.parse('2026-11-30T00:00:00Z');
+      const fixed = todoAddedAt(dir, { now: () => t, blame: () => null });
+      const tf = join(root, 'slack.md');
+      writeFileSync(tf, '- [ ] **いつでも: 返事**（山田さんから https://x.slack.com/archives/C1/p1796372731883119）\n');
+      const r1 = fixed(tf, parseTodos(readFileSync(tf, 'utf8'), D).todos);
+      t += 86400000;
+      const r2 = fixed(tf, parseTodos(readFileSync(tf, 'utf8'), D).todos);
+      assert([...r1.values()][0].addedAt === '2026-11-30T00:00:00.000Z' && [...r2.values()][0].addedAt === '2026-11-30T00:00:00.000Z', 'todo api: 見た時刻は次に読んでも変えない');
+      writeFileSync(tf, '- [ ] **いつでも: 返事2**\n');
+      const r3 = fixed(tf, parseTodos(readFileSync(tf, 'utf8'), D).todos);
+      assert([...r3.values()][0].addedAt === '2026-12-01T00:00:00.000Z' && Object.keys(JSON.parse(readFileSync(join(dir, '.todo-seen.json'), 'utf8'))).filter((k) => k.startsWith(`${tf}\n`)).length === 1, 'todo api: 消えた行の見た時刻は捨てる');
+      const gitAt = todoAddedAt(dir, { blame: () => [Date.parse('2026-11-01T09:00:00Z')] })(tf, parseTodos(readFileSync(tf, 'utf8'), D).todos);
+      assert([...gitAt.values()][0].addedBy === 'git' && [...gitAt.values()][0].addedAt === '2026-11-01T09:00:00.000Z', 'todo api: git の時刻があればそれを使う');
+      const pt = publicTodo(parseTodos('- [ ] **いつでも: 返事**（山田さんから https://x.slack.com/archives/C1/p1796372731883119）\n', D).todos[0], D);
+      assert(pt.from === '山田さん' && pt.slack.length === 1 && pt.slack[0].url === 'https://x.slack.com/archives/C1/p1796372731883119', `todo api: 行に Slack のリンクと依頼者 ${JSON.stringify(pt)}`);
+    }
     writeFileSync(file2, '- [ ] **12/1: 二つ目**\n');
     // 足す
     const a1 = handleApi(dir, 'POST', '/api/todos', opts({ to: hub, text: '11/28 銀行に行く' }));

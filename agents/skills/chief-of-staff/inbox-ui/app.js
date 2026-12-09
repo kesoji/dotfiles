@@ -1021,6 +1021,16 @@ function render() {
   $('tfile-error').textContent = tfErr.join('・');
   $('tfile-error').hidden = !tfErr.length;
 
+  // 構成図の右の「あなたの番」（side.js）。種類の絞り込みとは別に、絞り込んだ CoS の TODO と要返事・やることを出す。
+  // 出しているときは、下の TODO の欄は隠す（同じ行を2か所で済にできると、どちらを見ればよいか迷うため）。
+  // TODO だけを並べる絞り込み（⌃5）のときは、下の欄を全幅で出す（済んだものも含めて一覧で見たいとき）。
+  const ytBoards = state.todos.filter((b) => !state.filter || b.name === state.filter);
+  const ytItems = open.filter((x) => (x.kind === 'ask' || x.kind === 'todo') && seen(x)).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const side = paintYourTurn($('yt'), { boards: ytBoards, items: ytItems });
+  $('split').classList.toggle('has-side', side);
+  if (side && state.kind !== 'tfile') $('sec-tfile').hidden = true;
+  requestAnimationFrame(() => drawWires()); // 右の面の有無で図の幅が変わる
+
   $('empty').hidden = Boolean(asks.length || reviews.length || todos.length || tells.length || boards.length);
   $('empty').textContent = state.kind ? `${kindLabel[state.kind]}で待っているものはありません。` : 'いま待っているものはありません。';
 

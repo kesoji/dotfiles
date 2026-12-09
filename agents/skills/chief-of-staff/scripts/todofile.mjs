@@ -456,6 +456,51 @@ export function watchTodoFiles(files, onChange, { pollMs = 1000, listMs = 5000, 
   };
 }
 
+// ───────── 行の補足から読むもの（読むだけ。書式は変えない） ─────────
+
+// Slack の permalink。補足に書かれた https://<ws>.slack.com/archives/<channel>[/p<ts>][?thread_ts=…]。
+// at は投稿の時刻（p の後ろの数字。無ければ thread_ts）。読めなければ null。全角の閉じ括弧・空白で切る。
+const SLACK_RE = /https:\/\/[\w.-]+\.slack\.com\/archives\/[A-Za-z0-9]+[^\s）)」』、。]*/g;
+export function slackRefs(text) {
+  const out = [];
+  for (const m of String(text ?? '').matchAll(SLACK_RE)) {
+    const url = m[0];
+    const p = url.match(/\/p(\d{10})(\d{6})(?!\d)/);
+    const q = url.match(/[?&]thread_ts=(\d{10})(?:\.(\d+))?/);
+    const sec = p ? Number(p[1]) : q ? Number(q[1]) : null;
+    out.push({ url, at: sec ? new Date(sec * 1000).toISOString() : null });
+  }
+  return out;
+}
+
+// 依頼してきた人。「〇〇さんから」の〇〇さん（補足が先・無ければ題）。無ければ null。
+export function requesterOf(...texts) {
+  for (const s of texts) {
+    const m = String(s ?? '').match(/([^\s（(）)、。・「」:：,]+?さん)から/);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+// 行ごとの、git で最後にその行を書き換えたコミットの時刻（ms）。添字はファイルの行（0 から）。
+// コミットしていない行は null。git の外・git が追っていないファイルは null を返す（全体が分からない）。
+// cos todo-file add は行を足すたびにコミットするので、未完了の行ではおおむね「足した日」になる（補足を書き換えたらその日）。
+export function blameLineTimes(file) {
+  const r = spawnSync('git', ['-C', dirname(file), 'blame', '--line-porcelain', '--', basename(file)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  if (r.status !== 0 || typeof r.stdout !== 'string') return null;
+  const out = [];
+  let sha = '';
+  let at = null;
+  for (const l of r.stdout.split('\n')) {
+    if (/^[0-9a-f]{40} \d+ \d+/.test(l)) {
+      sha = l.slice(0, 40);
+      at = null;
+    } else if (l.startsWith('committer-time ')) at = Number(l.slice(15)) * 1000;
+    else if (l.startsWith('\t')) out.push(/^0+$/.test(sha) || !at ? null : at);
+  }
+  return out;
+}
+
 // ───────── 自己テスト（cos self-test から呼ぶ） ─────────
 
 export function selfTestTodoFile(assert) {
@@ -637,7 +682,18 @@ export function selfTestTodoFile(assert) {
       writeFileSync(join(dir, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\necho no >&2\nexit 1\n', { mode: 0o755 });
       const r6 = addTodoToFile(file, { title: 'フックが断る' }, { today: D });
       assert(r6.changed && !r6.commit.committed && r6.commit.reason && readTodoFile(file, D).some((t) => t.title === 'フックが断る'), `todofile: コミットできなくても書き換えは残す ${JSON.stringify(r6.commit)}`);
+      // 行ごとのコミットの時刻（足した日）: コミットした行は時刻・していない行は null
+      const lt = blameLineTimes(file);
+      const lines = readFileSync(file, 'utf8').split('\n');
+      const at = (needle) => lt[lines.findIndex((l) => l.includes(needle))];
+      assert(Array.isArray(lt) && typeof at('請求書を出す') === 'number' && at('フックが断る') === null, `todofile: blameLineTimes ${JSON.stringify([at('請求書を出す'), at('フックが断る')])}`);
     }
+    assert(blameLineTimes(join(tmpdir(), 'cos-no-such-dir-x', 'T.md')) === null, 'todofile: git の外は blameLineTimes が null');
+    // 補足の Slack のリンクと依頼者
+    const sl = slackRefs('（山田さんから https://x.enterprise.slack.com/archives/C0ABC/p1796372731883119?thread_ts=1796300000.000100）と https://x.slack.com/archives/C1 ほか');
+    assert(sl.length === 2 && sl[0].url === 'https://x.enterprise.slack.com/archives/C0ABC/p1796372731883119?thread_ts=1796300000.000100' && sl[0].at === new Date(1796372731000).toISOString() && sl[1].url === 'https://x.slack.com/archives/C1' && sl[1].at === null, `todofile: slackRefs ${JSON.stringify(sl)}`);
+    assert(slackRefs('https://x.slack.com/archives/C1?thread_ts=1796300000.000100）')[0].at === new Date(1796300000000).toISOString() && slackRefs('リンクなし').length === 0, 'todofile: slackRefs は thread_ts からも時刻を読む');
+    assert(requesterOf('（近藤さんから（中島さんと連名） https://…）') === '近藤さん' && requesterOf('催促 https://…', '伊藤さんから: 確認') === '伊藤さん' && requesterOf('自分で担当', '題') === null, 'todofile: requesterOf');
     // 変更の見張り: 見るファイルの一覧と、止める関数
     const stop = watchTodoFiles(() => [file], () => {});
     stop();

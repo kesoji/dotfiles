@@ -730,3 +730,135 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
   @media (prefers-reduced-motion: no-preference) { .wpop:popover-open { animation: wp-up .18s ease-out; } }
 }
 @keyframes wp-up { from { transform: translateY(24px); opacity: .6; } }
+
+/* ───── 構成図の右の「あなたの番」（side.js の paintYourTurn）: 今日やること・Slack の返事待ち・ほかの TODO ─────
+   広い幅は図の右に並べ、図が残りを取る（図の箱は container なので中身の幅を測れない。右の面の幅を決め、図はその残り）。
+   #sec-chiefs の幅が --yt-split-at（下の @container の数字と揃える）より狭いと、図の下に回す。色・幅はこの変数で差し替える */
+:root {
+  --yt-w: min(32%, 680px);        /* 右の面の幅（広い幅） */
+  --yt-w-min: 380px;              /* これより細くしない */
+  --yt-gap: 28px;                 /* 図 ↔ 右の面 */
+  --yt-today: var(--ask);         /* 今日やること */
+  --yt-slack: #7a2e8c;            /* Slack の返事待ち */
+  --yt-other: var(--tell);        /* ほかの TODO */
+  --yt-age-new: var(--sub);       /* 待たせて1日未満 */
+  --yt-age-days: var(--ask);      /* 1日以上 */
+  --yt-age-late: var(--danger);   /* 要返事が赤くなる日数（staleAskDays）以上 */
+  --yt-card-pad: 7px 10px;
+}
+@media (prefers-color-scheme: dark) { :root { --yt-slack: #c58bd6; } }
+#sec-chiefs { container: chiefs / inline-size; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px var(--yt-gap); align-items: start; }
+.split.has-side { grid-template-columns: minmax(0, 1fr) minmax(var(--yt-w-min), var(--yt-w)); }
+.split-main { min-width: 0; }
+@container chiefs (max-width: 1179.98px) {
+  .split.has-side { grid-template-columns: minmax(0, 1fr); }
+}
+.yt[hidden] { display: none; }
+.yt { min-width: 0; display: grid; gap: 14px; align-content: start; font-size: 13px; }
+.yt-top { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; }
+.yt-top h2 { margin: 0; font-size: 15px; }
+.yt-sum { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.yt-sum-i { padding: 1px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--sub); font-size: 12px; }
+.yt-sum-i b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.yt-sum-i.s-today b { color: var(--yt-today); }
+.yt-sum-i.s-slack b { color: var(--yt-slack); }
+.yt-sec { min-width: 0; }
+.yt-h { display: flex; align-items: center; gap: 7px; margin: 0 0 7px; font-size: 13px; font-weight: 650; }
+.yt-h small { font-weight: normal; color: var(--sub); font-size: 12px; }
+.yt-h .yt-n { color: var(--sub); font-variant-numeric: tabular-nums; }
+.yt-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--yt-other); flex: none; }
+.h-today .yt-dot { background: var(--yt-today); }
+.h-slack .yt-dot { background: var(--yt-slack); border-radius: 2px; transform: rotate(45deg); }
+.h-other .yt-dot { background: transparent; border: 1.5px solid var(--yt-other); }
+.yt-list { display: grid; gap: 6px; }
+.yt-none { margin: 0; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 8px; color: var(--sub); font-size: 12.5px; }
+
+/* カード（TODO の行・受け箱の項目） */
+.yt-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px; align-items: start; padding: var(--yt-card-pad); background: var(--card); border: 1px solid var(--line); border-radius: 8px; min-width: 0; text-align: left; font: inherit; color: inherit; }
+.yt-box { display: flex; padding-top: 2px; cursor: pointer; }
+.yt-box input { width: 16px; height: 16px; margin: 0; accent-color: var(--ok); cursor: pointer; }
+.yt-main { display: grid; gap: 3px; min-width: 0; }
+.yt-title { font-weight: 600; overflow-wrap: anywhere; line-height: 1.4; }
+.yt-title a { color: var(--accent); }
+.yt-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; color: var(--sub); font-size: 12px; min-width: 0; }
+.yt-meta:empty { display: none; }
+.yt-meta .tag { font-size: 11.5px; }
+.yt-note { flex: 1 1 12em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yt-chip { display: inline-flex; align-items: baseline; gap: 5px; padding: 0 7px; border-radius: 4px; background: var(--code); color: var(--sub); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.yt-chip b { font-weight: 650; }
+.yt-due[data-state="overdue"] { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.yt-due[data-state="today"] { background: color-mix(in srgb, var(--yt-today) 14%, transparent); color: var(--yt-today); }
+.yt-due[data-state="startable"] b { color: var(--ok); }
+.yt-from { background: color-mix(in srgb, var(--yt-slack) 10%, transparent); color: var(--yt-slack); }
+.yt-wait { display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border-radius: 999px; font-size: 11.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--yt-age-new); border: 1px solid var(--line); }
+.yt-wait i { width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid currentColor; }
+.yt-wait[data-age="days"] { color: var(--yt-age-days); border-color: color-mix(in srgb, var(--yt-age-days) 45%, var(--line)); }
+.yt-wait[data-age="late"] { color: #fff; background: var(--yt-age-late); border-color: var(--yt-age-late); }
+.yt-wait[data-age="late"] i { background: currentColor; }
+.yt-acts { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+.yt-btn { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 1px 10px; font-size: 12px; color: var(--accent); cursor: pointer; text-decoration: none; }
+.yt-btn:hover { border-color: currentColor; }
+.yt-slack { color: var(--yt-slack); font-weight: 600; }
+.yt-slack-mark { width: 9px; height: 9px; background: currentColor; clip-path: polygon(40% 0, 60% 0, 60% 40%, 100% 40%, 100% 60%, 60% 60%, 60% 100%, 40% 100%, 40% 60%, 0 60%, 0 40%, 40% 40%); } /* ＋の形（Slack の印の代わり） */
+.yt-todo .talk { opacity: 0; }
+.yt-todo:hover .talk, .yt-todo:focus-within .talk, .yt-todo .talk:focus-visible { opacity: 1; }
+@media (hover: none) { .yt-todo .talk { opacity: 1; } }
+.yt-todo[data-state="overdue"] { box-shadow: inset 3px 0 0 var(--danger); }
+.yt-todo[data-state="today"] { box-shadow: inset 3px 0 0 var(--yt-today); }
+.yt-todo[data-state="done"] .yt-title { color: var(--sub); font-weight: 400; text-decoration: line-through; }
+
+/* 受け箱の項目（要返事・やること）。押すと下のカードへ */
+.yt-item { cursor: pointer; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; }
+.yt-item:hover { border-color: var(--accent); }
+.yt-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.yt-kind { padding: 0 6px; border-radius: 4px; font-size: 11.5px; font-weight: 650; color: var(--card); background: var(--ask); white-space: nowrap; }
+.yt-item.k-todo .yt-kind { background: var(--todo); }
+.yt-item.stale { border-color: var(--danger); box-shadow: inset 3px 0 0 var(--danger); }
+.yt-go { color: var(--sub); }
+
+/* Slack の返事待ち: 依頼してきた人ごと */
+.yt-people { display: grid; gap: 10px; }
+.yt-person { display: grid; gap: 5px; padding: 8px; border-radius: 10px; background: color-mix(in srgb, var(--yt-slack) 5%, transparent); border: 1px solid color-mix(in srgb, var(--yt-slack) 18%, var(--line)); }
+.yt-ph { display: flex; align-items: center; gap: 7px; padding: 0 2px; }
+.yt-av { width: 22px; height: 22px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 11.5px; font-weight: 700; color: var(--card); background: var(--yt-slack); flex: none; }
+.yt-who { font-size: 13px; }
+.yt-ph .yt-n { color: var(--sub); font-size: 12px; }
+.yt-ph .yt-wait { margin-left: auto; }
+
+/* ほかの TODO（畳める）・済んだもの */
+.yt-fold > summary { list-style: none; cursor: pointer; }
+.yt-fold > summary::-webkit-details-marker { display: none; }
+.yt-other-fold > summary .yt-h::after { content: "▸"; color: var(--sub); font-weight: normal; margin-left: 2px; }
+.yt-other-fold[open] > summary .yt-h::after { content: "▾"; }
+.yt-fold > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.yt-compact { gap: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--card); }
+.yt-compact .yt-card { border: 0; border-radius: 0; border-top: 1px solid var(--line); padding: 5px 10px; }
+.yt-compact .yt-card:first-child { border-top: 0; }
+.yt-compact .yt-title { font-weight: 500; }
+.yt-done-fold { margin-top: 8px; }
+.yt-done-h { color: var(--sub); font-size: 12.5px; }
+.yt-done-h::before { content: "▸ "; }
+.yt-done-fold[open] .yt-done-h::before { content: "▾ "; }
+.yt-done-fold > .yt-list { margin-top: 6px; }
+/* Slack の段: 人の中の行は詰める（1行目に題とボタン・2行目に日数と補足） */
+.yt-person .yt-list { gap: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--card); }
+.yt-person .yt-card { border: 0; border-radius: 0; border-top: 1px solid var(--line); padding: 5px 10px; }
+.yt-person .yt-card:first-child { border-top: 0; }
+.yt-person .yt-title { font-weight: 500; }
+/* 右の面が広いとき（図の下に回ったときなど）は、人のまとまりを2列以上に並べて縦に長くしない */
+.yt { container: yt / inline-size; }
+@container yt (min-width: 620px) {
+  .yt-people { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); align-items: start; }
+  .yt-people .yt-acts .yt-slack { padding: 1px 8px; }
+}
+/* 人のまとまりを2列以上に並べたときは行が細いので、ボタンは題の下の段に置く（題を細切れに折り返さない） */
+@container yt (min-width: 620px) {
+  .yt-person .yt-card { grid-template-columns: auto minmax(0, 1fr); }
+  .yt-person .yt-acts { grid-column: 2; justify-self: start; }
+}
+/* 細い面（スマホ）も同じ: ボタンは題の下の段 */
+@container yt (max-width: 459.98px) {
+  .yt-todo { grid-template-columns: auto minmax(0, 1fr); }
+  .yt-todo .yt-acts { grid-column: 2; justify-self: start; }
+}

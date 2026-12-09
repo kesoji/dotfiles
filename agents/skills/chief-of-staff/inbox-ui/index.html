@@ -26,6 +26,9 @@
 
   <section id="sec-chiefs" class="chiefs" hidden>
     <h2>CoS の状況と指示</h2>
+    <!-- 構成図（と指示の入力欄・送った指示）と、その右の「あなたの番」（side.js）。広い幅は横に並べ、狭い幅は図の下に回す（style.css の @container chiefs） -->
+    <div class="split" id="split">
+    <div class="split-main">
     <div class="lb-wrap" id="chief-map"></div>
     <div class="compose-box" id="compose-box">
       <div id="compose-slot"></div>
@@ -43,6 +46,9 @@
       </details>
     </div>
     <div class="list rows" id="list-msg" hidden></div>
+    </div>
+    <aside class="yt" id="yt" aria-label="あなたの番（今日やること・Slack の返事待ち・ほかの TODO）" hidden></aside>
+    </div>
   </section>
 
   <!-- 列（要返事・確認依頼・やること・読むだけ・TODO）。広い画面では横1行で、空の列も「なし」で場所を残す（style.css の段組み） -->
@@ -98,6 +104,7 @@
 <script src="paste.js"></script>
 <script src="game.js"></script>
 <script src="wpop.js"></script>
+<script src="side.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
