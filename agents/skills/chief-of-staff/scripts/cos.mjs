@@ -3703,9 +3703,43 @@ export function progressItemProblem(item, isLiveBg, workers, isOpenInbox = () =>
   return null;
 }
 
-// 判定だけの純関数。止めるなら理由の文、通すなら null。
-export function progressHookDecision(text, isLiveBg, workers, isOpenInbox = () => false) {
-  const probs = progressItems(text).map((i) => [i, progressItemProblem(i, isLiveBg, workers, isOpenInbox)]).filter(([, p]) => p);
+// 見張り（cos watch）の項目か。見張りは常に張っているので「進めているもの」に書くものではなく、印の検査もしない
+// （ユーザーの番の書き方の検査はする）。
+// 「見張り」を含む項目か、この会話で cos watch を裏で走らせた ID（watchIds）を含む項目。張り直した見張りが、
+// 溜まっていた出来事を拾ってすぐ終わると、ターンの終わりにはもう動いていない ID になり、それで止めていた。
+export function isWatchItem(item, watchIds = new Set()) {
+  if (item.includes('見張り')) return true;
+  return [...item.matchAll(BG_ID_RE)].some((m) => watchIds.has(m[1]));
+}
+
+// 会話ログ（JSONL の行）から、cos watch を run_in_background で走らせた裏のコマンドの ID を集める。
+export function watchBgIds(lines) {
+  const uses = new Set();
+  const ids = new Set();
+  const watchCmd = /(?:^|[\s;&|/"'])cos(?:\.mjs)?["']?\s+watch(?![\w-])/;
+  for (const line of lines) {
+    if (!line.includes('watch') && !line.includes('in background')) continue;
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    const content = rec?.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const c of content) {
+      if (c?.type === 'tool_use' && c.input?.run_in_background && watchCmd.test(String(c.input.command ?? ''))) uses.add(c.id);
+      if (c?.type === 'tool_result' && uses.has(c.tool_use_id)) {
+        const t = typeof c.content === 'string' ? c.content : (Array.isArray(c.content) ? c.content.map((x) => x?.text ?? '').join('\n') : '');
+        const m = t.match(/\bID:\s*(b[0-9a-z]{8})\b/);
+        if (m) ids.add(m[1]);
+      }
+    }
+  }
+  return ids;
+}
+
+// 判定だけの純関数。止めるなら理由の文、通すなら null。watchIds は見張りの ID（isWatchItem。見張りの項目は見ない）。
+export function progressHookDecision(text, isLiveBg, workers, isOpenInbox = () => false, watchIds = new Set()) {
+  // 見張りの項目は印の検査だけ外す（ユーザーの番に読める書き方なら、見張りの項目でも止める）
+  const probs = progressItems(text).map((i) => [i, progressItemProblem(i, isLiveBg, workers, isOpenInbox)])
+    .filter(([i, p]) => p && !(p.kind === 'none' && isWatchItem(i, watchIds)));
   if (probs.length === 0) return null;
   const quote = (i, p) => `- 「${i.split('\n')[0].slice(0, 200)}」${p.phrase ? `（「${p.phrase}」がユーザーの番に読めます）` : ''}`
     + (p.stale.length ? `（受け箱の ${p.stale.join('・')} は、未対応の項目として見つかりません）` : '');
@@ -3842,11 +3876,12 @@ export function progressCheckApplies(env) {
 // 「返事を待っているもの」は最後の文から探す。pending・isLiveBg・workers・moving は読めなかったら null（その検査だけ飛ばす）。
 // workers は閉じていない作業セッション、moving はそのうち作業中のもの（movingWorkerIds）。
 // isOpenInbox はこの CoS の受け箱に未対応で出ている項目か（読めなかったら null＝受け箱の id では通さない）。
-export function stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox = null }) {
+// watchIds はこの会話で cos watch を裏で走らせた ID（watchBgIds）。
+export function stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox = null, watchIds = new Set() }) {
   if (input.stop_hook_active) return null; // このフックで止めた続きの Stop＝1ターンに1回まで
   const answerReason = pending?.length ? answerHookDecision(texts, pending) : null;
   const progressReason = progressCheckApplies(env) && texts.length && isLiveBg && workers
-    ? progressHookDecision(texts[texts.length - 1], isLiveBg, workers, isOpenInbox ?? (() => false))
+    ? progressHookDecision(texts[texts.length - 1], isLiveBg, workers, isOpenInbox ?? (() => false), watchIds)
     : null;
   const pendingReason = progressCheckApplies(env) && texts.length && isLiveBg && moving
     ? pendingHookDecision(texts[texts.length - 1], isLiveBg, moving)
@@ -3985,7 +4020,8 @@ function answerHook() {
     let ctx;
     try { ctx = repoCtx(input.cwd || startDir()); } catch { return; }
     const env = process.env;
-    const logTexts = hasLog ? lastTurnAssistantTexts(readFileSync(input.transcript_path, 'utf8').split('\n'), input.prompt_id ?? null) : [];
+    const logLines = hasLog ? readFileSync(input.transcript_path, 'utf8').split('\n') : [];
+    const logTexts = hasLog ? lastTurnAssistantTexts(logLines, input.prompt_id ?? null) : [];
     const texts = withLastMessage(logTexts, input.last_assistant_message);
     // 片方の材料が読めなくても、もう片方は見る
     let pending = null;
@@ -3994,7 +4030,9 @@ function answerHook() {
     let workers = null;
     let moving = null;
     let isOpenInbox = null;
+    let watchIds = new Set();
     if (progressCheckApplies(env)) {
+      try { watchIds = watchBgIds(logLines); } catch { /* 「見張り」の語だけで見分ける */ }
       try { isLiveBg = liveBgIn(bgTasksDirs(input.transcript_path, input.session_id || 'unknown', env), claudeStartMs()); } catch { /* 印の検査だけ飛ばす */ }
       try { workers = openWorkerIds(readLedger(ctx)); } catch { workers = []; }
       try { moving = movingWorkerIds(readLedger(ctx), (w) => readReport(w).state); } catch { moving = null; }
@@ -4005,7 +4043,7 @@ function answerHook() {
         isOpenInbox = (id) => open.has(id);
       } catch { isOpenInbox = null; }
     }
-    const reason = stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox });
+    const reason = stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox, watchIds });
     if (reason) process.stdout.write(JSON.stringify({ decision: 'block', reason }));
   } catch {
     // 壊れていても CoS を止めない
@@ -5058,6 +5096,24 @@ function selfTestFirstPrompt(assert) {
 // 見張りを張り直して「見張り blive0001」だけを書いた。会話ログに B の最後の文がまだ無くても止めない。
 function selfTestStopHookTurn(assert) {
   const J = (o) => JSON.stringify(o);
+  // 見張りの項目（振り返り 2026-12-09 の案3）
+  {
+    const W = new Set(['bwatch001']);
+    assert(isWatchItem('- b1234abcd：作業セッションの見張り') && isWatchItem('- bwatch001：張り番', W) && !isWatchItem('- b1234abcd：CI の確認', W), 'watch item: 「見張り」の語か見張りの ID');
+    const D = (t) => progressHookDecision(t, () => false, [], () => false, W);
+    assert(D('## 進めているもの\n- b1234abcd：作業セッションの見張り\n- bwatch001') === null, 'watch item: 見張りの行だけなら、動いていない ID でも通す');
+    assert(D('## 進めているもの\n- b1234abcd：作業セッションの見張り\n- 一覧の確認') !== null, 'watch item: ほかの項目は今までどおり検査する');
+    assert(D('## 進めているもの\n- 見張り: ユーザーがログインしたら張り直します') !== null, 'watch item: 見張りの項目でもユーザーの番の書き方なら止める');
+    const log = [
+      J({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'u1', name: 'Bash', input: { command: 'node "$HOME/.agents/skills/chief-of-staff/scripts/cos.mjs" watch --timeout 600', run_in_background: true } }] } }),
+      J({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'u1', content: [{ type: 'text', text: 'Command running in background with ID: bwatch002.' }] }] } }),
+      J({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'u2', name: 'Bash', input: { command: 'cos deploy-watch 123', run_in_background: true } }] } }),
+      J({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'u2', content: 'Command running in background with ID: bdeploy01.' }] } }),
+      J({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'u3', name: 'Bash', input: { command: 'cos watch' } }] } }),
+      J({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'u3', content: 'ID: bfore0001' }] } }),
+    ];
+    assert([...watchBgIds(log)].join() === 'bwatch002', `watch item: 会話ログから cos watch を裏で走らせた ID だけを集める ${[...watchBgIds(log)].join()}`);
+  }
   const A = '## 進めているもの\n- 見張り bdead0001';
   const B = '張り直しました。\n\n**進めているもの**\n- 見張り blive0001';
   const turnA = [
@@ -5103,9 +5159,20 @@ function selfTestStopHookTurn(assert) {
     assert(ok.status === 0 && ok.stdout === '', `turn: 張り直した見張りだけなら止めない（12/5 の再現） ${JSON.stringify([ok.stdout, ok.stderr])}`);
     const old = hook({ last_assistant_message: B });
     assert(old.status === 0 && old.stdout === '', `turn: prompt_id が無くても止めない ${JSON.stringify(old.stdout)}`);
-    // 本当に終わった見張りを書いたなら止める（検査そのものは効いている）
-    const bad = hook({ prompt_id: 'pB', last_assistant_message: A });
-    assert(bad.status === 0 && bad.stdout.includes('"block"') && bad.stdout.includes('bdead0001'), `turn: 終わった見張りを書けば止める ${JSON.stringify(bad.stdout)}`);
+    // 終わった裏のコマンドを書いたなら止める（検査そのものは効いている）。見張りの行は検査しない
+    const bad = hook({ prompt_id: 'pB', last_assistant_message: '## 進めているもの\n- 確認 bdead0001' });
+    assert(bad.status === 0 && bad.stdout.includes('"block"') && bad.stdout.includes('bdead0001'), `turn: 終わった裏のコマンドを書けば止める ${JSON.stringify(bad.stdout)}`);
+    const watchLine = hook({ prompt_id: 'pB', last_assistant_message: A });
+    assert(watchLine.status === 0 && watchLine.stdout === '', `turn: 終わった見張りの行でも止めない ${JSON.stringify(watchLine.stdout)}`);
+    // 「見張り」の語が無くても、この会話で cos watch を裏で走らせた ID なら見張りの行として通す
+    const watchLog = [...noLast,
+      J({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tw', name: 'Bash', input: { command: 'cos watch', run_in_background: true } }] } }),
+      J({ type: 'user', promptId: 'pB', message: { content: [{ type: 'tool_result', tool_use_id: 'tw', content: 'Command running in background with ID: bwatch001. Output is being written to: x' }] } }),
+    ];
+    writeFileSync(transcript, `${watchLog.join('\n')}\n`);
+    writeFileSync(join(tasks, 'bwatch001.output'), '{"event":"answered"}\n[exited with code 0]\n');
+    const quick = hook({ prompt_id: 'pB', last_assistant_message: '## 進めているもの\n- bwatch001：作業セッションの張り番' });
+    assert(quick.status === 0 && quick.stdout === '', `turn: すぐ終わった cos watch の ID の行は止めない ${JSON.stringify(quick.stdout)}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
