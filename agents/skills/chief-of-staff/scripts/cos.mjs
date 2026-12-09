@@ -58,7 +58,7 @@
 // --repo: 作業ツリーを CoS のリポジトリ（ハブ）ではなく別のリポジトリ（対象）に作る。台帳・依頼書の決まり・
 // 見張りはハブに置いたまま、worktree・ブランチ・準備・マージ済みの判定・片付けは対象のリポジトリで行う。
 // 作業セッションは対象の worktree で起動する＝対象の .claude/（フック・権限）がそのまま効く。
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   cpSync,
   appendFileSync,
@@ -145,6 +145,8 @@ const DEFAULT_CFG = {
   staleDoneReviewDays: 3,
   // cos send: 同じ作業セッションへの追加の指示がこの回数を超えたら、区切って取り込むよう注意する（止めない・0 で出さない）。
   sendWarnAt: 8,
+  // cos spawn: 依頼書に出てくるパスに触る、対象のリポジトリの開いている PR を知らせる（gh を1回呼ぶ・止めない。false で見ない）。
+  openPrCheck: true,
   // 受け箱: 画面に出す CoS の名前（空ならリポジトリの名前。サブディレクトリの CoS は <名前>/<sub>）。
   chiefName: '',
   // cos spawn: 道具が作業ツリーに残す作業ファイルの置き場所。対象のリポジトリの info/exclude に足す（未コミットで land・close が止まらないように）。
@@ -445,6 +447,44 @@ export function autoCloseVia({ where, hasBranch, merged, pushed, dirty }) {
   if (merged) return 'merged';
   if (pushed) return 'pushed';
   return null;
+}
+
+// 依頼書の本文から、リポジトリの中のパスらしいもの（cos spawn の開いている PR の注意に使う）を拾う。
+// 誤検知より取りこぼしを許す: 2段以上（a/b…）で、最後が拡張子つきのファイルか「/」で終わるディレクトリのものだけ。
+// 絶対パス・~/・URL・「..」を含むものは拾わない（手元の場所の話で、リポジトリのパスではないことが多い）。
+export function briefPaths(text) {
+  const out = new Set();
+  const re = /(?<![\w./~:@-])(?:\.\/)?((?:[A-Za-z0-9_.@-]+\/)+(?:[A-Za-z0-9_@-][A-Za-z0-9_.@-]*\.[A-Za-z0-9]{1,10}(?![\w/])|(?=[^A-Za-z0-9_.@/-]|$)))/g;
+  for (const m of String(text ?? '').matchAll(re)) {
+    const path = m[1];
+    if (path.split('/').filter(Boolean).length < 2) continue;
+    if (path.split('/').some((x) => x === '..' || x === '.')) continue;
+    if (/^[\d.]+\//.test(path)) continue; // 1.2/ のような版や日付
+    out.add(path);
+  }
+  return [...out];
+}
+
+// 依頼書の中で `#123` と名指ししている PR の番号（その PR 自体の作業なら、注意に出さない）。
+export function briefPrRefs(text) {
+  return new Set([...String(text ?? '').matchAll(/(?<![\w&])#(\d{1,7})(?!\d)/g)].map((m) => Number(m[1])));
+}
+
+// 開いている PR（gh pr list --json number,title,files）のうち、paths と重なるもの。
+// ファイルのパスは同じファイル、ディレクトリ（「/」で終わる）はその下のファイルで重なりとみなす。skip は出さない PR の番号。
+export function overlappingPrs(paths, prs, skip = new Set()) {
+  const out = [];
+  for (const pr of prs ?? []) {
+    if (skip.has(Number(pr.number))) continue;
+    const files = (pr.files ?? []).map((f) => (typeof f === 'string' ? f : f?.path)).filter(Boolean);
+    const hit = paths.filter((p) => (p.endsWith('/') ? files.some((f) => f.startsWith(p)) : files.includes(p)));
+    if (hit.length) out.push({ number: pr.number, title: pr.title ?? '', paths: hit });
+  }
+  return out;
+}
+
+export function overlapLine(o) {
+  return `開いている PR が同じファイルを触っています: #${o.number} ${o.title}（${o.paths.join('、')}）`;
 }
 
 // 見張りが取り込み待ちの作業セッションごとに何をするか（autoStaleReviews の段取り）。
@@ -1211,6 +1251,46 @@ function gh(args) {
   }
 }
 
+// cos spawn: 依頼書のパスに触る開いている PR を標準エラーに知らせる（止めない）。
+// gh pr list に files を付けると、開いている PR が 200 件ある大きなリポジトリで 13 秒ほどかかった。spawn の初めに裏で gh を走らせ、
+// worktree の作成・エージェントの起動と重ねて、最後に結果を読む（startOpenPrCheck → 返した関数を spawn の最後に呼ぶ）。
+// gh が無い・失敗・時間切れ（OPEN_PR_TIMEOUT_MS。spawn の初めから数える）・パスが拾えないときは黙って飛ばす。
+const OPEN_PR_TIMEOUT_MS = 20_000;
+export function startOpenPrCheck(brief, cwd) {
+  const paths = briefPaths(brief);
+  if (paths.length === 0) return null;
+  let child;
+  const done = new Promise((res) => {
+    try {
+      child = execFile('gh', ['pr', 'list', '--state', 'open', '--json', 'number,title,files', '--limit', '200'], {
+        cwd, encoding: 'utf8', timeout: OPEN_PR_TIMEOUT_MS, maxBuffer: 32 << 20,
+      }, (err, out) => {
+        if (err) return res(null);
+        try {
+          res(JSON.parse(out));
+        } catch {
+          res(null);
+        }
+      });
+      child.on('error', () => res(null));
+    } catch {
+      res(null);
+    }
+  });
+  // spawn が途中で止まった（die）ときに gh を残さない
+  const kill = () => child?.kill();
+  process.once('exit', kill);
+  return async () => {
+    const prs = await done;
+    process.removeListener('exit', kill);
+    if (!Array.isArray(prs)) return [];
+    const hits = overlappingPrs(paths, prs, briefPrRefs(brief));
+    for (const o of hits) console.error(overlapLine(o));
+    if (hits.length) console.error('  同じところを作り替える PR でないか確かめ、必要なら依頼書を直して cos send で伝えてください（止めてはいません）。');
+    return hits;
+  };
+}
+
 // そのコミットの workflow run の一覧（gh を1回呼ぶ）。
 function ghRuns(d) {
   const args = ['run', 'list', '-R', d.repo, '--commit', d.sha, '--limit', '50', '--json', 'databaseId,name,workflowName,status,conclusion,url,event,createdAt'];
@@ -1742,6 +1822,8 @@ function cmdSpawn(argv) {
   requireHerdr();
   const ctx = repoCtx();
   const R = repoFor(ctx, opt.repo);
+  // 開いている PR との重なりは裏で調べ始め、最後に知らせる（cos.json の openPrCheck: false で見ない）
+  const openPr = ctx.cfg.openPrCheck !== false ? startOpenPrCheck(brief, R.main) : null;
   // herdr でどこに worktree を作るか: ハブなら CoS のワークスペースの下（サイドバーで字下げ）、対象なら対象のリポジトリ。
   const herdrWhere = R.name ? ['--cwd', R.main] : ['--workspace', process.env.HERDR_WORKSPACE_ID];
   const herdrHint = R.name ? `対象のリポジトリ ${R.main}` : `CoS のワークスペース ${process.env.HERDR_WORKSPACE_ID} の場所`;
@@ -1915,6 +1997,7 @@ function cmdSpawn(argv) {
   else console.log(`  作業ツリー: ${cwd}（ブランチなし・detached ${base.slice(0, 10)}・準備 ${setup === 'true' ? 'なし' : setup}）`);
   console.log(`  依頼書: ${briefFile}\n  報告書: ${reportFile}`);
   console.log('見張りがまだなら cos watch を裏で走らせてください。');
+  if (openPr) return openPr();
 }
 
 // 最初の指示を送り、エージェントが動き出したことを確かめて running にする。
@@ -5031,6 +5114,50 @@ function selfTestStopHookTurn(assert) {
 // cos inbox pending-hook: 答えあり未配達→出る／配達済み→出ない／他の CoS 宛て→出ない／壊れていても終了コード 0。
 // 定期の見回り（periodic）: 時間帯の判定（曜日・境目）・everyMin・done の記録・時間帯の外での時間切れの縮め方。
 // 日時はローカル時刻で作る（2026-12-07 は月曜・12-12 は土曜）。
+// 振り返り 2026-12-09 の案2: cos spawn の開いている PR の注意（パスの拾い方と重なりの判定）
+function selfTestOpenPr(assert) {
+  const t = [
+    '`app/models/user.rb` と vue3/src/components/ を直す。src/a.ts:12 も見る。app/views/を参照。.github/workflows/ci.yml も。',
+    '/Users/x/repo/app/b.rb、~/dotfiles/c/d.md、https://example.com/e/f.html、../g/h.js、./i/j.ts は手元の話。',
+    'merged/pushed・ask/review・1.2/3.4/・v2/api・docs/README・foo.rb は拾わない。#123 と (#45) の続き。',
+  ].join('\n');
+  const ps = briefPaths(t);
+  assert(ps.join() === 'app/models/user.rb,vue3/src/components/,src/a.ts,app/views/,.github/workflows/ci.yml,i/j.ts', `open-pr: パスの拾い方 ${ps.join()}`);
+  assert(briefPaths('').length === 0 && briefPaths(null).length === 0, 'open-pr: 空なら何も拾わない');
+  assert([...briefPrRefs(t)].join() === '123,45' && briefPrRefs('色 &#123; と a#1').size === 0, 'open-pr: 名指しの PR 番号');
+  const prs = [
+    { number: 10, title: '別の作業', files: [{ path: 'app/models/user.rb' }, { path: 'README.md' }] },
+    { number: 11, title: 'コンポーネント', files: [{ path: 'vue3/src/components/Badge.vue' }] },
+    { number: 12, title: '関係ない', files: [{ path: 'app/models/user_spec.rb' }, { path: 'vue3/src/componentsX/a.vue' }] },
+    { number: 123, title: '名指しの PR', files: [{ path: 'src/a.ts' }] },
+    { number: 13, title: 'files 無し' },
+  ];
+  const o = overlappingPrs(ps, prs, briefPrRefs(t));
+  assert(o.map((x) => `${x.number}:${x.paths.join('+')}`).join() === '10:app/models/user.rb,11:vue3/src/components/', `open-pr: 重なりの判定（同じファイル・ディレクトリの下・名指しは除く） ${JSON.stringify(o)}`);
+  assert(overlapLine(o[0]) === '開いている PR が同じファイルを触っています: #10 別の作業（app/models/user.rb）', `open-pr: 注意の1行 ${overlapLine(o[0])}`);
+  assert(overlappingPrs([], prs).length === 0 && overlappingPrs(ps, null).length === 0, 'open-pr: パスか PR が無ければ出さない');
+  // 偽の gh で通しで（裏で走らせて最後に知らせる・gh が失敗すれば黙る・パスが無ければ gh を呼ばない）
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-openpr-selftest-'));
+  try {
+    const bin = join(tmp, 'bin');
+    mkdirSync(bin);
+    const called = join(tmp, 'called');
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho x >> '${called}'\n[ -n "$GH_FAIL" ] && exit 1\necho '${JSON.stringify(prs.slice(0, 2))}'\n`, { mode: 0o755 });
+    const run = (brief, env = {}) => spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { startOpenPrCheck } from ${JSON.stringify(import.meta.url)}; const f = startOpenPrCheck(process.env.BRIEF, process.cwd()); if (f) await f();`,
+    ], { cwd: tmp, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, BRIEF: brief, ...env }, encoding: 'utf8', timeout: 30_000 });
+    const r1 = run('app/models/user.rb を直す');
+    assert(r1.status === 0 && r1.stderr.includes('#10 別の作業（app/models/user.rb）') && !r1.stderr.includes('#11'), `open-pr: 偽の gh で注意が出る ${r1.stderr}`);
+    const r2 = run('app/models/user.rb を直す', { GH_FAIL: '1' });
+    assert(r2.status === 0 && r2.stderr === '', `open-pr: gh が失敗したら黙る ${r2.stderr}`);
+    const n = readFileSync(called, 'utf8').split('\n').filter(Boolean).length;
+    const r3 = run('パスの無い依頼');
+    assert(r3.status === 0 && r3.stderr === '' && readFileSync(called, 'utf8').split('\n').filter(Boolean).length === n, 'open-pr: パスが無ければ gh を呼ばない');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function selfTestPeriodic(assert) {
   const at = (d, h, m = 0, s = 0) => new Date(2026, 11, d, h, m, s).getTime();
   const iso = (ms) => new Date(ms).toISOString();
@@ -5201,6 +5328,7 @@ function selfTest() {
   selfTestPendingHook(assert);
   selfTestPeriodic(assert);
   selfTestRetroInbox(assert);
+  selfTestOpenPr(assert);
   selfTestInbox(assert);
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
