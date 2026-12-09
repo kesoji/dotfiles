@@ -24,7 +24,7 @@
 //   cos ask --title T (--body-file F | --body TEXT) [--option key:ラベル[:説明] ...] [--recommend key] [--worker ID] [--link 名前=URL ...] [--supersedes ID] [--no-supersede] [--reply-to ID] [--no-free-text]
 //   cos review --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos todo --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
-//   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--force]
+//   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--closes] [--force]
 //   cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | pending-hook | serve [--port 7788] [--ui-dir DIR]
 //   cos inbox service install [--port 7788] | uninstall | status | plist     画面を launchd で常に動かす（macOS）
 //   cos answer <id> <choice> [テキスト]      受け箱の項目に CLI で返す（cos answer add / read / list / hook は回答の記録）
@@ -80,7 +80,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   INBOX_DEFAULT_PORT, InboxError, KIND_LABEL, SERVICE_LABEL, STALE_ASK_DAYS,
   ackItem, answerItem, answerLabel, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
-  messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, serveInbox, serverInfo, sortInbox,
+  messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
 } from './inbox.mjs';
 import {
@@ -4171,13 +4171,14 @@ function inboxUrlHint(dir) {
 }
 
 function cmdInboxCreate(kind, argv) {
-  const usage = `cos ${kind} --title T (--body-file F | --body TEXT)${kind === 'ask' ? ' [--category C] [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text]' : ''} [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--no-supersede] [--reply-to ID] [--repo owner/name]${kind === 'tell' ? ' [--force]' : ''}${kind === 'todo' ? ' [--todo-line <TODO の行の id>]' : ''}`;
+  const usage = `cos ${kind} --title T (--body-file F | --body TEXT)${kind === 'ask' ? ' [--category C] [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text]' : ''} [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--no-supersede] [--reply-to ID] [--repo owner/name]${kind === 'tell' ? ' [--closes] [--force]' : ''}${kind === 'todo' ? ' [--todo-line <TODO の行の id>]' : ''}`;
   const { multi, rest } = takeMulti(argv, ['option', 'link']);
-  const { pos, opt } = parseArgs(rest, ['no-free-text', 'force', 'no-supersede']);
+  const { pos, opt } = parseArgs(rest, ['no-free-text', 'force', 'no-supersede', 'closes']);
   if (pos.length || !opt.title) throw new UsageError(usage);
   if (process.env.COS_WORKER_ID) die(`受け箱に出せるのは CoS だけです（ここは作業セッション ${process.env.COS_WORKER_ID}。CoS への連絡は報告書で）`);
   if (kind !== 'ask' && (multi.option.length || opt.recommend || opt['no-free-text'])) throw new UsageError(`選択肢を持てるのは cos ask だけです\n${usage}`);
   if (opt.force && kind !== 'tell') throw new UsageError(`--force は cos tell だけです\n${usage}`);
+  if (opt.closes && kind !== 'tell') throw new UsageError(`--closes（締めの報告）は cos tell だけです\n${usage}`);
   if (opt.category !== undefined && kind !== 'ask') throw new UsageError(`--category は cos ask だけです\n${usage}`);
   if (opt['todo-line'] && kind !== 'todo') throw new UsageError(`--todo-line は cos todo だけです\n${usage}`);
   let body = opt.body ?? '';
@@ -4222,6 +4223,7 @@ ${show(hits)}
       replyTo = workerReplyTo(dir, w, chief.dir);
       inherited = Boolean(replyTo);
     }
+    if (opt.closes && !replyTo) die('--closes（締めの報告）には元の指示が要ります。--reply-to <指示の id> を付ける（--worker の作業セッションに記録された指示があれば継ぎます）');
     if (!replyTo) {
       const hint = threadHint(before, chief.dir, 'この項目');
       if (hint) console.error(`${hint}\n  付け忘れて出したときは、cos withdraw <出た id> で引っ込めて出し直す。`);
@@ -4245,6 +4247,7 @@ ${show(hits)}
       links: multi.link.map((l) => parseLink(l, process.cwd())),
       supersedes,
       replyTo,
+      closes: Boolean(opt.closes),
       repo: opt.repo ?? githubRepoFor(ctx, w),
       todoLine: opt['todo-line'] ? todoLineRef(todoFilesOf(ctx.root, homedir()), opt['todo-line'], localDay(Date.now())) : null,
     });
@@ -4260,7 +4263,7 @@ ${show(hits)}
     const via = notifyNew(item);
     console.log(item.id);
     const c = openCounts(listItems(dir).items);
-    console.error(`受け箱に出しました（${KIND_LABEL[kind]}）: ${item.title}${item.supersedes ? `・${item.supersedes} を置き換え${autoSuperseded ? '（同じ題の未対応の項目があったため。別の件として両方残すなら、cos withdraw して題を変えるか --no-supersede で出し直す）' : ''}` : ''}${item.replyTo ? `・指示 ${item.replyTo} への返事${inherited ? `（作業セッション ${w.id} の元の指示を継いだ）` : ''}${remembered ? `（以後、--worker ${w.id} の項目はこの指示を継ぐ）` : ''}` : ''}${via.length ? `・知らせ ${via.join('＋')}` : ''}`);
+    console.error(`受け箱に出しました（${KIND_LABEL[kind]}）: ${item.title}${item.supersedes ? `・${item.supersedes} を置き換え${autoSuperseded ? '（同じ題の未対応の項目があったため。別の件として両方残すなら、cos withdraw して題を変えるか --no-supersede で出し直す）' : ''}` : ''}${item.replyTo ? `・指示 ${item.replyTo} への${item.closes ? '締めの報告（画面でこの指示が「完了」になる）' : '返事'}${inherited ? `（作業セッション ${w.id} の元の指示を継いだ）` : ''}${remembered ? `（以後、--worker ${w.id} の項目はこの指示を継ぐ）` : ''}` : ''}${via.length ? `・知らせ ${via.join('＋')}` : ''}`);
     console.error(`全 CoS の未対応: 要返事 ${c.ask}・確認 ${c.review}・やること ${c.todo}・読むだけ ${c.tell}。${inboxUrlHint(dir)}`);
     if (kind === 'todo') console.error('ユーザーが「やった」「できない」を押すと cos watch が answered（choice: done / cannot）で終わります（張っていなければ張る）。会話には「受け箱に n 件出しました」の1行だけを書く。');
     else if (kind !== 'tell') console.error('答えが付くと cos watch が answered で終わります（張っていなければ張る）。会話には「受け箱に n 件出しました」の1行だけを書く。');
@@ -4575,7 +4578,9 @@ function inboxLine(ctx) {
     const { n } = overLimit(items, 0);
     const undelivered = answeredFor(items, ctx.root).length;
     const unacked = unackedFor(items, ctx.root);
-    return `受け箱: この CoS の未対応 要返事 ${mine.ask}・確認 ${mine.review}・やること ${mine.todo}・読むだけ ${mine.tell}${undelivered ? `・答えが付いて未読 ${undelivered} 件（cos watch が answered で出す）` : ''}${unacked.length ? `・ユーザーからの指示で未読 ${unacked.length} 件（${unacked.map((x) => x.id).join('・')}。cos inbox show <id> で読み、cos inbox ack <id>）` : ''}・この CoS の返事待ち ${myN} 件（上限 ${ctx.cfg.inboxMaxOpen}${over ? '＝超えています。新しい依頼を立てる前にユーザーに一言断る' : ''}）／全 CoS の返事待ち ${n} 件（参考）。${inboxUrlHint(dir)}`;
+    const waiting = threadsWaitingCos(items, ctx.root);
+    const waitLine = waiting.length ? `\n受け箱: ユーザーが答えたまま CoS の続きが出ていない指示 ${waiting.length} 件（画面に「CoS の番」と出ています。続きか、終わったなら cos tell --reply-to <id> --closes で締めの報告を出す）:\n${waiting.map((x) => `  ・指示 ${x.id} の続きの報告がまだ（最後の答え ${fmtWhen(Date.parse(x.at))}「${x.item.title}」）「${x.title}」`).join('\n')}` : '';
+    return `受け箱: この CoS の未対応 要返事 ${mine.ask}・確認 ${mine.review}・やること ${mine.todo}・読むだけ ${mine.tell}${undelivered ? `・答えが付いて未読 ${undelivered} 件（cos watch が answered で出す）` : ''}${unacked.length ? `・ユーザーからの指示で未読 ${unacked.length} 件（${unacked.map((x) => x.id).join('・')}。cos inbox show <id> で読み、cos inbox ack <id>）` : ''}・この CoS の返事待ち ${myN} 件（上限 ${ctx.cfg.inboxMaxOpen}${over ? '＝超えています。新しい依頼を立てる前にユーザーに一言断る' : ''}）／全 CoS の返事待ち ${n} 件（参考）。${inboxUrlHint(dir)}${waitLine}`;
   } catch (e) {
     return `受け箱を読めません: ${e.message}`;
   }

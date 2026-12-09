@@ -207,6 +207,12 @@ export function buildItem(input, { nowMs = Date.now(), rand = Math.random } = {}
   };
   if (input.tag) item.tag = String(input.tag);
   if (input.replyTo) item.replyTo = String(input.replyTo);
+  // 締めの報告（cos tell --closes）: 指示の件が終わったことを知らせる tell。画面はスレッドを「完了」にする。
+  if (input.closes) {
+    if (kind !== 'tell') throw new InboxError(400, `締めの印（closes）を付けられるのは tell だけです（${kind}）`);
+    if (!item.replyTo) throw new InboxError(400, '締めの報告（--closes）には元の指示（--reply-to）が要ります');
+    item.closes = true;
+  }
   // もとになった TODO ファイルの行（cos todo --todo-line）。画面が TODO の行とこの項目をつないで出し、「やった」でその行も済にする。
   if (input.todoLine) {
     const t = input.todoLine;
@@ -445,6 +451,28 @@ export function threadHint(items, chiefDir, what, nowMs = Date.now()) {
   if (ms.length === 0) return null;
   const list = ms.slice(0, 3).map((m) => `  ・${m.id}「${m.title}」`).join('\n');
   return `注意: ${what}が次の指示の続きなら、--reply-to <指示の id> を付けてください（付けないと、画面で元の指示とつながらず、別々の項目に見えます）:\n${list}${ms.length > 3 ? `\n  ほか ${ms.length - 3} 件` : ''}`;
+}
+
+// 画面のスレッドの関数（inbox-ui/thread.js）を読む。画面と同じ判定を CLI でも使うため。
+let threadLib = null;
+export function threadFns() {
+  if (!threadLib) threadLib = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/thread.js', import.meta.url)), 'utf8')}\nreturn { buildThreads, threadLog, answerText, threadState };`)();
+  return threadLib;
+}
+
+// この CoS 宛ての指示のうち、ユーザーが答えてから minMin 分以上たっても CoS の次の項目（続き・締めの報告）が出ていないもの（古い順）。
+// 答えから maxHours 時間を過ぎたものは入れない（締めの印ができる前の古いスレッドで鳴り続けないように）。cos status が出す。
+export function threadsWaitingCos(items, chiefDir, nowMs = Date.now(), { minMin = 30, maxHours = 72 } = {}) {
+  const { threadLog, threadState } = threadFns();
+  const out = [];
+  for (const m of items) {
+    if (m.kind !== 'message' || m.status === 'withdrawn' || !sameDir(m.chief?.dir, chiefDir)) continue;
+    const s = threadState(m, threadLog(items, m.id));
+    if (s.turn !== 'cos' || s.why !== 'answer') continue;
+    const age = nowMs - Date.parse(s.at);
+    if (age >= minMin * 60000 && age < maxHours * 3600000) out.push({ id: m.id, title: m.title, at: s.at, item: s.item });
+  }
+  return out.sort((a, b) => a.at.localeCompare(b.at));
 }
 
 // 同じ CoS が、同じ種類・同じ題・同じ作業セッションで出した未対応の項目（いちばん新しいもの。無ければ null）。
@@ -1683,7 +1711,7 @@ export function selfTestInbox(assert) {
       assert(duplicateOpen(li.map((x) => (x.id === res.id ? { ...x, status: 'answered' } : x)), { chiefDir: dA, kind: 'ask', title: '調査結果', worker: 'w9' }) === null, 'inbox thread: 済んだ項目は置き換えの対象にしない');
 
       // 画面の組み立て（inbox-ui/thread.js。画面と同じ関数を読んで試す）
-      const buildThreads = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/thread.js', import.meta.url)), 'utf8')}\nreturn buildThreads;`)();
+      const { buildThreads, threadLog, answerText, threadState } = threadFns();
       const loose = createItem(dir, { kind: 'tell', chief: cA, title: '指示と関係ない知らせ' });
       const T1 = buildThreads(listItems(dir).items);
       const th = T1.threads.find((t) => t.id === tm.id);
@@ -1714,6 +1742,39 @@ export function selfTestInbox(assert) {
       const T5 = buildThreads([...listItems(dir).items, orphan]);
       assert(T5.byRoot.get(tm.id).items.length === 2 && T5.byRoot.get(tm.id).column === null && !T5.inThread.has('orphan') && T5.threads.every((t) => t.root.kind === 'message'), 'inbox thread: 取り下げた項目・元の指示が見つからない項目はスレッドに入れない');
       withdrawItem(dir, loose.id);
+
+      // いまどうなったか（threadLog・answerText・threadState）: 時系列・答え・番
+      const m4 = capi('POST', '/api/messages', { body: { to: dA, text: '内部向けを既定にしたい' } }).json;
+      const nowA = Date.now();
+      const a4 = createItem(dir, { kind: 'ask', chief: cA, title: '進め方', replyTo: m4.id, options: [{ key: 'rec', label: '推しのとおり' }] });
+      assert(threadState(m4, threadLog(listItems(dir).items, m4.id)).turn === 'you' && threadState(m4, threadLog(listItems(dir).items, m4.id)).item.id === a4.id, 'inbox thread: 未対応の要返事があれば「あなたの番」');
+      answerItem(dir, a4.id, { choice: 'rec', text: 'チャンネルを作る' });
+      const w4 = createItem(dir, { kind: 'todo', chief: cA, title: '取り下げる作業', replyTo: m4.id });
+      withdrawItem(dir, w4.id);
+      const r4 = createItem(dir, { kind: 'review', chief: cA, title: 'push してよいか', replyTo: m4.id });
+      answerItem(dir, r4.id, { choice: 'approve' });
+      const d4 = createItem(dir, { kind: 'todo', chief: cA, title: 'チャンネルを作る', replyTo: m4.id });
+      answerItem(dir, d4.id, { choice: 'done', text: 'C0123' });
+      const log4 = threadLog(listItems(dir).items, m4.id);
+      assert(log4.map((x) => x.id).join() === [a4.id, w4.id, r4.id, d4.id].join(), `inbox thread: 時系列（古い順・取り下げも含む） ${log4.map((x) => x.title)}`);
+      assert(log4.map(answerText).join('|') === '選んだ: 推しのとおり（チャンネルを作る）|取り下げ|✓ 承認|✓ やった: C0123', `inbox thread: 答えの文 ${log4.map(answerText).join('|')}`);
+      assert(answerText({ kind: 'review', status: 'answered', answer: { choice: 'reject', text: '直す' } }) === '✗ 差し戻し: 直す' && answerText({ kind: 'todo', status: 'answered', answer: { choice: 'cannot', text: '権限なし' } }) === '✗ できない: 権限なし' && answerText({ kind: 'ask', status: 'answered', options: [], answer: { choice: null, text: '文章だけ' } }) === '答え: 文章だけ' && answerText({ kind: 'tell', status: 'read' }) === '' && answerText({ kind: 'ask', status: 'open' }) === '', 'inbox thread: 差し戻し・できない・文章だけ・答えの無いもの');
+      const s4 = threadState(m4, log4);
+      assert(s4.turn === 'cos' && s4.why === 'answer' && s4.item.id === d4.id && s4.at === getItem(dir, d4.id).answer.at, `inbox thread: 最後がユーザーの答えなら「CoS の番」 ${JSON.stringify(s4)}`);
+      const later = Date.parse(s4.at) + 31 * 60000;
+      assert(threadsWaitingCos(listItems(dir).items, dA, later).some((x) => x.id === m4.id) && !threadsWaitingCos(listItems(dir).items, dA, Date.parse(s4.at) + 60000).some((x) => x.id === m4.id) && !threadsWaitingCos(listItems(dir).items, dB, later).some((x) => x.id === m4.id) && !threadsWaitingCos(listItems(dir).items, dA, Date.parse(s4.at) + 73 * 3600000).some((x) => x.id === m4.id), 'inbox thread: 答えから 30 分たっても続きが無ければ cos status で知らせる（宛先の CoS だけ・72 時間まで）');
+      const t4 = createItem(dir, { kind: 'tell', chief: cA, title: '途中の知らせ', replyTo: m4.id });
+      assert(threadState(m4, threadLog(listItems(dir).items, m4.id)).why === 'tell' && !threadsWaitingCos(listItems(dir).items, dA, later).some((x) => x.id === m4.id), 'inbox thread: 締めでない tell の後は「CoS の番（締めの報告なし）」・注意は止む');
+      readItem(dir, t4.id);
+      assert(throws(() => createItem(dir, { kind: 'ask', chief: cA, title: 'x', replyTo: m4.id, closes: true }), 400) && throws(() => createItem(dir, { kind: 'tell', chief: cA, title: 'x', closes: true }), 400), 'inbox thread: 締めの印は tell だけ・元の指示が要る');
+      const c4 = createItem(dir, { kind: 'tell', chief: cA, title: '終わりました: 第1段', replyTo: m4.id, closes: true });
+      const s5 = threadState(m4, threadLog(listItems(dir).items, m4.id));
+      assert(getItem(dir, c4.id).closes === true && !('closes' in getItem(dir, t4.id)) && s5.turn === 'done' && s5.item.id === c4.id, 'inbox thread: 締めの報告で「完了」');
+      const a5 = createItem(dir, { kind: 'ask', chief: cA, title: '続きの相談', replyTo: m4.id, options: [] });
+      assert(threadState(m4, threadLog(listItems(dir).items, m4.id)).turn === 'you', 'inbox thread: 締めの後に新しい要返事が出たら、また「あなたの番」');
+      withdrawItem(dir, a5.id);
+      assert(threadState(m4, []).turn === 'cos' && threadState(m4, []).why === 'none' && nowA > 0, 'inbox thread: 続きがまだ無ければ「CoS の番」（まだ返事なし）');
+      readItem(dir, c4.id);
 
       // Markdown（inbox-ui/md.js。最小の DOM の代わりを用意して、画面と同じ関数を読んで試す）
       class FakeEl {

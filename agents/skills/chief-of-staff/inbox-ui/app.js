@@ -388,13 +388,9 @@ function todoCard(item, inPop = false) {
   return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
 }
 
-const CHOICE_JA = { review: { approve: '承認', reject: '差し戻し' }, todo: { done: 'やった', cannot: 'できない' } };
 function answerSummary(item) {
   if (item.status === 'read') return '既読';
-  if (item.status === 'withdrawn') return item.supersededBy ? '取り下げ（置き換え）' : '取り下げ';
-  const a = item.answer || {};
-  const label = CHOICE_JA[item.kind] ? CHOICE_JA[item.kind][a.choice] : (item.options || []).find((o) => o.key === a.choice)?.label;
-  return [label || a.choice, a.text ? `「${a.text}」` : null].filter(Boolean).join(' ') || '返事済み';
+  return answerText(item) || '返事済み'; // 「✓ 承認」「✓ やった: …」「選んだ: …（一言）」「取り下げ」（thread.js）
 }
 
 // 1行の項目（読むだけ・済んだもの）。開くと本文。読むだけは開いたら既読にする。
@@ -493,7 +489,8 @@ function threadCard(t) {
         chiefTag(t.root.chief.name),
         h('span', { class: 'tt', text: t.root.title }),
         h('span', { class: 'th-n', text: `続き ${t.items.length} 件` }),
-        h('span', { class: 'th-age' })),
+        h('span', { class: 'th-age' }),
+        nowLine(t.root)),
       h('p', { class: 'body plain', text: t.root.body }), sentThumbs(t.root)),
     // 前の項目（読むだけ・済んだもの）は畳む。手が要る項目はカード（閉じて出る）
     t.prev.length ? foldPrev(t, t.prev.map((x) => part(row(x, true), x))) : null,
@@ -519,7 +516,7 @@ function touchThread(el, t) {
     if (x) touch(pe, x);
   }
 }
-const threadSig = (t) => JSON.stringify([t.id, t.root.title, t.root.body, t.root.chief.name, t.focus.map(cardSig), t.prev.map((x) => [x.kind, rowSig(x)])]);
+const threadSig = (t) => JSON.stringify([t.id, t.root.title, t.root.body, t.root.chief.name, t.focus.map(cardSig), t.prev.map((x) => [x.kind, rowSig(x), x.status, x.answer]), nowText(t.root)]);
 // 「送った指示」の行から、そのスレッドへ飛ぶ
 function jumpToThread(id) {
   const el = document.getElementById(`thread-${id}`);
@@ -536,6 +533,34 @@ function entriesOf(items, threads) {
 
 // ───── CoS への指示と CoS の状況 ─────
 const repliesOf = (id) => state.items.filter((x) => x.replyTo === id);
+const stateOf = (root) => threadState(root, threadLog(state.items, root.id));
+// スレッドのいまの番を1行で（thread.js の threadState）。続きがまだ無く、CoS も読んでいなければ ''（段階のバーが「送った」と出している）。
+function nowText(root) {
+  const s = stateOf(root);
+  if (s.turn === 'you') return `あなたの番: ${s.item.title}`;
+  if (s.turn === 'done') return `完了: ${s.item.title}`;
+  if (s.why === 'answer') return `CoS の番（最後の答え ${when(s.at)}・まだ報告なし）`;
+  if (s.why === 'tell') return `CoS の番（最後の知らせ ${when(s.at)}・締めの報告なし）`;
+  return root.status === 'open' ? '' : 'CoS の番（まだ返事なし）';
+}
+function nowLine(root) {
+  const text = nowText(root);
+  return text ? h('span', { class: `th-now turn-${stateOf(root).turn}`, text }) : null;
+}
+// 指示から続いた項目を古い順に1行ずつ: 時刻・種類・題・ユーザーの答え。取り下げは薄く、締めの報告には印。
+function threadTimeline(id) {
+  const log = threadLog(state.items, id);
+  if (!log.length) return null;
+  return h('ol', { class: 'timeline' }, log.map((x) => {
+    const ans = answerText(x);
+    return h('li', { class: [x.status === 'withdrawn' ? 'withdrawn' : '', x.status === 'open' && WAIT_KINDS.includes(x.kind) ? 'waiting' : '', x.closes ? 'closes' : ''].filter(Boolean).join(' ') },
+      h('span', { class: 'tl-at', text: when(x.createdAt) }),
+      h('span', { class: 'tl-kind', text: x.closes ? '締めの報告' : KIND_JA[x.kind] || x.kind }),
+      h('span', { class: 'tl-t', text: x.title }),
+      x.status === 'open' && WAIT_KINDS.includes(x.kind) ? h('span', { class: 'tl-ans wait', text: 'あなたの番' })
+        : ans ? h('span', { class: 'tl-ans', title: x.answer?.at ? `${when(x.answer.at)} に答えた` : '', text: `${ans}${x.answer?.at ? `（${when(x.answer.at)}）` : ''}` }) : null);
+  }));
+}
 const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ' };
 const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
 const activeThread = (id) => { const t = state.threads.get(id); return t && t.column ? t : null; };
@@ -551,13 +576,14 @@ function msgRow(item) {
       activeThread(item.id) ? h('button', { class: 'jump', type: 'button', text: `${KIND_JA[activeThread(item.id).column]}のスレッドへ ↓`, title: 'この指示から続く項目へ移る', onclick: (e) => { e.preventDefault(); jumpToThread(item.id); } }) : null,
       stepsBar(),
       h('span', { class: 'state' }),
-      h('span', { class: 'age' })),
+      h('span', { class: 'age' }),
+      replies.length ? nowLine(item) : null),
     h('div', { class: 'inner' },
       h('p', { class: 'body plain', text: item.body }),
       sentThumbs(item),
-      replies.length ? h('ul', { class: 'replies' }, replies.map((r) => h('li', { text: `CoS の返事（${KIND_JA[r.kind] || r.kind}）: ${r.title}` }))) : null));
+      threadTimeline(item.id)));
 }
-const msgSig = (x) => JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title]), activeThread(x.id)?.column ?? null]);
+const msgSig = (x) => JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.status, r.answer, r.closes || false]), activeThread(x.id)?.column ?? null, nowText(x)]);
 
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };
 const workerStatusText = (w) => (w.state !== 'running' ? w.state : (WORKER_STATUS[w.status] || w.status || '?'));

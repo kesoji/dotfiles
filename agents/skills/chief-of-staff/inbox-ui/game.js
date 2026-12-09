@@ -275,21 +275,23 @@ function youNode(total) {
 
 // ───── 送った指示の段階: 送った → CoS が読んだ → 作業中 → 返事あり ─────
 // 作業中＝この指示から立てた作業セッション（台帳の replyTo）が、まだ「完了」になっていない。返事あり＝この指示に --reply-to でつながる項目がある。
-// 返事が「あなたの番」（要返事・確認依頼・やること）なら最後の段を目立たせ、全部片付いたら済の色にする。
+// 返事が「あなたの番」（要返事・確認依頼・やること）なら最後の段を目立たせ、締めの報告（cos tell --closes）が出たら済の色にする。
 const STEP_JA = ['送った（CoS は未読）', 'CoS が読んだ', '作業中', '返事あり'];
 function msgStage(item) {
   const replies = repliesOf(item.id).filter((r) => r.status !== 'withdrawn');
   const workers = state.chiefs.flatMap((c) => c.workers || []).filter((w) => w.replyTo === item.id);
   const working = workers.some((w) => w.report !== '完了');
   const stage = item.status === 'withdrawn' ? -1 : working ? 2 : replies.length ? 3 : item.status === 'open' ? 0 : 1;
-  const t = activeThread(item.id);
-  const turn = t && ['ask', 'review', 'todo'].includes(t.column) ? 'you' : stage === 3 && !t ? 'done' : '';
+  // 番は thread.js の threadState（未対応がある＝あなた・締めの報告がある＝済・それ以外＝CoS）
+  const now = replies.length ? stateOf(item).turn : '';
+  const turn = now === 'you' ? 'you' : stage === 3 ? now : '';
   return { stage, turn, workers, replies };
 }
 function stepsLabel(s) {
   if (s.stage < 0) return '取り下げ';
   if (s.turn === 'you') return '返事あり・あなたの番';
-  if (s.turn === 'done') return '返事あり・済';
+  if (s.turn === 'done') return '返事あり・完了';
+  if (s.turn === 'cos') return '返事あり・CoS の番';
   return STEP_JA[s.stage] + (s.stage === 2 && s.workers.length ? `（${s.workers.map((w) => w.label || w.id).join('・')}）` : '');
 }
 function paintSteps(el, item) {

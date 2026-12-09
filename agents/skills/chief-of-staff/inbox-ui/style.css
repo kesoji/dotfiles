@@ -283,7 +283,23 @@ main > .chiefs[hidden] { display: none; }
 .row.msg.pending > summary .state { color: var(--ask); }
 .row.msg > summary .state { color: var(--ok); }
 .body.plain { white-space: pre-wrap; margin: 0; }
-.replies { margin: 8px 0 0; padding-left: 1.3em; color: var(--sub); font-size: 13px; }
+/* 指示から続いた項目の時系列（app.js の threadTimeline）: 時刻・種類・題・ユーザーの答え */
+.timeline { margin: 8px 0 0; padding: 0; list-style: none; font-size: 13px; border-left: 2px solid var(--line); }
+.timeline li { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; padding: 3px 0 3px 10px; }
+.timeline .tl-at { color: var(--sub); font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 12px; }
+.timeline .tl-kind { color: var(--sub); white-space: nowrap; font-size: 12px; }
+.timeline .tl-t { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
+.timeline .tl-ans { color: var(--ok); white-space: normal; overflow-wrap: anywhere; }
+.timeline .tl-ans.wait { color: var(--ask); font-weight: 600; }
+.timeline li.withdrawn { opacity: .45; }
+.timeline li.withdrawn .tl-t { text-decoration: line-through; }
+.timeline li.withdrawn .tl-ans { color: var(--sub); }
+.timeline li.closes .tl-kind { color: var(--ok); font-weight: 600; }
+/* スレッドのいまの番（app.js の nowLine）。送った指示の行・スレッドの見出しに全幅で1行 */
+.th-now { order: 6; flex: 1 1 100%; font-size: 12.5px; font-weight: 600; }
+.th-now.turn-you { color: var(--ask); }
+.th-now.turn-cos { color: var(--accent); }
+.th-now.turn-done { color: var(--ok); }
 .reply-to { color: var(--sub); }
 .key-hint { flex: 1 1 100%; color: var(--sub); font-size: 12px; margin-top: -2px; }
 
