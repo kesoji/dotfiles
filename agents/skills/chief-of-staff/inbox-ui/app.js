@@ -14,7 +14,7 @@ const state = {
   drafts: new Map(), // id → { choice, text, rejecting }（描き直しても書きかけを失わない）
   kept: new Set(), // この画面で開いて既読にした「読むだけ」（読んでいる最中に消さない）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
-  openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id・`thread:指示の id`）。localStorage に覚える
+  openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string' && !x.startsWith('thread:')) : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id・`msg:指示の id`＝送った指示の行）。localStorage に覚える
   threads: new Map(), // 指示の id → スレッド（thread.js の buildThreads。render のたびに作り直す）
   busy: new Set(),
   chiefs: [], // GET /api/chiefs（記録されている CoS と状況）
@@ -413,8 +413,8 @@ function row(item, compact = false) {
   return el;
 }
 
-// ───── スレッド（1つの指示から続く項目のまとまり） ─────
-// 元の指示を見出しにし、前の「読むだけ」や済んだ項目は小さい行で上に、手が要る項目（要返事・確認依頼・やること）はカードで下に出す。
+// ───── スレッド（1つの指示から続く項目のまとまり。thread.js の buildThreads） ─────
+// 答える場所は「送った指示」の行の中だけ（msgRow）。手が要る項目（要返事・確認依頼・やること）はカード、未読の読むだけは1行で、その行の下に出す。
 const CARD_OF = { ask: askCard, review: reviewCard, todo: todoCard };
 
 // ───── 作業セッションの質問（CoS がまだ受け箱に出していないもの。wq.js の workerQuestions） ─────
@@ -479,56 +479,9 @@ function wqTouch(el, q) {
     h('span', { class: 'age', text: ago(m.createdAt) }))));
 }
 const wqSig = (q) => JSON.stringify([q.id, q.chief.name, q.worker.id, q.worker.label, q.question, q.answered]);
-function threadCard(t) {
-  const parts = []; // [要素, 項目の id]（touchThread が経過・既読の印を進める）
-  const part = (el, x) => { parts.push([el, x.id]); return el; };
-  const el = h('article', { class: 'thread', id: `thread-${t.id}` },
-    h('details', { class: 'thread-head' },
-      h('summary', { title: '押すと指示の全文' },
-        h('span', { class: 'th-mark', text: '↩ 指示' }),
-        chiefTag(t.root.chief.name),
-        h('span', { class: 'tt', text: t.root.title }),
-        h('span', { class: 'th-n', text: `続き ${t.items.length} 件` }),
-        h('span', { class: 'th-age' }),
-        nowLine(t.root)),
-      h('p', { class: 'body plain', text: t.root.body }), sentThumbs(t.root)),
-    // 前の項目（読むだけ・済んだもの）は畳む。手が要る項目はカード（閉じて出る）
-    t.prev.length ? foldPrev(t, t.prev.map((x) => part(row(x, true), x))) : null,
-    t.focus.map((x) => part(CARD_OF[x.kind](x), x)));
-  el._parts = parts;
-  return el;
-}
-function foldPrev(t, rows) {
-  const key = `thread:${t.id}`;
-  const d = h('details', { class: 'thread-prev', open: state.openCards.has(key) },
-    h('summary', { text: `前の項目 ${rows.length} 件`, title: 'この指示から続いた読むだけ・済んだ項目' }), ...rows);
-  d.addEventListener('toggle', () => {
-    if (d.open === state.openCards.has(key)) return;
-    if (d.open) state.openCards.add(key); else state.openCards.delete(key);
-    saveOpenCards();
-  });
-  return d;
-}
-function touchThread(el, t) {
-  el.querySelector('.th-age').textContent = `${ago(t.root.createdAt)}の指示`;
-  for (const [pe, id] of el._parts) {
-    const x = t.items.find((y) => y.id === id);
-    if (x) touch(pe, x);
-  }
-}
-const threadSig = (t) => JSON.stringify([t.id, t.root.title, t.root.body, t.root.chief.name, t.focus.map(cardSig), t.prev.map((x) => [x.kind, rowSig(x), x.status, x.answer]), nowText(t.root)]);
-// 「送った指示」の行から、そのスレッドへ飛ぶ
-function jumpToThread(id) {
-  const el = document.getElementById(`thread-${id}`);
-  if (!el) return;
-  el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  el.classList.add('flash');
-  setTimeout(() => el.classList.remove('flash'), 1800);
-}
-// 列に出すもの（つながっていない項目と、その列に入るスレッド）を古い順に並べる
-function entriesOf(items, threads) {
-  return [...items.map((x) => ({ id: x.id, at: x.createdAt, item: x })), ...threads.map((t) => ({ id: `thread-${t.id}`, at: t.at, thread: t }))]
-    .sort((a, b) => String(a.at).localeCompare(String(b.at)));
+// 列に出すもの（指示につながらない項目）を古い順に並べる
+function entriesOf(items) {
+  return items.map((x) => ({ id: x.id, at: x.createdAt, item: x })).sort((a, b) => String(a.at).localeCompare(String(b.at)));
 }
 
 // ───── CoS への指示と CoS の状況 ─────
@@ -549,42 +502,84 @@ function nowLine(root) {
   return text ? h('span', { class: `th-now turn-${stateOf(root).turn}`, text }) : null;
 }
 // 指示から続いた項目を古い順に1行ずつ: 時刻・種類・題・ユーザーの答え。取り下げは薄く、締めの報告には印。
+// 済んだ項目は押すと本文が開く（id は item-<id>。構成図のポップアップ・TODO の行から飛べる）。
+// 手が要る項目と未読の読むだけは、行の下にカード・1行で出ているので、ここでは開かない（同じ本文を2か所に出さない）。
 function threadTimeline(id) {
   const log = threadLog(state.items, id);
   if (!log.length) return null;
+  const t = state.threads.get(id);
+  const below = new Set(t ? [...t.focus, ...t.unread].map((x) => x.id) : []);
   return h('ol', { class: 'timeline' }, log.map((x) => {
     const ans = answerText(x);
-    return h('li', { class: [x.status === 'withdrawn' ? 'withdrawn' : '', x.status === 'open' && WAIT_KINDS.includes(x.kind) ? 'waiting' : '', x.closes ? 'closes' : ''].filter(Boolean).join(' ') },
+    const head = [
       h('span', { class: 'tl-at', text: when(x.createdAt) }),
       h('span', { class: 'tl-kind', text: x.closes ? '締めの報告' : KIND_JA[x.kind] || x.kind }),
       h('span', { class: 'tl-t', text: x.title }),
-      x.status === 'open' && WAIT_KINDS.includes(x.kind) ? h('span', { class: 'tl-ans wait', text: 'あなたの番' })
-        : ans ? h('span', { class: 'tl-ans', title: x.answer?.at ? `${when(x.answer.at)} に答えた` : '', text: `${ans}${x.answer?.at ? `（${when(x.answer.at)}）` : ''}` }) : null);
+      below.has(x.id) ? h('span', { class: 'tl-ans wait', text: x.kind === 'tell' ? '未読・下に出ています' : 'あなたの番・下のカードで答える' })
+        : ans ? h('span', { class: 'tl-ans', title: x.answer?.at ? `${when(x.answer.at)} に答えた` : '', text: `${ans}${x.answer?.at ? `（${when(x.answer.at)}）` : ''}` }) : null];
+    const cls = [x.status === 'withdrawn' ? 'withdrawn' : '', below.has(x.id) ? 'waiting' : '', x.closes ? 'closes' : ''].filter(Boolean).join(' ');
+    if (below.has(x.id) || x.status === 'withdrawn') return h('li', { class: cls }, h('div', { class: 'tl-line' }, ...head));
+    return h('li', { class: cls }, h('details', { class: 'tl-item', id: `item-${x.id}` },
+      h('summary', { class: 'tl-line', title: '押すと本文' }, ...head),
+      h('div', { class: 'tl-body' }, bodyBlock(x, false) || h('p', { class: 'body plain', text: '（本文なし）' }), linksBlock(x))));
   }));
 }
 const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ' };
 const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
-const activeThread = (id) => { const t = state.threads.get(id); return t && t.column ? t : null; };
 
-// 送った指示の1行。開くと全文と、CoS の返事（--reply-to で出された項目）。
+// 送った指示の1行。開くと全文と、CoS の返事（--reply-to で出された項目）の時系列。
 // 頭の行に段階のバー（送った → CoS が読んだ → 作業中 → 返事あり。game.js の paintSteps が touch で進める）。
+// 行の下（閉じていても見える）に、この指示から続く手が要る項目のカードと、未読の読むだけの1行を出す。答える場所はここだけ（列には出さない）。
+// 外側は article（id は msg-<id>）。番（data-turn）で目立ち方を変える（style.css の .msg-wrap）。
 function msgRow(item) {
+  const t = state.threads.get(item.id);
   const replies = repliesOf(item.id);
-  return h('details', { class: 'row msg', id: `msg-${item.id}` },
+  const parts = []; // [要素, 項目の id]（touchMsg が経過・既読の印を進める）
+  const part = (el, x) => { parts.push([el, x.id]); return el; };
+  const key = `msg:${item.id}`;
+  const det = h('details', { class: 'row msg', open: state.openCards.has(key) },
     h('summary', {},
       h('span', { class: 'who' }, '→ ', chiefTag(item.chief.name)),
       h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, item.title),
-      activeThread(item.id) ? h('button', { class: 'jump', type: 'button', text: `${KIND_JA[activeThread(item.id).column]}のスレッドへ ↓`, title: 'この指示から続く項目へ移る', onclick: (e) => { e.preventDefault(); jumpToThread(item.id); } }) : null,
       stepsBar(),
       h('span', { class: 'state' }),
       h('span', { class: 'age' }),
-      replies.length ? nowLine(item) : null),
+      replies.length && !shownBelow(item, t) ? nowLine(item) : null),
     h('div', { class: 'inner' },
       h('p', { class: 'body plain', text: item.body }),
       sentThumbs(item),
       threadTimeline(item.id)));
+  det.addEventListener('toggle', () => {
+    if (det.open === state.openCards.has(key)) return;
+    if (det.open) state.openCards.add(key); else state.openCards.delete(key);
+    saveOpenCards();
+  });
+  const below = t && (t.focus.length || t.unread.length)
+    ? h('div', { class: 'msg-below' }, t.unread.map((x) => part(row(x, true), x)), t.focus.map((x) => part(CARD_OF[x.kind](x), x)))
+    : null;
+  const el = h('article', { class: 'msg-wrap', id: `msg-${item.id}`, 'data-turn': msgTurn(item) }, det, below);
+  el._parts = parts;
+  return el;
 }
-const msgSig = (x) => JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.status, r.answer, r.closes || false]), activeThread(x.id)?.column ?? null, nowText(x)]);
+// いまの番の1行が指す項目が、行の下にカードか1行で出ているか（出ていれば番の1行は出さない＝同じ題を2回並べない）
+function shownBelow(item, t) {
+  const s = stateOf(item);
+  return Boolean(t && s.item && [...t.focus, ...t.unread].some((x) => x.id === s.item.id));
+}
+// 行の番（目立ち方に使う）: you・cos・done・quiet、続きがまだ無く CoS も読んでいなければ ''
+function msgTurn(item) {
+  if (!repliesOf(item.id).length) return item.status === 'open' ? '' : 'cos';
+  return stateOf(item).turn;
+}
+function touchMsg(el, item) {
+  touch(el.querySelector('details.row.msg'), item);
+  el.classList.toggle('pending', item.status === 'open');
+  for (const [pe, id] of el._parts) {
+    const x = state.items.find((y) => y.id === id);
+    if (x) touch(pe, x);
+  }
+}
+const msgSig = (x) => { const t = state.threads.get(x.id); return JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.body, r.status, r.answer, r.closes || false]), t ? [t.focus.map(cardSig), t.unread.map(rowSig)] : null, nowText(x), msgTurn(x)]); };
 
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };
 const workerStatusText = (w) => (w.state !== 'running' ? w.state : (WORKER_STATUS[w.status] || w.status || '?'));
@@ -794,6 +789,10 @@ async function todoAct(r, done, box) {
     refresh();
   }
 }
+// el を囲む details を全部開く（toggle で開閉の覚えも進む）
+function openAncestors(el) {
+  for (let d = el.parentElement?.closest('details'); d; d = d.parentElement?.closest('details')) if (!d.open) d.open = true;
+}
 // 項目の id → 列の要素（カードか1行。ポップアップの中のカードには id が無いので当たらない）
 const jumpTarget = (id) => document.getElementById(`item-${id}`);
 function jumpToItem(id) {
@@ -801,11 +800,8 @@ function jumpToItem(id) {
   if (!el) return showError('その項目は、いまの列に出ていません');
   const fold = el.querySelector('details.cfold');
   if (fold && !fold.open) fold.open = true; // TODO の行・構成図のポップアップから飛んだら、そのカードを開く（toggle で覚える）
-  if (el.matches('details.row')) { // 1行の項目（読むだけ）は開く。スレッドの「前の項目」に畳まれていれば、それも開く
-    const prev = el.closest('details.thread-prev');
-    if (prev && !prev.open) prev.open = true;
-    el.open = true;
-  }
+  openAncestors(el); // 送った指示の行の時系列・畳んだ指示の中にあれば、それも開く
+  if (el.matches('details.row, details.tl-item')) el.open = true; // 1行の項目（読むだけ・時系列の1件）は開く
   el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1800);
@@ -835,12 +831,13 @@ function todoRow(r) {
     state.todos.length > 1 && !state.filter ? chiefTag(r.chief) : null);
 }
 const todoSig = (r) => JSON.stringify([r.id, r.t, state.todos.length > 1 && !state.filter, state.today]);
-// 話した指示へ: 続く項目が列に出ていればそのスレッドへ、無ければ「送った指示」の行を開いて移る
+// 話した指示へ: 「送った指示」の行へ移る。手が要るカードがあればその行のまま、無ければ行を開いて時系列を出す（畳んだ中なら畳みも開く）
 function jumpToTalk(id) {
-  if (activeThread(id)) return jumpToThread(id);
   const el = document.getElementById(`msg-${id}`);
-  if (!el) return showError('その指示は「送った指示」の一覧から外れています（新しい5件と未読だけを出しています）');
-  el.open = true;
+  if (!el) return showError('その指示は「送った指示」の一覧から外れています（完了・静かな指示は新しい 30 件だけを出しています）');
+  openAncestors(el);
+  const det = el.querySelector('details.row.msg');
+  if (det && !el.querySelector('.msg-below')) det.open = true;
   el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1800);
@@ -971,11 +968,10 @@ function render() {
   $('chips').replaceChildren(chip('', '全部', mine.length + wqN(''), 0), ...chiefs.map((n, i) => chip(n, n, mine.filter((x) => x.chief.name === n).length + wqN(n), i + 1)));
   $('chips').hidden = chiefs.length < (state.chiefs.length ? 1 : 2);
 
-  // スレッド: 指示（message）に replyTo でつながる項目をまとめる。列に出ているスレッドの項目は、列にそのままは出さない。
+  // スレッド: 指示（message）に replyTo でつながる項目をまとめる。それらは「送った指示」の行の中だけに出し、列には出さない。
   const T = buildThreads(all, { kept: state.kept });
   state.threads = T.byRoot;
   const loose = (x) => !T.inThread.has(x.id);
-  const threadsIn = (col) => T.threads.filter((t) => t.column === col && seen(t.root));
 
   // CoS の状況と、指示の入力欄・送った指示
   const cards = state.chiefs.filter((c) => !state.filter || c.name === state.filter);
@@ -983,28 +979,49 @@ function render() {
   paintChiefMap($('chief-map'), cards, waitOf);
   if (!$('compose-slot').firstChild) $('compose-slot').append(compose.form, ...compose.extra);
   compose.update();
+  // 送った指示の並び: あなたの番（手が要るカードがある）を頭に、待っているものの古い順。次に、それ以外の新しい順。
+  // 完了の行と、最後の出来事が 24 時間より前の静かな行は、下に畳む（件数だけ出し、押すと開く。新しい 30 件まで）。
+  // ただし CoS がまだ読んでいない指示・作業中の指示は畳まない。完了の行も、締めの報告が未読のうち（24 時間以内）は畳まない。
+  // 未読の読むだけが残っていても、最後の出来事が 24 時間より前なら畳む（読まずに置いた古い知らせで、この場所を埋めない）。
   const msgsAll = all.filter((x) => x.kind === 'message' && seen(x)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const msgs = msgsAll.filter((x, i) => x.status === 'open' || i < 5);
-  reconcile($('list-msg'), msgs, msgRow, msgSig);
+  const thr = (m) => T.byRoot.get(m.id);
+  const yours = msgsAll.filter((m) => thr(m)?.focus.length).sort((a, b) => String(thr(a).at).localeCompare(String(thr(b).at)));
+  const restMsgs = msgsAll.filter((m) => !thr(m)?.focus.length);
+  const quietMsg = (m) => {
+    if (m.status === 'open' || msgStage(m).stage === 2) return false;
+    if (m.status === 'withdrawn') return true;
+    const s = stateOf(m);
+    if (Date.now() - Date.parse(s.at || m.createdAt) > QUIET_MS) return true;
+    return s.turn === 'done' && !thr(m)?.unread.length;
+  };
+  const msgs = [...yours, ...restMsgs.filter((m) => !quietMsg(m))];
+  const quietAll = restMsgs.filter(quietMsg);
+  const quiet = quietAll.slice(0, 30);
+  reconcile($('list-msg'), msgs, msgRow, msgSig, touchMsg);
+  reconcile($('list-msg-old'), quiet, msgRow, msgSig, touchMsg);
   $('list-msg').hidden = !msgs.length;
-  $('sec-chiefs').hidden = !state.chiefs.length && !msgs.length;
+  $('msg-fold').hidden = !quiet.length;
+  $('msg-fold-sum').textContent = `完了・静かな指示 ${quietAll.length} 件${quietAll.length > quiet.length ? `（新しい ${quiet.length} 件を出す）` : ''}`;
+  $('sec-chiefs').hidden = !state.chiefs.length && !msgs.length && !quiet.length;
   $('compose-box').hidden = !state.chiefs.length;
 
   const kindOk = (k) => !state.kind || state.kind === k; // 種類で絞っているときは、その種類の列だけ
   const wqs = wqAll.filter((q) => seen(q)).map((q) => ({ id: q.id, at: q.since || '', wq: q }));
-  const asks = kindOk('ask') ? [...wqs, ...entriesOf(open.filter((x) => x.kind === 'ask' && seen(x) && loose(x)), threadsIn('ask'))].sort((a, b) => String(a.at).localeCompare(String(b.at))) : [];
-  const reviews = kindOk('review') ? entriesOf(open.filter((x) => x.kind === 'review' && seen(x) && loose(x)), threadsIn('review')) : [];
-  const todos = kindOk('todo') ? entriesOf(open.filter((x) => x.kind === 'todo' && seen(x) && loose(x)), threadsIn('todo')) : [];
+  const asks = kindOk('ask') ? [...wqs, ...entriesOf(open.filter((x) => x.kind === 'ask' && seen(x) && loose(x)))].sort((a, b) => String(a.at).localeCompare(String(b.at))) : [];
+  const reviews = kindOk('review') ? entriesOf(open.filter((x) => x.kind === 'review' && seen(x) && loose(x))) : [];
+  const todos = kindOk('todo') ? entriesOf(open.filter((x) => x.kind === 'todo' && seen(x) && loose(x))) : [];
   const looseTells = all.filter((x) => x.kind === 'tell' && (x.status === 'open' || (state.kept.has(x.id) && x.status === 'read')) && seen(x) && loose(x));
-  const tells = kindOk('tell') ? entriesOf(looseTells, threadsIn('tell')) : [];
+  const tells = kindOk('tell') ? entriesOf(looseTells) : [];
+  // 送った指示の行の中で待っているもの（「いま待っているものはありません」を出さないため。種類で絞っていればその種類だけ）
+  const inMsgs = yours.reduce((n, m) => n + thr(m).focus.filter((x) => kindOk(x.kind)).length, 0);
   const done = state.kind ? [] : all.filter((x) => x.status !== 'open' && x.kind !== 'message' && !looseTells.includes(x) && seen(x) && loose(x)).slice(0, 30);
   document.querySelector('main').classList.toggle('by-kind', Boolean(state.kind));
 
-  // 列の1件は、つながっていない項目（カードか1行）か、スレッド
+  // 列の1件は、指示につながらない項目（カードか1行）か、作業セッションの質問
   const col = (list, entries, make) => reconcile(list, entries,
-    (e) => (e.wq ? wqCard(e.wq) : e.thread ? threadCard(e.thread) : make(e.item)),
-    (e) => (e.wq ? wqSig(e.wq) : e.thread ? threadSig(e.thread) : (make === row ? rowSig : cardSig)(e.item)),
-    (el, e) => (e.wq ? wqTouch(el, e.wq) : e.thread ? touchThread(el, e.thread) : touch(el, e.item)));
+    (e) => (e.wq ? wqCard(e.wq) : make(e.item)),
+    (e) => (e.wq ? wqSig(e.wq) : (make === row ? rowSig : cardSig)(e.item)),
+    (el, e) => (e.wq ? wqTouch(el, e.wq) : touch(el, e.item)));
   col($('list-ask'), asks, askCard);
   col($('list-review'), reviews, reviewCard);
   col($('list-todo'), todos, todoCard);
@@ -1015,7 +1032,7 @@ function render() {
     $(id).hidden = Boolean(state.kind) && state.kind !== kind;
     $(id).classList.toggle('is-empty', !n);
   };
-  // 列の見出しの件数（絞り込みを反映した、その列に見えている数。スレッドは1つと数える）
+  // 列の見出しの件数（絞り込みを反映した、その列に見えている数。送った指示の行の中のものは数えない）
   const colN = (id, n) => { $(id).textContent = n ? String(n) : ''; };
   colN('n-ask', asks.length); colN('n-review', reviews.length); colN('n-todo', todos.length); colN('n-tell', tells.length);
   colState('sec-ask', 'ask', asks.length);
@@ -1058,7 +1075,7 @@ function render() {
   if (side && state.kind !== 'tfile') $('sec-tfile').hidden = true;
   requestAnimationFrame(() => drawWires()); // 右の面の有無で図の幅が変わる
 
-  $('empty').hidden = Boolean(asks.length || reviews.length || todos.length || tells.length || boards.length);
+  $('empty').hidden = Boolean(asks.length || reviews.length || todos.length || tells.length || boards.length || inMsgs);
   $('empty').textContent = state.kind ? `${kindLabel[state.kind]}で待っているものはありません。` : 'いま待っているものはありません。';
 
   // 消えた項目の書きかけは捨てる
@@ -1067,7 +1084,7 @@ function render() {
   // 答えて片付いた項目の「開いている」印は捨てる（スレッドは指示が残っている間は覚える）
   const before = state.openCards.size;
   for (const key of [...state.openCards]) {
-    const live = key.startsWith('thread:') ? all.some((x) => x.id === key.slice(7)) : open.some((x) => x.id === key) || wqAll.some((q) => q.id === key);
+    const live = key.startsWith('msg:') ? all.some((x) => x.id === key.slice(4)) : open.some((x) => x.id === key) || wqAll.some((q) => q.id === key);
     if (!live) state.openCards.delete(key);
   }
   if (state.openCards.size !== before) saveOpenCards();
@@ -1076,6 +1093,8 @@ function render() {
   syncWorkerPop(); // 構成図のポップアップが開いていれば、中身を今の項目に合わせる（wpop.js）
 }
 
+// 完了・静かな指示の畳みの開閉は localStorage に覚える
+{ const f = $('msg-fold'); f.open = load('cos-inbox-msg-fold') === '1'; f.addEventListener('toggle', () => save('cos-inbox-msg-fold', f.open ? '1' : '0')); }
 history.replaceState(null, '', viewUrl()); // 前に選んだ絞り込みで開いたときも URL に出す（再読み込み・戻るの起点）
 connect();
 refresh();

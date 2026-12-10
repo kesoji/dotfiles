@@ -6,7 +6,7 @@
 // 済のチェックは todoAct、「話す」は compose.talkAbout、吹き出しは jumpToTalk（下の TODO の欄と同じ関数）。
 // 待たせている日数は、Slack の投稿の時刻（リンクの p の数字）が先、読めなければ TODO に足した時刻（GET /api/todos の addedAt）。
 // 色・幅は style.css の --yt-* で差し替える。広い幅では構成図の右、狭い幅では図の下（style.css の @container chiefs）。
-// app.js の関数（h・todoRows・todoAct・dueNote・jumpToItem・jumpToThread・jumpToTalk・chiefTag・inline・ago・load・save・state・compose）を使う。
+// app.js の関数（h・todoRows・todoAct・dueNote・jumpToItem・jumpToTalk・chiefTag・inline・ago・load・save・state・compose）を使う。
 'use strict';
 
 const YT_FOLD_KEY = 'cos-inbox-yt-other'; // ほかの TODO の開閉
@@ -69,9 +69,9 @@ function ytTodo(r, opt = {}) {
       t.done ? null : h('button', { class: 'yt-btn talk', type: 'button', text: '話す', title: 'この TODO について CoS と話す（指示の入力欄に、この行が入る）', onclick: () => compose.talkAbout(r) })));
 }
 
-// 受け箱の項目（要返事・やること）1つのカード。押すと下の列のカード（スレッドの中ならスレッド）へ
+// 受け箱の項目（要返事・やること）1つのカード。押すとそのカードへ（指示から続くものは「送った指示」の行の中、それ以外は下の列）
 function ytItem(x) {
-  const go = () => (document.getElementById(`item-${x.id}`) ? jumpToItem(x.id) : x.replyTo && document.getElementById(`thread-${x.replyTo}`) ? jumpToThread(x.replyTo) : jumpToItem(x.id));
+  const go = () => jumpToItem(x.id);
   return h('button', { class: `yt-card yt-item k-${x.kind}${isStale(x) ? ' stale' : ''}`, type: 'button', title: `${KIND_JA[x.kind]}: ${x.title}（押すとカードへ）`, onclick: go },
     h('span', { class: 'yt-kind', text: KIND_JA[x.kind] }),
     h('span', { class: 'yt-main' },
@@ -103,12 +103,16 @@ function foldBox(key, cls, summary, kids, openDefault = false) {
 }
 
 // 面を描く。中身が変わらないなら作り直さない（チェックやボタンのフォーカスを失わない）
-function paintYourTurn(slot, { boards, items }) {
+function paintYourTurn(slot, { boards, items: allItems }) {
+  let items = allItems;
   const rows = todoRows(boards);
   const open = rows.filter((r) => !r.t.done);
   const done = rows.filter((r) => r.t.done).slice(0, 20);
   const isToday = (r) => r.t.state === 'overdue' || r.t.state === 'today';
   const today = open.filter(isToday);
+  // 今日の TODO の行から CoS が出した「やること」は、その行（↓ で移れる）に任せて、受け箱の項目としては数えない（同じ用事を2つに数えない）
+  const viaToday = new Set(today.flatMap((r) => r.t.items || []));
+  items = items.filter((x) => !viaToday.has(x.id));
   const slack = open.filter((r) => !isToday(r) && (r.t.slack || []).length);
   const other = open.filter((r) => !isToday(r) && !(r.t.slack || []).length);
   const show = Boolean(boards.length || items.length);

@@ -1715,32 +1715,32 @@ export function selfTestInbox(assert) {
       const loose = createItem(dir, { kind: 'tell', chief: cA, title: '指示と関係ない知らせ' });
       const T1 = buildThreads(listItems(dir).items);
       const th = T1.threads.find((t) => t.id === tm.id);
-      assert(th && th.column === 'ask' && th.focus.map((x) => x.id).join() === res.id && th.prev.map((x) => x.id).join() === st.id && th.items.length === 2 && th.at === res.createdAt, `inbox thread: 要返事のあるスレッドは要返事の列・前の tell は畳む側 ${JSON.stringify(th && [th.column, th.focus.length, th.prev.length])}`);
+      assert(th && th.focus.map((x) => x.id).join() === res.id && th.prev.map((x) => x.id).join() === st.id && th.unread.length === 0 && th.items.length === 2 && th.at === res.createdAt, `inbox thread: 要返事は指示の行のカード・前の tell（既読）は時系列の側 ${JSON.stringify(th && [th.focus.length, th.unread.length, th.prev.length])}`);
       assert(T1.inThread.has(st.id) && T1.inThread.has(res.id) && !T1.inThread.has(loose.id) && !T1.inThread.has(tm.id), 'inbox thread: スレッドの項目は列に二重に出さない（つながっていない項目はそのまま）');
-      assert(T1.byRoot.get(tm.id) === th && T1.byRoot.get(mid).column === 'tell' && T1.inThread.has(rp.id), 'inbox thread: 未読の tell だけのスレッドは読むだけの列');
+      assert(T1.byRoot.get(tm.id) === th && T1.byRoot.get(mid).unread.map((x) => x.id).join() === rp.id && T1.inThread.has(rp.id), 'inbox thread: 未読の tell は指示の行の中に出す（列には出さない）');
       readItem(dir, rp.id);
-      assert(buildThreads(listItems(dir).items).byRoot.get(mid).column === null && !buildThreads(listItems(dir).items).inThread.has(rp.id), 'inbox thread: 済んだスレッド（既読の tell だけ）は列に出さない');
-      // tell だけのスレッド: 未読があれば読むだけの列。この画面で開いて既読にした直後（kept）も残す
+      assert(buildThreads(listItems(dir).items).byRoot.get(mid).unread.length === 0 && buildThreads(listItems(dir).items).inThread.has(rp.id), 'inbox thread: 読んだ tell は時系列だけ（済んだものの列にも出さない）');
+      // tell だけのスレッド: 未読は指示の行に1行で。この画面で開いて既読にした直後（kept）も残す
       const m3 = capi('POST', '/api/messages', { body: { to: dA, text: '状況を教えて' } }).json;
       const t3a = createItem(dir, { kind: 'tell', chief: cA, title: '受け取りました', replyTo: m3.id });
       const t3b = createItem(dir, { kind: 'tell', chief: cA, title: '答えです', replyTo: m3.id });
       const T2 = buildThreads(listItems(dir).items).byRoot.get(m3.id);
-      assert(T2.column === 'tell' && T2.focus.length === 0 && T2.prev.map((x) => x.id).join() === [t3a.id, t3b.id].join() && getItem(dir, t3a.id).status === 'read' && T2.at === t3b.createdAt, 'inbox thread: tell だけのスレッドは読むだけの列（前の tell は既読）');
+      assert(T2.focus.length === 0 && T2.unread.map((x) => x.id).join() === t3b.id && T2.prev.map((x) => x.id).join() === t3a.id && getItem(dir, t3a.id).status === 'read' && T2.at === t3b.createdAt, 'inbox thread: tell だけのスレッドは、最後の未読だけを指示の行に（前の tell は既読）');
       readItem(dir, t3b.id);
-      assert(buildThreads(listItems(dir).items).byRoot.get(m3.id).column === null && buildThreads(listItems(dir).items, { kept: new Set([t3b.id]) }).byRoot.get(m3.id).column === 'tell', 'inbox thread: 読み終えたら列から外す（開いている最中は残す）');
-      // 答えたらスレッドは済み。取り下げた項目・元の指示が無い項目は入れない
+      assert(buildThreads(listItems(dir).items).byRoot.get(m3.id).unread.length === 0 && buildThreads(listItems(dir).items, { kept: new Set([t3b.id]) }).byRoot.get(m3.id).unread.length === 1, 'inbox thread: 読み終えたら行の外から外す（開いている最中は残す）');
+      // 答えたら手が要る項目から外れる（列には出ない）。取り下げた項目は数えないが列にも出さない。元の指示が無い項目は列へ
       answerItem(dir, res.id, { choice: 'a' });
       const T3 = buildThreads(listItems(dir).items);
-      assert(T3.byRoot.get(tm.id).column === null && !T3.inThread.has(res.id), 'inbox thread: 要返事に答えたらスレッドは済んだものへ');
+      assert(T3.byRoot.get(tm.id).focus.length === 0 && T3.inThread.has(res.id), 'inbox thread: 要返事に答えたら手が要る項目から外れ、時系列にだけ残る');
       const rv2 = createItem(dir, { kind: 'review', chief: cA, title: '直しました', replyTo: tm.id });
       const td3 = createItem(dir, { kind: 'todo', chief: cA, title: '試す', replyTo: tm.id });
       const T4 = buildThreads(listItems(dir).items).byRoot.get(tm.id);
-      assert(T4.column === 'review' && T4.focus.map((x) => x.kind).join() === 'review,todo' && T4.prev.map((x) => x.id).join() === [st.id, res.id].join(), 'inbox thread: 手が要る項目が複数あれば、要返事 → 確認依頼 → やること の先の列にまとめる');
+      assert(T4.focus.map((x) => x.kind).join() === 'review,todo' && T4.prev.map((x) => x.id).join() === [st.id, res.id].join() && T4.at === rv2.createdAt, 'inbox thread: 手が要る項目が複数あれば、どれも指示の行のカード');
       withdrawItem(dir, rv2.id);
       withdrawItem(dir, td3.id);
       const orphan = { ...loose, id: 'orphan', replyTo: 'no-such-message' };
       const T5 = buildThreads([...listItems(dir).items, orphan]);
-      assert(T5.byRoot.get(tm.id).items.length === 2 && T5.byRoot.get(tm.id).column === null && !T5.inThread.has('orphan') && T5.threads.every((t) => t.root.kind === 'message'), 'inbox thread: 取り下げた項目・元の指示が見つからない項目はスレッドに入れない');
+      assert(T5.byRoot.get(tm.id).items.length === 2 && T5.byRoot.get(tm.id).focus.length === 0 && T5.inThread.has(rv2.id) && !T5.inThread.has('orphan') && T5.threads.every((t) => t.root.kind === 'message'), 'inbox thread: 取り下げた項目はスレッドに数えず列にも出さない・元の指示が見つからない項目は列へ');
       withdrawItem(dir, loose.id);
 
       // いまどうなったか（threadLog・answerText・threadState）: 時系列・答え・番

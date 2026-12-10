@@ -3,7 +3,7 @@
 // 線の状態: 作業中＝流れる破線、質問＝橙の点滅、完了＝青の実線、放置＝赤、待機＝薄い灰、見張りなしの CoS へ＝灰の点線。あなた → CoS の線に、あなたの番の件数。
 // 作業セッションの詳細（記号・ID・題）は、その箱の右に同じ行で出す（workerDetail）。状態の文はホバーと読み上げに残す。幅が足りないときは箱の下に折り返す（style.css の @container lbmap）。
 // 凡例（箱の色・詳細の記号）は図の下に1か所だけ。色・大きさ・動きは style.css の「ステータス画面」「構成図」の変数とクラスで差し替える。
-// app.js の関数（h・ago・when・chiefTag・workerKind・workerTitle・workerStateText・staleDays・setFilter・state・repliesOf・activeThread）を使う。
+// app.js の関数（h・ago・when・chiefTag・workerKind・workerTitle・workerStateText・staleDays・setFilter・state・repliesOf・stateOf）を使う。
 'use strict';
 
 const KIND_STATUS_JA = { work: '作業中', wait: '質問・承認待ち', done: '完了（CoS の取り込み待ち）', stale: '完了のまま放置（取り込み待ち）', idle: '待機（ターン終了）' };
