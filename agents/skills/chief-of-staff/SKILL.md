@@ -90,7 +90,7 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
 ## 見張りと対応
 
 `cos watch` が終わったら、出力の出来事ごとに対応し、**最後に見張りを張り直す**。出来事を出さずに終わったとき（SIGTERM・exit 143 など、裏のシェルが止められた）も、`cos status` で取りこぼしが無いかを見てから張り直す。作業セッションが0本でも見張りは終わらず、出来事・振り返りの期限・時間切れまで待つ。
-時間切れは `--timeout` が無ければ自動で決まる: 起動したときに動いている作業セッションが0本なら 10800 秒、1本以上なら 3000 秒（何も起きない起床を減らす）。cos.json に `periodic` があり、どれの時間帯にも入っていないときに起動したら、次に時間帯に入る時刻までに縮める。
+時間切れは `--timeout` が無ければ自動で決まる: 起動したときに動いている作業セッションが0本なら 10800 秒、1本以上なら 3000 秒（何も起きない起床を減らす）。cos.json に `periodic` があれば、時間切れを次の `periodic` を出す時刻（+60 秒）より前に来ないように延ばす（夜に張った見張りは、時間切れで夜中に終わらず、翌朝の `periodic` で終わる）。次の `periodic` が既定より近ければ既定のまま（その時刻に `periodic` を出して終わる）。
 定期の確認（30 分ごとに Slack を見回る、など）は `--timeout` に頼らず、cos.json の `periodic` に書く。時間切れは別の出来事で見張りが起き続けると来ないので、見回りが遅れる。`periodic` なら見張りが1周ごとに時刻を見て `periodic` を出す。
 macOS では、動いている作業セッションがいるあいだ `cos watch` が `caffeinate` を抱えてスリープを止める（cos.json の `keepAwake`）。手で `caffeinate` を張らなくてよい。
 
@@ -268,7 +268,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 | `cos rename <ID> <名前>` | サイドバーの名前を付け直す |
 | `cos direct <ID> [--off]` | ユーザーがその作業セッションと直接やり取りしている印（`cos status` に「直接」）。印のあいだ `cos watch` はターンの終わりで起こさない（上の「見張りと対応」）。`--off` で外す・`cos close` で消える |
 | `cos send <ID> (<text> \| --file <file> \| --first) [--seen]` | 追加の指示を送る。`--first` は依頼書を（もう一度）渡す。相手が作業中なら画面の最後を出して止まる（報告書より先に進んでいることがある）。画面を見て、それでも送るなら `--seen`。エージェント名が herdr から外れていれば（`agent_not_found`）、台帳の会話のセッション ID・ペインでエージェントを探して `herdr agent rename` で付け直してから送り、直したことを1行出す |
-| `cos watch [--timeout 秒] [--interval 秒]` | 出来事（ターン終了・承認待ち・いなくなった・デプロイの終わり・受け箱の答え＝`answered`・ユーザーからの指示＝`message`・取り込み待ちの自動の片付け＝`auto-closed`）・定期の見回り（`periodic`）か振り返りの期限（`retro-due`）まで待って終わる。作業セッションが0本でも待つ。`--timeout` の既定は、動いている作業セッションが0本なら 10800・いれば 3000（`periodic` の時間帯の外で起動したら、次に時間帯に入る時刻までに縮める）。CoS ごとに1本だけ（`watch.lock`。生きている見張りがいれば pid を出して終了コード 1・何も渡さない）。エージェント名が herdr から外れた作業セッションは付け直す。デプロイは張り直さなくても、走っている見張りが次の問い合わせから拾う。macOS では動いている作業セッションがいるあいだ `caffeinate -i -w <watch の pid>` を抱えてスリープを止める（`keepAwake`） |
+| `cos watch [--timeout 秒] [--interval 秒]` | 出来事（ターン終了・承認待ち・いなくなった・デプロイの終わり・受け箱の答え＝`answered`・ユーザーからの指示＝`message`・取り込み待ちの自動の片付け＝`auto-closed`）・定期の見回り（`periodic`）か振り返りの期限（`retro-due`）まで待って終わる。作業セッションが0本でも待つ。`--timeout` の既定は、動いている作業セッションが0本なら 10800・いれば 3000（`periodic` があれば、次の `periodic` の時刻より前には時間切れにしない）。CoS ごとに1本だけ（`watch.lock`。生きている見張りがいれば pid を出して終了コード 1・何も渡さない）。エージェント名が herdr から外れた作業セッションは付け直す。デプロイは張り直さなくても、走っている見張りが次の問い合わせから拾う。macOS では動いている作業セッションがいるあいだ `caffeinate -i -w <watch の pid>` を抱えてスリープを止める（`keepAwake`） |
 | `cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...]` | push のあとに打つ。デプロイを見張りの台帳（`<git-common-dir>/cos/deploys.json`）に足してすぐ返る。`cos watch` が `deployPollSec` ごとに `gh run list --commit` でそのコミットの run を見て、全部終わったら `deploy-done`（成功）／`deploy-failed`（失敗した workflow と run の URL）、`deployMissingSec` 秒 run が無ければ `deploy-missing` を出し、台帳から消す。全部終わってももう1回同じ顔ぶれで終わっているのを見てから出す（`workflow_run` で続く workflow を待つ）。登録のときに1回 gh を呼んで、リポジトリ・workflow の名前の誤りをその場で知らせる |
 | `cos deploy-watch --cancel <ID>` | デプロイの見張りをやめる（ID は `cos status` に出る。例 `app@1a2b3c4`） |
 | `cos status [--all] [--json]` | 一覧（herdr の状態・報告書の状態・コミット数・マージ済みか・未コミット数・見張り中のデプロイ・受け箱のこの CoS の未対応と返事待ち・全 CoS の返事待ち（参考））。エージェント名が herdr から外れている作業セッションには「（名前なし・cos send で直る）」を添える（`--json` では `nameLost`）。報告書が「完了」になってから `staleDoneHours` 以上たっても台帳に残っている作業セッションには「← 取り込み待ち（完了から N 時間／N 日）」を添える（2日未満は時間。`--json` では `staleDone`＝経過のミリ秒）。「完了」になった時刻は、`cos watch` が記録したターンの終わり（events.jsonl）のうち最後まで「完了」が続いている最初のもの。記録が無ければ（見張りを張っていなかった・最後の記録が「完了」でない）報告書の更新時刻 |

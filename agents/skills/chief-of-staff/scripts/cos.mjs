@@ -752,13 +752,16 @@ export function periodicNextAt(p, st = {}, nowMs) {
   return periodicWindowFrom(p, t0);
 }
 
-// 時間帯の外で起動した見張りの自動の時間切れ（秒）を、次にどれかの periodic の時間帯に入る時刻までに縮める。
-// いまどれかの時間帯の中なら縮めない（その間は見張りの1周ごとに due を見るので）。
-export function periodicTimeoutSec(autoSec, periodic, nowMs) {
-  if (!periodic.length || periodic.some((p) => inPeriodicWindow(p, nowMs))) return autoSec;
-  const starts = periodic.map((p) => periodicWindowFrom(p, nowMs)).filter((x) => x !== null);
-  if (!starts.length) return autoSec;
-  return Math.max(1, Math.min(autoSec, Math.ceil((Math.min(...starts) - nowMs) / 1000)));
+// 見張りの自動の時間切れ（秒）を、次にどれかの periodic を出す時刻（periodicNextAt）より前に来ないように延ばす。
+// 夜のあいだに時間切れ（10800 秒）で見張りが終わり、張り直されないまま、朝の periodic が CoS の起きるまで出なかったため。
+// 見張りは1周ごとに periodic を見るので、次の periodic が既定より近ければ既定のままでよい（その時刻に periodic を出して終わる）。
+// 余裕（PERIODIC_TIMEOUT_MARGIN_SEC）は、periodic の時刻と時間切れが同じ周に重ならないため。
+// items は periodic.json の items（{ name: { lastDone, lastEmitted } }）。読めなければ {} を渡す（記録が無い＝時間帯の始まりで出す、として数える）。
+const PERIODIC_TIMEOUT_MARGIN_SEC = 60;
+export function periodicTimeoutSec(autoSec, periodic, nowMs, items = {}) {
+  const next = periodic.map((p) => periodicNextAt(p, items[p.name] ?? {}, nowMs)).filter((x) => x != null);
+  if (!next.length) return autoSec;
+  return Math.max(autoSec, Math.ceil((Math.min(...next) - nowMs) / 1000) + PERIODIC_TIMEOUT_MARGIN_SEC);
 }
 
 export function periodicRule(p) {
@@ -2152,10 +2155,11 @@ async function cmdWatch(argv) {
   for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) process.on(sig, () => process.exit(128 + n));
   // 時間切れ: --timeout が無ければ、動いている作業セッションが0本なら長く待つ（何も起きない起床を減らす）
   // direct（ユーザーが直接やり取り中）の作業セッションは数えない＝それだけなら夜のあいだも長く待つ
-  // periodic があり、どれの時間帯にも入っていないときに起動したら、自動の時間切れを次に時間帯に入る時刻までに縮める。
+  // periodic があれば、自動の時間切れを次の periodic の時刻より前に来ないように延ばす（periodicTimeoutSec）。
   const autoTimeout = opt.timeout == null || opt.timeout === true;
   const baseTimeoutSec = watchTimeoutSec(opt.timeout, Object.values(readLedger(ctx).workers).filter(countsForTimeout).length);
-  const timeoutMs = (autoTimeout ? periodicTimeoutSec(baseTimeoutSec, ctx.cfg.periodic, Date.now()) : baseTimeoutSec) * 1000;
+  const periodicItems = (() => { if (!ctx.cfg.periodic.length) return {}; try { return readPeriodic(ctx).items; } catch { return {}; } })();
+  const timeoutMs = (autoTimeout ? periodicTimeoutSec(baseTimeoutSec, ctx.cfg.periodic, Date.now(), periodicItems) : baseTimeoutSec) * 1000;
   const interval = ctx.cfg.retroIntervalDays;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'watch');
   // 期限の記録が無ければここで作る（期間の始まり＝台帳の最初の依頼）。
@@ -5297,11 +5301,13 @@ function selfTestPeriodic(assert) {
   d = periodicDue(p, { lastDone: iso(at(11, 19, 50)) }, at(14, 9, 1));
   assert(d.due && d.dueSince === at(14, 9), 'periodic: 週末をはさむと月曜の時間帯の始まりから');
   assert(periodicNextAt(p, { lastDone: iso(at(7, 19, 45)) }, at(7, 19, 50)) === at(8, 9) && periodicNextAt(p, { lastDone: iso(at(7, 10)) }, at(7, 10, 5)) === at(7, 10, 30), 'periodic: 次回（時間帯の外にかかれば翌日の始まり）');
-  // 時間帯の外で起動した見張りの時間切れ
-  assert(periodicTimeoutSec(10800, [p], at(7, 8)) === 3600 && periodicTimeoutSec(3000, [p], at(7, 8, 58, 30)) === 90, 'periodic: 朝の外なら時間帯に入る時刻までに縮める');
-  assert(periodicTimeoutSec(10800, [p], at(7, 10)) === 10800, 'periodic: 時間帯の中なら縮めない');
-  assert(periodicTimeoutSec(10800, [p], at(7, 21)) === 10800 && periodicTimeoutSec(3000, [p], at(12, 10)) === 3000, 'periodic: 次の時間帯が既定より先なら既定のまま（縮めるだけで延ばさない）');
-  assert(periodicTimeoutSec(10800, [], at(7, 8)) === 10800, 'periodic: periodic が無ければ今までどおり');
+  // 見張りの時間切れは、次の periodic の時刻（+60 秒）より前に来ない
+  assert(periodicTimeoutSec(10800, [p], at(7, 21)) === 12 * 3600 + 60, 'periodic: 夜（21:00）に張ったら、時間切れは翌朝 9:00 の periodic より後（10800 で夜中に終わらない）');
+  assert(periodicTimeoutSec(10800, [p], at(11, 21)) === (2 * 24 + 12) * 3600 + 60 && periodicTimeoutSec(3000, [p], at(12, 10)) === (24 + 23) * 3600 + 60, 'periodic: 金曜の夜・土曜は月曜 9:00 の periodic まで');
+  assert(periodicTimeoutSec(10800, [p], at(7, 19, 50), { [p.name]: { lastDone: iso(at(7, 19, 45)) } }) === (13 * 3600 + 10 * 60) + 60, 'periodic: 夕方に done した後も、翌朝の periodic まで');
+  assert(periodicTimeoutSec(10800, [p], at(7, 8)) === 10800 && periodicTimeoutSec(3000, [p], at(7, 8, 58, 30)) === 3000, 'periodic: 次の periodic が既定より近ければ既定のまま（見張りが1周ごとに periodic を出す）');
+  assert(periodicTimeoutSec(3000, [p], at(7, 10), { [p.name]: { lastDone: iso(at(7, 9, 50)) } }) === 3000, 'periodic: 時間帯の中で次が近ければ既定のまま');
+  assert(periodicTimeoutSec(10800, [], at(7, 21)) === 10800, 'periodic: periodic が無ければ今までどおり');
   assert(watchStep({ events: [], periodic: [{ event: 'periodic' }], retroNotify: true, timedOut: true }) === 'periodic' && watchStep({ events: [{ id: 'x' }], periodic: [{ event: 'periodic' }], retroNotify: false, timedOut: false }) === 'events', 'periodic: 作業セッションの出来事の次・振り返りと時間切れより先');
   assert(alertFor({ event: 'periodic', name: 'slack-check' }) === null, 'periodic: 音は鳴らさない');
   // 記録（periodic.json）: 出した時刻を覚えて二度出さない・done の後は everyMin まで出さない
