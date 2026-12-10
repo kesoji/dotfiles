@@ -228,7 +228,8 @@ function paintChiefMap(slot, chiefs, waitOf) {
 }
 
 // ───── ユーザー側: 今日のクリア数と連続日数 ─────
-// クリア＝答えた項目（要返事・確認依頼・やること。answer.at）と、済にした TODO の行（doneOn）。どちらも、すでにある時刻から数える。
+// クリア＝答えた項目（要返事・確認依頼・やること。answer.at）と、済にした TODO の行（doneOn）と、今朝のまとめで片付けた行（result.at。
+// 済・あとで・要らない。TODO の行も済にした行は TODO の側で数えるので、二重に数えない）。どれも、すでにある時刻から数える。
 function dayOf(iso) {
   const d = new Date(iso);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -240,25 +241,29 @@ function addDays(day, n) {
 }
 function clearsByDay(items, todos) {
   const by = new Map();
-  const bump = (day, k) => { if (!day) return; const v = by.get(day) || { answered: 0, todo: 0 }; v[k]++; by.set(day, v); };
+  const bump = (day, k) => { if (!day) return; const v = by.get(day) || { answered: 0, todo: 0, brief: 0 }; v[k]++; by.set(day, v); };
   for (const x of items) if (x.status === 'answered' && x.answer && x.answer.at) bump(dayOf(x.answer.at), 'answered');
+  for (const x of items) {
+    if (x.kind !== 'brief' || x.status === 'withdrawn' || !x.brief) continue;
+    for (const s of x.brief.sections || []) for (const l of s.lines || []) if (l.result && l.result.at && !l.result.todoDone) bump(dayOf(l.result.at), 'brief');
+  }
   for (const b of todos) for (const f of b.files) for (const t of f.todos) if (t.done && t.doneOn) bump(t.doneOn, 'todo');
   return by;
 }
 function playerStats(items, todos, today = dayOf(new Date().toISOString())) {
   const by = clearsByDay(items, todos);
-  const n = (d) => { const v = by.get(d); return v ? v.answered + v.todo : 0; };
+  const n = (d) => { const v = by.get(d); return v ? v.answered + v.todo + v.brief : 0; };
   let streak = 0;
   for (let d = n(today) ? today : addDays(today, -1); n(d); d = addDays(d, -1)) streak++;
   const week = Array.from({ length: 7 }, (_, i) => { const d = addDays(today, i - 6); return { day: d, n: n(d) }; });
-  const t = by.get(today) || { answered: 0, todo: 0 };
-  return { today: n(today), answered: t.answered, todo: t.todo, streak, week, best: Math.max(1, ...week.map((x) => x.n)) };
+  const t = by.get(today) || { answered: 0, todo: 0, brief: 0 };
+  return { today: n(today), answered: t.answered, todo: t.todo, brief: t.brief, streak, week, best: Math.max(1, ...week.map((x) => x.n)) };
 }
 let lastClears = null;
 // 図の根元の「あなた」。あなたの番（返事待ち）の合計・今日のクリア・連続日数・この7日
 function youNode(total) {
   const s = playerStats(state.items, state.todos);
-  const clear = h('span', { class: 'clear', title: `今日片付けた: 答えた項目 ${s.answered}・済にした TODO ${s.todo}` },
+  const clear = h('span', { class: 'clear', title: `今日片付けた: 答えた項目 ${s.answered}・済にした TODO ${s.todo}・今朝のまとめの行 ${s.brief}` },
     h('i', { class: 'star', 'aria-hidden': 'true' }), '今日のクリア ', h('b', { text: String(s.today) }));
   if (lastClears !== null && s.today > lastClears) { clear.classList.add('bump'); setTimeout(() => clear.classList.remove('bump'), 900); }
   lastClears = s.today;

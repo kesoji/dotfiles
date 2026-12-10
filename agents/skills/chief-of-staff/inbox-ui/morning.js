@@ -1,0 +1,225 @@
+// 画面の一番上の「おはよう」のカード（#sec-morning）。1枚のカードが、その日のうちに4つの姿に変わる:
+//   1. おはよう       今日の「今朝のまとめ」がまだ無く、「おはよう」も送っていない。押すと決まった CoS に「おはよう」の指示（intent: morning）を送る
+//   2. まとめています… 今日「おはよう」を送り、CoS がまだまとめ（kind: brief）を返していない
+//   3. 今朝のまとめ   3つの段（今日やること・読んでおくとよいこと・返事が来た／まだ来ない）。各段は5件まで出し、残りは「ほか n 件」に畳む。
+//                    行ごとに ✓ 済・⏰ あとで・✕ 要らない（POST /api/items/:id/lines/:lineId）。押した行は薄くなって段の下へ沈む
+//   4. 終わり         全部の行を片付けたら「今朝の分は終わり ✓」の1行に縮む（押すと中身）
+// 宛先の CoS は、前に選んだもの（localStorage）→ cos-hub → CoS が1つならそれ。カードの下の「宛先」で変えられる。
+// 片付けた行は、構成図の「あなた」の今日のクリアと連続日数に数える（game.js の clearsByDay）。
+// app.js の関数（h・state・api・refresh・showError・chiefTag・inline・ago・load・save）と game.js の dayOf を使う。
+'use strict';
+
+const MORNING_DEFAULT = 'cos-hub'; // 既定の宛先（カードの「宛先」で変えると localStorage に覚える）
+const MORNING_TO_KEY = 'cos-inbox-morning-to';
+const MORNING_SKIP_KEY = 'cos-inbox-morning-skip'; // 「今日は出さない」を押した日
+const BRIEF_SHOW = 5; // 段ごとに出す行の数。これより多ければ (BRIEF_SHOW - 1) 件を出して残りを「ほか n 件」に畳む
+const BRIEF_LATE_DAYS = 3; // 返事待ちがこの日数を過ぎたら、名前の横に赤い点
+const BRIEF_ACTS = [
+  { choice: 'done', icon: '✓', label: '済', title: '済にする（TODO の行に紐づいていれば、その行も済にする）' },
+  { choice: 'later', icon: '⏰', label: 'あとで', title: 'あとで（明日の朝のまとめにもう一度出す）' },
+  { choice: 'drop', icon: '✕', label: '要らない', title: '要らない（TODO の行に紐づいていれば、補足「要らない」で済にする）' },
+];
+const BRIEF_RESULT = { done: '✓ 済', later: '⏰ あとで', drop: '✕ 要らない' };
+const morningUi = { sending: false, openMore: new Set(), doneOpen: false, sig: '' };
+
+function morningToday() { return dayOf(new Date().toISOString()); }
+function weekdayJa(day) { return new Intl.DateTimeFormat('ja-JP', { weekday: 'short' }).format(new Date(`${day}T12:00:00`)); }
+function mdJa(day) { return `${Number(day.slice(5, 7))}/${Number(day.slice(8, 10))}(${weekdayJa(day)})`; }
+
+// 宛先の CoS（GET /api/chiefs の1件）。決まらなければ null（カードで選んでもらう）
+function morningTarget() {
+  const saved = load(MORNING_TO_KEY);
+  return state.chiefs.find((c) => c.name === saved) || state.chiefs.find((c) => c.name === MORNING_DEFAULT) || (state.chiefs.length === 1 ? state.chiefs[0] : null);
+}
+
+// 今日のまとめ（新しいもの）と、まだまとめが返っていない今日の「おはよう」
+function morningNow(today = morningToday()) {
+  const items = state.items;
+  const brief = items.filter((x) => x.kind === 'brief' && x.status !== 'withdrawn' && x.brief && (x.brief.day || dayOf(x.createdAt)) === today)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0] || null;
+  const asked = items.filter((m) => m.kind === 'message' && m.intent === 'morning' && m.status !== 'withdrawn' && dayOf(m.createdAt) === today
+    && !items.some((x) => x.kind === 'brief' && x.replyTo === m.id && x.status !== 'withdrawn'))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0] || null;
+  return { brief, asked };
+}
+
+async function sayMorning(target) {
+  if (morningUi.sending || !target) return;
+  morningUi.sending = true;
+  paintMorning();
+  try {
+    await api('POST', '/api/messages', { to: target.dir, text: 'おはよう', intent: 'morning' });
+  } catch (e) {
+    showError(e.message);
+  } finally {
+    morningUi.sending = false;
+    await refresh();
+  }
+}
+
+async function briefAct(item, line, choice) {
+  const key = `${item.id}/${line.id}`;
+  if (state.busy.has(key)) return;
+  state.busy.add(key);
+  paintMorning(true);
+  try {
+    const j = await api('POST', `/api/items/${encodeURIComponent(item.id)}/lines/${encodeURIComponent(line.id)}`, { choice });
+    const r = (j.brief?.sections || []).flatMap((s) => s.lines).find((l) => l.id === line.id)?.result;
+    if (r && r.todoError) showError(`片付けましたが、TODO の行は書き換えられませんでした: ${r.todoError}`);
+  } catch (e) {
+    showError(e.message);
+  } finally {
+    state.busy.delete(key);
+    await refresh();
+  }
+}
+
+// 返事待ちの日数（waitSince があればそこから数える。無ければ CoS が書いた waitDays）
+function lineWaitDays(l) {
+  if (l.waitSince) return Math.max(0, Math.floor((Date.now() - Date.parse(l.waitSince)) / 86400000));
+  return typeof l.waitDays === 'number' ? l.waitDays : null;
+}
+
+function briefLineEl(item, l) {
+  const r = l.result;
+  const busy = state.busy.has(`${item.id}/${l.id}`);
+  const days = lineWaitDays(l);
+  const late = days !== null && days > BRIEF_LATE_DAYS;
+  const person = l.person ? h('span', { class: 'bl-person' + (late ? ' late' : ''), title: late ? `${BRIEF_LATE_DAYS}日を過ぎて返事を待っている` : '' },
+    late ? h('i', { class: 'late-dot', 'aria-label': `${BRIEF_LATE_DAYS}日を過ぎている` }) : null, l.person, days !== null ? h('small', { text: days ? ` ${days}日` : ' 今日' }) : null) : null;
+  const links = [
+    l.slack ? h('a', { class: 'bl-link', href: l.slack, target: '_blank', rel: 'noopener', text: 'Slack で開く' }) : null,
+    l.draft ? h('a', { class: 'bl-link draft', href: l.draft, target: '_blank', rel: 'noopener', text: '下書きを開く' }) : null,
+    l.from ? h('span', { class: 'bl-carried', title: `前のまとめ（${l.from.split('/')[0]}）で「あとで」にした行`, text: '前回のあとで' }) : null,
+    l.todo ? h('span', { class: 'bl-todo', title: `TODO の行「${l.todo.title || l.todo.id}」に紐づいている（済・要らないで、その行も済になる）`, text: '☑ TODO' }) : null,
+  ].filter(Boolean);
+  const draft = l.draftText ? h('details', { class: 'bl-draft' },
+    h('summary', { text: '下書きの文を見る' }),
+    h('p', { class: 'bl-draft-text', text: l.draftText }),
+    h('button', { class: 'btn small', type: 'button', text: 'コピー', onclick: (e) => { navigator.clipboard?.writeText(l.draftText).then(() => { e.target.textContent = 'コピーしました'; }, () => showError('コピーできませんでした')); } })) : null;
+  const acts = r
+    ? h('div', { class: 'bl-acts is-resolved' },
+      h('span', { class: 'bl-res', 'data-choice': r.choice, text: BRIEF_RESULT[r.choice] || r.choice, title: r.todoDone ? 'TODO の行も済にした' : '' }),
+      l.carriedTo ? null : h('button', { class: 'bl-undo', type: 'button', text: '戻す', disabled: busy, title: '片付けを取り消す', onclick: () => briefAct(item, l, 'undo') }))
+    : h('div', { class: 'bl-acts', role: 'group', 'aria-label': '片付ける' }, BRIEF_ACTS.map((a) => h('button', {
+      class: `bl-act act-${a.choice}`, type: 'button', title: a.title, 'aria-label': `${a.label}: ${l.text}`, disabled: busy, onclick: () => briefAct(item, l, a.choice),
+    }, h('span', { class: 'bl-icon', 'aria-hidden': 'true', text: a.icon }), h('span', { class: 'bl-alabel', text: a.label }))));
+  return h('li', { class: 'bl', 'data-result': r ? r.choice : '', 'aria-busy': busy ? 'true' : null },
+    h('div', { class: 'bl-main' },
+      h('p', { class: 'bl-text' }, person, h('span', {}, inline(l.text, null))),
+      l.note ? h('p', { class: 'bl-note' }, inline(l.note, null)) : null,
+      links.length ? h('p', { class: 'bl-links' }, links) : null,
+      draft),
+    acts);
+}
+
+// 1つの段。片付けていない行を先に（CoS の書いた順）、片付けた行を後に（片付けた順）。BRIEF_SHOW を超えたら残りを畳む
+function briefSection(item, s) {
+  const open = s.lines.filter((l) => !l.result);
+  const done = s.lines.filter((l) => l.result).sort((a, b) => String(a.result.at).localeCompare(String(b.result.at)));
+  const all = [...open, ...done];
+  const shown = all.length > BRIEF_SHOW ? all.slice(0, BRIEF_SHOW - 1) : all;
+  const rest = all.slice(shown.length);
+  const key = `${item.id}/${s.key}`;
+  const more = rest.length ? h('details', { class: 'bs-more', open: morningUi.openMore.has(key) },
+    h('summary', { text: `ほか ${rest.length} 件${rest.every((l) => l.result) ? '（片付け済み）' : ''}` }),
+    h('ul', { class: 'bl-list' }, rest.map((l) => briefLineEl(item, l)))) : null;
+  if (more) more.addEventListener('toggle', () => { if (more.open) morningUi.openMore.add(key); else morningUi.openMore.delete(key); });
+  return h('section', { class: 'bs', 'data-key': s.key },
+    h('h3', { class: 'bs-title' }, s.title, h('span', { class: 'bs-n', text: s.lines.length ? `${s.lines.length - open.length}/${s.lines.length}` : '' })),
+    all.length ? h('ul', { class: 'bl-list' }, shown.map((l) => briefLineEl(item, l))) : h('p', { class: 'bs-none', text: 'なし' }),
+    more);
+}
+
+function briefCounts(item) {
+  const lines = (item.brief.sections || []).flatMap((s) => s.lines);
+  const by = { done: 0, later: 0, drop: 0 };
+  for (const l of lines) if (l.result) by[l.result.choice] = (by[l.result.choice] || 0) + 1;
+  return { total: lines.length, done: lines.filter((l) => l.result).length, by };
+}
+
+function briefHead(item, c, today) {
+  const day = item.brief.day || today;
+  return [
+    h('h2', { class: 'mc-title' }, '今朝のまとめ ', h('small', { text: mdJa(day) }),
+      item.brief.weekend ? h('span', { class: 'mc-weekend', title: '月曜の朝は、金曜の夜からのぶん', text: '週末のぶん' }) : null,
+      h('span', { class: 'mc-from' }, chiefTag(item.chief.name), h('small', { text: ` ${ago(item.createdAt)}` }))),
+    c.total ? h('div', { class: 'mc-prog', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(c.total), 'aria-valuenow': String(c.done), 'aria-label': '片付けた行' },
+      h('span', { class: 'mc-prog-text' }, `${c.total}件中 `, h('b', { text: `${c.done}件` }), ' 片付け'),
+      h('span', { class: 'mc-bar' }, h('i', { style: `width:${Math.round((c.done / c.total) * 100)}%` }))) : null,
+  ];
+}
+
+function briefCard(item, today) {
+  const c = briefCounts(item);
+  const body = [
+    item.brief.summary ? h('p', { class: 'mc-summary' }, inline(item.brief.summary, null)) : null,
+    h('div', { class: 'bs-grid' }, item.brief.sections.map((s) => briefSection(item, s))),
+  ];
+  if (c.done < c.total) return h('div', { class: 'mc mc-brief' }, h('header', { class: 'mc-head' }, ...briefHead(item, c, today)), ...body);
+  // 全部片付けた: 1行に縮める（押すと中身・戻すもできる）
+  const sum = [c.by.done ? `済 ${c.by.done}` : null, c.by.later ? `あとで ${c.by.later}` : null, c.by.drop ? `要らない ${c.by.drop}` : null].filter(Boolean).join('・');
+  const d = h('details', { class: 'mc mc-done', open: morningUi.doneOpen },
+    h('summary', {}, h('span', { class: 'mc-check', 'aria-hidden': 'true', text: '✓' }), h('b', { text: '今朝の分は終わり' }),
+      h('small', { text: c.total ? ` ${mdJa(item.brief.day || today)}・${c.total}件（${sum}）` : ` ${mdJa(item.brief.day || today)}・今朝は出すものがありませんでした` })),
+    h('div', { class: 'mc-done-body' }, ...body));
+  d.addEventListener('toggle', () => { morningUi.doneOpen = d.open; });
+  return d;
+}
+
+function helloCard(target, today) {
+  const hour = new Date().getHours();
+  const early = hour < 9;
+  const monday = new Date(`${today}T12:00:00`).getDay() === 1;
+  const sel = h('select', { class: 'mc-to', 'aria-label': '「おはよう」を送る CoS', onchange: () => { save(MORNING_TO_KEY, sel.value); paintMorning(true); } },
+    target ? null : h('option', { value: '', text: '宛先を選ぶ…' }),
+    state.chiefs.map((c) => h('option', { value: c.name, text: c.name, selected: target && c.name === target.name })));
+  const sleeping = target && !(target.watch && target.watch.alive);
+  return h('div', { class: 'mc mc-hello' },
+    h('div', { class: 'mc-sun', 'aria-hidden': 'true' }),
+    h('div', { class: 'mc-text' },
+      h('h2', { class: 'mc-title', text: early ? 'おはようございます' : '今朝のまとめが、まだです' }),
+      h('p', { class: 'mc-sub', text: `${monday ? '金曜の夜から（週末のぶん）' : '昨晩から'}の Slack を ${target ? target.name : 'CoS'} が見て、今日やること・読んでおくとよいこと・返事の様子を1枚にまとめます。` }),
+      sleeping ? h('p', { class: 'mc-warn', text: `${target.name} は見張り（cos watch）を張っていません。次に見張りを張ったときに届きます。` }) : null),
+    h('button', { class: 'btn primary mc-go', type: 'button', disabled: !target || morningUi.sending, onclick: () => sayMorning(target), text: morningUi.sending ? '送っています…' : early ? 'おはよう' : '今朝のまとめを頼む' }),
+    h('p', { class: 'mc-foot' }, '宛先 ', sel, ' ・ ',
+      h('button', { class: 'mc-skip', type: 'button', text: '今日は出さない', title: 'このカードを今日は隠す（明日の朝にまた出る）', onclick: () => { save(MORNING_SKIP_KEY, today); paintMorning(true); } })));
+}
+
+function waitCard(m) {
+  const target = state.chiefs.find((c) => c.dir === m.chief.dir) || null;
+  const sleeping = target && !(target.watch && target.watch.alive);
+  const text = m.status === 'open' ? `${m.chief.name} はまだ読んでいません（${ago(m.createdAt) === 'たった今' ? 'いま送った' : `${ago(m.createdAt)}に送った`}）` : `${m.chief.name} が読みました。Slack を見ています（${ago(m.readAt || m.createdAt)}に読んだ）`;
+  return h('div', { class: 'mc mc-wait', 'aria-live': 'polite' },
+    h('span', { class: 'mc-spin', 'aria-hidden': 'true' }),
+    h('div', { class: 'mc-text' },
+      h('h2', { class: 'mc-title', text: 'まとめています…' }),
+      h('p', { class: 'mc-sub', text }),
+      sleeping && m.status === 'open' ? h('p', { class: 'mc-warn', text: `${m.chief.name} は見張り（cos watch）を張っていません。次に見張りを張ったときに届きます。` }) : null));
+}
+
+// 描く。force でなければ、中身が変わったときだけ作り直す（畳みの開閉・フォーカスを保つ）
+function paintMorning(force = false) {
+  const el = document.getElementById('sec-morning');
+  if (!el) return;
+  const today = morningToday();
+  const { brief, asked } = morningNow(today);
+  const target = morningTarget();
+  const skipped = load(MORNING_SKIP_KEY) === today && !brief && !asked;
+  const hide = Boolean(state.kind) || skipped || (!state.chiefs.length && !brief);
+  const minute = Math.floor(Date.now() / 60000);
+  const sig = JSON.stringify([hide, today, brief && [brief.id, brief.status, brief.brief], asked && [asked.id, asked.status], target && [target.name, target.watch && target.watch.alive], state.chiefs.map((c) => c.name), morningUi.sending, [...state.busy].filter((k) => k.includes('/')), new Date().getHours() < 9, minute]);
+  if (!force && sig === morningUi.sig) return;
+  morningUi.sig = sig;
+  el.hidden = hide;
+  if (hide) { el.replaceChildren(); return; }
+  const card = brief ? briefCard(brief, today) : asked ? waitCard(asked) : helloCard(target, today);
+  // 作り直しで、押したボタンのフォーカスを失わないように（同じ行の同じボタンへ戻す）
+  const a = document.activeElement;
+  const focusKey = a && el.contains(a) ? a.getAttribute('aria-label') || a.textContent : null;
+  el.replaceChildren(card);
+  if (focusKey) {
+    const back = [...el.querySelectorAll('button, select, a')].find((b) => (b.getAttribute('aria-label') || b.textContent) === focusKey);
+    if (back) back.focus({ preventScroll: true });
+  }
+}

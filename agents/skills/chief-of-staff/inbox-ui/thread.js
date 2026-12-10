@@ -70,7 +70,7 @@ function answerText(x) {
 
 // スレッドのいまの番。{ turn, why, item, at }
 //   turn 'you'  未対応の要返事・確認依頼・やることがある（item はいちばん古いもの）
-//        'done' 最後の出来事が締めの報告（closes の付いた tell）。item はその tell
+//        'done' 最後の出来事が締めの報告（closes の付いた tell）か今朝のまとめ（brief）。item はその項目
 //        'cos'  それ以外。why 'followup'＝最後がユーザーの続きの指示（at はその時刻。取り下げでなければ、完了していたスレッドもここに戻る）・'answer'＝最後がユーザーの答え（at はその時刻）・'tell'＝最後が締めでない読むだけ・'none'＝続きがまだ無い
 //        'quiet' 最後が締めでない読むだけで、それが nowMs から QUIET_MS（24 時間）より前（why 'old-tell'）。
 //               締めの印ができる前の古いスレッドに「CoS の番」を出し続けないため、番は出さない。最後がユーザーの答えなら古くても 'cos' のまま。
@@ -91,6 +91,7 @@ function threadState(root, items, nowMs) {
   if (last.who === 'you' && last.item.kind === 'message') return { turn: 'cos', why: 'followup', item: last.item, at: last.at };
   if (last.who === 'you') return { turn: 'cos', why: 'answer', item: last.item, at: last.at };
   if (last.item.kind === 'tell' && last.item.closes) return { turn: 'done', why: 'closes', item: last.item, at: last.at };
+  if (last.item.kind === 'brief') return { turn: 'done', why: 'brief', item: last.item, at: last.at }; // 「おはよう」に今朝のまとめが返った（片付けは一番上のカードでする）
   if (nowMs != null && nowMs - Date.parse(last.at) > QUIET_MS) return { turn: 'quiet', why: 'old-tell', item: last.item, at: last.at };
   return { turn: 'cos', why: 'tell', item: last.item, at: last.at };
 }

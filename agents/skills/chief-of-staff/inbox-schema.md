@@ -35,7 +35,7 @@ CoS の受け箱の項目の形は、このファイルだけに書く。形を�
 | --- | --- |
 | `v` | 形の版。今は `1`。読めない版のファイルは一覧から外し、件数だけ知らせる（上げ方は下の「`v` の扱い」） |
 | `id` | `<ローカルの年月日>-<時分>-<CoS の短い名前>-<乱数3桁>`。ファイル名と URL にそのまま使う（英数字・`-`・`_`） |
-| `kind` | `ask`（要返事）／`review`（確認依頼）／`todo`（やること＝ユーザーが手を動かす作業）／`tell`（読むだけ）＝CoS → ユーザー。`message`（指示）＝ユーザー → CoS |
+| `kind` | `ask`（要返事）／`review`（確認依頼）／`todo`（やること＝ユーザーが手を動かす作業）／`tell`（読むだけ）／`brief`（今朝のまとめ）＝CoS → ユーザー。`message`（指示）＝ユーザー → CoS |
 | `chief` | 出した CoS（`message` では宛先の CoS）。`name` は画面に出す名前（cos.json の `chiefName`、無ければリポジトリの名前）。`dir` は cos.json のあるディレクトリで、`cos watch` が自分の項目かどうかを見る鍵。`session` は出したセッション（無ければ `null`） |
 | `worker` | 関係する作業セッションの ID（無ければ `null`） |
 | `title`・`body` | 題と本文（本文は Markdown） |
@@ -104,6 +104,61 @@ CoS の受け箱の項目の形は、このファイルだけに書く。形を�
   - CoS は今までどおり、ack したあと `--reply-to` で返す。`--reply-to` には続きの指示の id でも頭の id でもよく、どちらも頭に寄る（`replyTarget`）。続きの指示に `--reply-to` で返すと、その続きの指示も既読になる。
   - 続きの指示は「`--reply-to` の付け忘れ」の注意の元にも、`cos status` の「ユーザーが答えたまま続きが出ていない」には頭として数えない（頭だけを数える。続きの指示が読まれないまま30分たてば、その頭が出る）。
   - 足しただけなので `v` は 1 のまま。
+
+- **朝のまとめの依頼（`intent`・任意）**: 画面の「おはよう」ボタンから送った指示は `"intent": "morning"`（本文は「おはよう」）を持つ。`POST /api/messages` の `intent` に書けるのは `morning` だけ（ほかは 400）。`cos watch` の `message` の出来事にも `intent` が付き、案内に「朝のまとめの依頼: … cos brief --reply-to <id> --file <JSON> で返す」が足される（月曜は「範囲は金曜の夜から」も）。足しただけなので `v` は 1 のまま。
+
+### 今朝のまとめ（kind: "brief"）
+
+CoS が `cos brief --file <JSON>` で出す、朝のまとめ。画面は一番上の「おはよう」のカードに出し、ほかの列には出さない。
+
+```json
+{
+  "v": 1, "id": "20261211-0812-hub-1a2", "kind": "brief",
+  "chief": { "name": "cos-hub", "dir": "/path/to/cos-hub", "session": null },
+  "worker": null, "title": "今朝のまとめ 12/11(金)",
+  "body": "### 今日やること\n- 請求書を出す [Slack](https://…)\n…",
+  "options": null, "recommend": null, "freeText": null, "links": [],
+  "createdAt": "2026-12-10T23:12:00.000Z", "status": "open", "answer": null, "supersedes": null,
+  "replyTo": "20261211-0805-hub-c33",
+  "brief": {
+    "day": "2026-12-11", "since": "2026-12-10T18:00:00+09:00", "weekend": false, "summary": "夜のあいだは静か",
+    "sections": [
+      { "key": "todo", "title": "今日やること", "lines": [
+        { "id": "todo-1", "text": "請求書を出す", "slack": "https://…/p1", "todo": { "file": "/path/to/cos-hub/TODO.md", "id": "cc1d6ee3", "title": "請求書を出す" },
+          "result": { "choice": "done", "at": "2026-12-11T00:01:00.000Z", "todoDone": true } } ] },
+      { "key": "read", "title": "読んでおくとよいこと", "lines": [
+        { "id": "read-1", "text": "障害の振り返り", "slack": "https://…/p2", "result": { "choice": "later", "at": "…" }, "carriedTo": "20261212-0810-hub-9f0" } ] },
+      { "key": "reply", "title": "返事が来た／まだ来ない", "lines": [
+        { "id": "reply-1", "text": "見積もりの返事がまだ", "person": "山田さん", "waitDays": 4, "slack": "https://…/p3", "draft": "https://…/p3", "draftText": "お世話になっております…" } ] }
+    ]
+  }
+}
+```
+
+- 段は `todo`（今日やること）・`read`（読んでおくとよいこと）・`reply`（返事が来た／まだ来ない）の3つで、いつもこの順にある（行が無い段は `lines: []`）。行の `id` はサーバーが `<段>-<n>` で付ける。
+- `cos brief` の JSON は `{ "todo": [...], "read": [...], "reply": [...], "since"?, "weekend"?, "summary"?, "carry"? }`（段は `"sections": { … }` の中に書いてもよい）。知らない欄は 400。行は文字だけでもよい（`text` になる）。
+- 行の欄:
+
+| 欄 | 中身 |
+| --- | --- |
+| `text` | 1行の要点（必須） |
+| `note` | 補足 |
+| `slack` | スレッドの permalink（`http:`・`https:`・`slack:`）。画面の「Slack で開く」 |
+| `draft` | 下書きを開く URL。JSON に `true` と書けば `slack` と同じ URL（Slack のスレッドに下書きがある）。`slack` が無いのに `true` は 400 |
+| `draftText` | 下書きの文（画面で見てコピーできる） |
+| `person`・`waitDays`・`waitSince` | 返事の相手・待っている日数・送った時刻（ISO）。画面は `waitSince` があればそこから日数を数え、3日を過ぎたら名前の横に赤い点 |
+| `todo` | TODO ファイルの行（`{ file, id, title }`）。JSON には行の id（`cos todo-file list` の id）か `{ file, id }` を書き、`cos brief` がその CoS の `todoFiles` から探して入れる（無ければ 400） |
+| `from` | 前のまとめで「あとで」にした行（`<まとめの id>/<行の id>`）。`cos brief carry` が出す。出すと元の行に `carriedTo`（このまとめの id）が付く。この CoS のまとめの行でなければ 400 |
+| `result` | 片付けた結果（画面が付ける）。`{ choice: "done" \| "later" \| "drop", at, todoDone?, todoError? }`。`todoDone` は TODO の行も済にしたか、`todoError` は TODO を書き換えられなかった理由 |
+| `carriedTo` | 次のまとめに持ち越した（その id）。持ち越した行は戻せない |
+
+- `day` は作った日（ローカル）。画面はこの日が今日のまとめを「今朝のまとめ」として出す。`weekend` は書かなければ月曜に作ったとき `true`（画面の見出しに「週末のぶん」）。`body` は段と行から作った Markdown（`cos inbox show`・前の版の画面のため）。
+- `status` は `open`（片付けていない行がある）→ `read`（全部の行に `result` が付いた。`readAt`）。戻す（`undo`）と `open` に戻る。行が1つも無いまとめは `read` で出る。`answered` にはならないので `cos watch` の `answered` は起きない（行の片付けで CoS を起こさない）。`counts`・返事待ちにも数えない。
+- 行の片付けは `POST /api/items/:id/lines/:lineId` `{ "choice": "done" | "later" | "drop" | "undo" }`。`todo` のある行は、`done` で TODO の行を済に、`drop` で一言「要らない」付きで済にする（`later` は触らない）。`undo` は、その片付けで済にした TODO の行（`todoDone`）を未完了に戻す。もう片付けた行に片付けは 409、無い行は 404、まとめでない項目は 400。
+- `replyTo` は「おはよう」の指示（`cos brief --reply-to`。書かなければ、今日のこの CoS 宛ての `intent: "morning"` の指示でまだまとめが返っていないもの）。スレッドの番（`threadState`）は、最後の出来事がまとめなら `done`（`why: "brief"`）。
+- 今日のクリア（構成図の「あなた」）には、片付けた行を `result.at` の日に数える（`todoDone` の行は TODO の側の `doneOn` で数えるので数えない）。
+- `cos brief carry [--json]` は、この CoS のまとめ（取り下げを除く）で `result.choice` が `later` で `carriedTo` の無い行を古い順に、`{ section, …行の欄, from, laterAt, briefDay }` で出す。次のまとめの JSON の `carry` に入れると、各行が `section` の段の後ろに入る。
+- `kind: "brief"` は足しただけなので `v` は 1 のまま。前の版の画面は、まとめを「済んだもの」の1行（本文は Markdown）に出す。前の版のサーバーは行の片付けの API を持たない（404）。**スキルを更新したら `cos inbox service install` を打ち直す。**
 
 ### スレッド（1つの指示から続く項目）
 
@@ -218,9 +273,10 @@ CoS の受け箱の項目の形は、このファイルだけに書く。形を�
 | `GET /api/items/:id/links/:n` | `links[n]` が手元のファイル（`file:`）のとき、その中身を返す。項目に書かれたファイルしか読めない。`.html`／`.htm` は `text/html` で、`Content-Security-Policy: sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox` を付けて返す（下の「手元のファイルのリンク」）。ほかは `text/plain` |
 | `POST /api/items/:id/answer` | 本文 `{ "choice": …, "text": … }`。返事を付けて、項目を返す。`choice` は ask なら選択肢の `key`、review なら `approve`／`reject`、todo なら `done`／`cannot` |
 | `POST /api/items/:id/read` | `tell` を既読にして、項目を返す（もう既読なら何も変えない） |
+| `POST /api/items/:id/lines/:lineId` | 今朝のまとめ（`brief`）の行を片付ける。本文 `{ "choice": "done" \| "later" \| "drop" \| "undo" }`。項目を返す（上の「今朝のまとめ」） |
 | `GET /api/chiefs` | `{ v, now, chiefs: [{ name, dir, seenAt, watch: { alive, since, lastAt }, unread, workers: [...], retro, error }] }`。記録されている CoS（名前順）と今の状況。`watch.alive` は見張りが動いているか、`since` は動いている見張りの開始、`lastAt` は最後に見張りが動いていた時刻。`unread` はその CoS 宛ての未読の指示の件数。`workers` は閉じていない作業セッション `{ id, label, title, state, status, statusAt, report, reportUpdated, createdAt, replyTo, staleDone?, question? }`（`replyTo` はその作業セッションを立てた元の指示の id（無ければ `null`。画面が送った指示の段に「作業中」を出す）、`state` は台帳の状態、`status` は見張りが最後に見た herdr の状態＝`working`／`idle`／`done`／`blocked`／`gone`、`report` は報告書の「状態」、`staleDone` は取り込み待ちの経過ミリ秒、`question` は `report` が「質問」のときだけ、報告書の「## 質問」か「## 聞きたいこと」の節（無ければ頭の数行・2000 字まで。無ければ `null`））。`retro` は `{ dueAt, due, intervalDays }`。その CoS の台帳が読めないときは `error` に理由（ほかの CoS は出す） |
 | `GET /api/items/:id/images/:n` | 指示に貼った画像 `images[n]` を、その種類（`image/png` など）で返す。`<受け箱>/files/` の中のファイルだけ |
-| `POST /api/messages` | 本文 `{ "to": CoS の dir, "text": 指示, "worker"?: 作業セッションの ID, "replyTo"?: スレッドの中の項目の id, "images"?: [{ "name", "data" }], "todoLine"?: { "file", "id" } }`。`images` の `data` は base64（`data:` URL でもよい）。種類・枚数・大きさが外れたら 400（項目は作らない）。この呼び出しだけ本文の上限が広い（約 68MB。ほかは 1MB。超えたら 413）。`todoLine` はその CoS の `todoFiles` の行だけ（違えば 400）。`to` は `GET /api/chiefs` の `dir`。指示（`kind: "message"`）を作って、項目を返す。`worker` を付けると、その作業セッションの質問への答え（画面の「作業セッションの質問」のカードから送ったもの）として、項目の `worker` に入り、本文の先頭に「作業セッション <ID> の質問への答え: 」が付く。`replyTo` を付けると元の指示への続きの指示になる（上の「スレッドへの返事」。`to` は元の指示と同じ CoS）。宛先が記録に無い・空・長すぎる（4000 字超）・`worker` が ID の形でないは 400 |
+| `POST /api/messages` | 本文 `{ "to": CoS の dir, "text": 指示, "worker"?: 作業セッションの ID, "replyTo"?: スレッドの中の項目の id, "images"?: [{ "name", "data" }], "todoLine"?: { "file", "id" } }`。`images` の `data` は base64（`data:` URL でもよい）。種類・枚数・大きさが外れたら 400（項目は作らない）。この呼び出しだけ本文の上限が広い（約 68MB。ほかは 1MB。超えたら 413）。`todoLine` はその CoS の `todoFiles` の行だけ（違えば 400）。`to` は `GET /api/chiefs` の `dir`。指示（`kind: "message"`）を作って、項目を返す。`worker` を付けると、その作業セッションの質問への答え（画面の「作業セッションの質問」のカードから送ったもの）として、項目の `worker` に入り、本文の先頭に「作業セッション <ID> の質問への答え: 」が付く。`replyTo` を付けると元の指示への続きの指示になる（上の「スレッドへの返事」。`to` は元の指示と同じ CoS）。`intent: "morning"` は朝のまとめの依頼（「おはよう」ボタン）。宛先が記録に無い・空・長すぎる（4000 字超）・`worker` が ID の形でないは 400 |
 | `GET /api/todos` | `{ v, now, today, chiefs: [{ name, dir, files: [{ path, label, error, todos: [...] }] }] }`。TODO ファイルを持つ CoS だけ（記録されている CoS の `dir` の `.claude/cos.json` の `todoFiles`）。`today` はサーバーのローカルの今日。`label` は CoS のディレクトリからの相対パス。読めないファイルは `error` に理由が入り `todos` は空。行は `{ id, n, done, state, due, dueKind, dueText, title, note, doneOn, doneNote, items }`。`state` は `overdue`（締切を過ぎた）・`today`（締切が今日）・`startable`（着手日が来た）・`future`・`noted`（起きた日だけ）・`anytime`・`unreadable`（読めない行。`title` は行の中身そのまま）・`done`。`due` は `YYYY-MM-DD`（無ければ `null`）、`dueText` は書かれている期日の文字（太字に「期日: やること」の区切りが無い行は、頭の日付・時刻・曜日・以降・まで・〜 などの部分だけ。残りの語が `title`、残りが無ければ補足の頭が `title`。何も無ければ `title` は太字ぜんぶで、画面は `dueText` と同じ `title` を出さない）、`items` はその行から出た未対応の受け箱の項目の id、`talks` はその行で話した指示の id。`addedAt`・`addedBy` は行を足した時刻（`git`＝git blame でその行を最後に書き換えたコミットの時刻。コミットしていない行・git の外は `seen`＝受け箱のサーバーが初めて見た時刻で、`<受け箱>/.todo-seen.json` に行の id ごとに覚える）。`slack` は補足と題の中の Slack の permalink（`[{ url, at }]`。`at` はリンクの `p` の数字か `thread_ts` から読んだ投稿の時刻・読めなければ `null`）、`from` は補足（無ければ題）の「〇〇さんから」の〇〇さん（無ければ `null`）。どれも読むだけで、TODO ファイルの書式は変えない。並びは上の「並び」 |
 | `POST /api/todos` | 本文 `{ "to": CoS の dir, "text": やること, "due"?: 期日, "note"?: 補足, "file"?: path }`。1行足して `{ file, changed, commit, todo }` を返す。`due` が無ければ `text` の文頭の期日（`11/28 …`・`2026-12-01: …`・`今日`・`明日`・`あさって`）を拾い、無ければ `いつでも`。`file` が無ければその CoS の最初の TODO ファイル。`commit` は `{ committed, sha }` か `{ committed: false, reason }`（`reason` が `null` ならコミットするものが無い） |
 | `POST /api/todos/done` | 本文 `{ "to": CoS の dir, "file": path, "id": 行の id, "done": true \| false, "note"?: 一言 }`。済にする・未完了に戻す。返すものは上と同じ。もうその状態なら `changed: false` |
@@ -238,7 +294,7 @@ CoS の受け箱の項目の形は、このファイルだけに書く。形を�
 
 ## 画面を作り直すとき
 
-画面は `inbox-ui/`（`index.html`・`style.css`・`app.js`・`md.js`・`thread.js`＝スレッドの組み立て、`wq.js`＝作業セッションの質問のカード、`game.js`＝CoS の構成図、`wpop.js`＝構成図の作業セッションを押したときのポップアップ（その作業セッションの `worker` の項目を列と同じカードで出す）、`paste.js`＝画像の貼り付け、報告書の表示の `view.html`・`view.js`、PWA の `manifest.webmanifest`・`icon.svg`・`icon-192.png`・`icon-512.png`。ビルド不要）。上の API だけを使っている。
+画面は `inbox-ui/`（`index.html`・`style.css`・`app.js`・`md.js`・`thread.js`＝スレッドの組み立て、`morning.js`＝一番上の「おはよう」・今朝のまとめのカード、`wq.js`＝作業セッションの質問のカード、`game.js`＝CoS の構成図、`wpop.js`＝構成図の作業セッションを押したときのポップアップ（その作業セッションの `worker` の項目を列と同じカードで出す）、`paste.js`＝画像の貼り付け、報告書の表示の `view.html`・`view.js`、PWA の `manifest.webmanifest`・`icon.svg`・`icon-192.png`・`icon-512.png`。ビルド不要）。上の API だけを使っている。
 
 - GitHub へのリンクは画面（`md.js` の `inline`）が作る。題・本文・報告書の表示（`view.html?src=…&repo=owner/name`）で同じ決まり:
   - 項目に `repo` があるときだけ: `PR #123`・`PR#123` → `/pull/123`、`#123`・`Issue #123` → `/issues/123`（PR なら GitHub が転送する）、コミットの SHA（7〜40 桁の16進で、数字と a-f の両方を含むもの）→ `/commit/<sha>`。

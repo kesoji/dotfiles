@@ -24,6 +24,9 @@
 <main>
   <p class="error" id="error" role="alert" hidden></p>
 
+  <!-- 朝の「おはよう」と今朝のまとめ（morning.js）。今日のまとめが無いあいだは「おはよう」のボタン、届いたら3つの段のまとめに入れ替わる -->
+  <section id="sec-morning" class="morning" aria-label="今朝のまとめ" hidden></section>
+
   <section id="sec-chiefs" class="chiefs" hidden>
     <h2>CoS の状況と指示</h2>
     <!-- 構成図（と指示の入力欄・送った指示）と、その右の「あなたの番」（side.js）。広い幅は横に並べ、狭い幅は図の下に回す（style.css の @container chiefs） -->
@@ -106,6 +109,7 @@
 <script src="game.js"></script>
 <script src="wpop.js"></script>
 <script src="side.js"></script>
+<script src="morning.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

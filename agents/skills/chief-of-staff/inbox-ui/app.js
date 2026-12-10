@@ -1,4 +1,4 @@
-// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer・/api/items/:id/read・/api/chiefs・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
+// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer・/api/items/:id/read・/api/items/:id/lines/:lineId・/api/chiefs・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
 // 項目の形は ../inbox-schema.md。作り直すときは、このディレクトリを差し替える（cos inbox serve --ui-dir）。
 'use strict';
 
@@ -611,7 +611,7 @@ function threadTimeline(id) {
       h('div', { class: 'tl-body' }, bodyBlock(x, false) || h('p', { class: 'body plain', text: '（本文なし）' }), linksBlock(x), h('p', { class: 'reply-line' }, replyButton(x)))));
   }));
 }
-const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ' };
+const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ' };
 const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
 
 // 送った指示の1行。開くと全文と、CoS の返事（--reply-to で出された項目）の時系列。
@@ -1052,7 +1052,7 @@ function render() {
     onclick: () => setFilter(name),
   }, name ? h('span', { class: 'swatch', 'data-chief': name }) : null, label, h('span', { class: 'n', text: String(n) }),
   keyHint(i) ? h('kbd', { class: 'key', 'aria-hidden': 'true', text: keyHint(i) }) : null);
-  const mine = open.filter((x) => x.kind !== 'message'); // 件数はユーザーの番のものだけ
+  const mine = open.filter((x) => x.kind !== 'message' && x.kind !== 'brief'); // 件数はユーザーの番のものだけ（今朝のまとめは一番上のカードで片付ける）
   $('chips').replaceChildren(chip('', '全部', mine.length + wqN(''), 0), ...chiefs.map((n, i) => chip(n, n, mine.filter((x) => x.chief.name === n).length + wqN(n), i + 1)));
   $('chips').hidden = chiefs.length < (state.chiefs.length ? 1 : 2);
 
@@ -1179,6 +1179,7 @@ function render() {
   if (!foldAllBtn.isConnected) $('conn').before(foldAllBtn);
   syncFoldAll();
   syncWorkerPop(); // 構成図のポップアップが開いていれば、中身を今の項目に合わせる（wpop.js）
+  paintMorning(); // 一番上の「おはよう」・今朝のまとめ（morning.js）
 }
 
 // 完了・静かな指示の畳みの開閉は localStorage に覚える

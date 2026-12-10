@@ -26,6 +26,7 @@
 //   cos review --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos todo --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--closes] [--force]
+//   cos brief --file F [--reply-to ID] [--title T] [--supersedes ID] [--no-supersede] | carry [--json]   今朝のまとめ（kind: brief）を出す・あとでにした行
 //   cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | pending-hook | serve [--port 7788] [--ui-dir DIR]
 //   cos inbox service install [--port 7788] | uninstall | status | plist     画面を launchd で常に動かす（macOS）
 //   cos answer <id> <choice> [テキスト]      受け箱の項目に CLI で返す（cos answer add / read / list / hook は回答の記録）
@@ -84,6 +85,7 @@ import {
   ackItem, answerItem, answerLabel, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
   messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
+  briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
 } from './inbox.mjs';
 import {
   TodoError, addTodoToFile, dueState, findTodo, parseTodos, readTodoFile, resolveTodoPath, setTodoDoneInFile, selfTestTodoFile, sortTodos, todoFilesOf,
@@ -4348,6 +4350,81 @@ ${show(hits)}
   });
 }
 
+// 今朝のまとめの題（「今朝のまとめ 12/11(金)」）。曜日は Intl で出す（推測しない）。
+export function briefTitle(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const wd = new Intl.DateTimeFormat('ja-JP', { weekday: 'short' }).format(d);
+  return `今朝のまとめ ${d.getMonth() + 1}/${d.getDate()}(${wd})`;
+}
+
+// 今日のこの CoS 宛ての「おはよう」の指示（intent: morning）のうち、まだ今朝のまとめを返していない新しいもの（無ければ null）。
+export function pendingMorning(items, chiefDir, nowMs = Date.now()) {
+  const today = localDay(nowMs);
+  return items
+    .filter((m) => m.kind === 'message' && m.intent === 'morning' && m.status !== 'withdrawn' && sameDir(m.chief?.dir, chiefDir) && localDay(Date.parse(m.createdAt)) === today)
+    .filter((m) => !items.some((x) => x.kind === 'brief' && x.replyTo === m.id && x.status !== 'withdrawn'))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0] ?? null;
+}
+
+// cos brief --file F … / cos brief carry [--json]
+function cmdBrief(argv) {
+  const usage = 'cos brief --file <JSON> [--reply-to ID] [--title T] [--supersedes ID] [--no-supersede] | cos brief carry [--json]';
+  if (process.env.COS_WORKER_ID) die(`受け箱に出せるのは CoS だけです（ここは作業セッション ${process.env.COS_WORKER_ID}。CoS への連絡は報告書で）`);
+  const dir = inboxDir();
+  if (argv[0] === 'carry') {
+    const { pos, opt } = parseArgs(argv.slice(1), ['json']);
+    if (pos.length) throw new UsageError(usage);
+    const me = realpathSync(repoCtx().root);
+    const rows = briefCarry(listItems(dir).items, me);
+    if (opt.json) {
+      console.log(JSON.stringify(rows, null, 2));
+      return;
+    }
+    if (!rows.length) {
+      console.log('（あとでにした行はありません）');
+      return;
+    }
+    const sec = Object.fromEntries(BRIEF_SECTIONS.map((x) => [x.key, x.title]));
+    for (const r of rows) console.log(`${r.from}  [${sec[r.section]}] ${r.person ? `${r.person}: ` : ''}${r.text}${r.slack ? `  ${r.slack}` : ''}（${r.briefDay} にあとで）`);
+    console.log('次のまとめに入れるなら、cos brief carry --json の配列を JSON の "carry" に入れる（入れた行は元のまとめで持ち越し済みになる）');
+    return;
+  }
+  const { pos, opt } = parseArgs(argv, ['no-supersede']);
+  if (pos.length || !opt.file) throw new UsageError(usage);
+  let json;
+  try {
+    json = JSON.parse(readFileSync(opt.file, 'utf8'));
+  } catch (e) {
+    die(`--file が読めません（JSON）: ${e.message}`);
+  }
+  const ctx = repoCtx();
+  inboxGuard(() => {
+    const chief = chiefOf(ctx);
+    const nowMs = Date.now();
+    const before = listItems(dir).items;
+    const input = briefInput(json, { files: todoFilesOf(ctx.root, homedir()), today: localDay(nowMs) });
+    let replyTo = opt['reply-to'] ?? null;
+    let auto = false;
+    if (!replyTo) {
+      replyTo = pendingMorning(before, chief.dir, nowMs)?.id ?? null;
+      auto = Boolean(replyTo);
+    }
+    const title = opt.title ?? briefTitle(nowMs);
+    let supersedes = opt.supersedes ?? null;
+    if (!supersedes && !opt['no-supersede']) supersedes = duplicateOpen(before, { chiefDir: chief.dir, kind: 'brief', title, worker: null })?.id ?? null;
+    const item = createItem(dir, { kind: 'brief', chief, title, body: '', brief: input, replyTo, supersedes });
+    noteChiefSession(ctx, chiefSessionFromEnv(), 'brief');
+    registerChief(ctx, 'brief');
+    logEvent(ctx, { kind: 'inbox', item: item.id, itemKind: 'brief', replyTo: item.replyTo ?? undefined, supersedes: item.supersedes ?? undefined });
+    const via = notifyNew(item);
+    console.log(item.id);
+    const n = Object.fromEntries(item.brief.sections.map((x) => [x.key, x.lines.length]));
+    const carried = briefLines(item).filter((l) => l.from).length;
+    console.error(`受け箱に出しました（今朝のまとめ）: ${item.title}・今日やること ${n.todo}・読んでおくとよいこと ${n.read}・返事 ${n.reply}${carried ? `・前回のあとで ${carried} 件を持ち越し` : ''}${item.brief.weekend ? '・週末のぶん' : ''}${item.replyTo ? `・指示 ${item.replyTo} への返事${auto ? '（今日の「おはよう」に自動でつないだ）' : ''}` : '・つなぐ「おはよう」の指示はなし'}${item.supersedes ? `・${item.supersedes} を置き換え` : ''}${via.length ? `・知らせ ${via.join('＋')}` : ''}`);
+    console.error(`画面の「おはよう」のカードが今朝のまとめに入れ替わります。${inboxUrlHint(dir)}`);
+  });
+}
+
 function answerText(x) {
   if (!x.answer) return '';
   const label = answerLabel(x);
@@ -4370,18 +4447,26 @@ function followupQuote(ev) {
   return `\n元の指示の本文:\n${String(ev.replyToText).split('\n').map((l) => `> ${l}`).join('\n')}`;
 }
 
+// 朝のまとめの依頼（intent: morning＝画面の「おはよう」ボタン）の案内。月曜は範囲が金曜の夜からになる。
+export function morningHint(ev) {
+  if (ev.intent !== 'morning') return '';
+  const t = Date.parse(ev.at);
+  const monday = Number.isFinite(t) && new Date(t).getDay() === 1;
+  return `\n朝のまとめの依頼（受け箱の「おはよう」ボタン）: CoS の CLAUDE.md の「朝の「おはよう」」の手順で見回り、cos brief --reply-to ${ev.id} --file <JSON> で返す（3つの段 todo・read・reply。形は inbox-schema.md の「今朝のまとめ」。前回の「あとで」は cos brief carry --json）${monday ? '。今日は月曜なので、範囲は金曜の夜から（週末のぶん）' : ''}`;
+}
+
 // 出し続ける型（mod が CoS を起こす文）の指示: 本文と画像のパスまで入れる（cos inbox show を打たなくてよい）。ack は今までどおり CoS が打つ。
 function messageStreamLines(ev) {
   const imgs = ev.images?.length ? `\n画像 ${ev.images.length} 枚（Read ツールで読む）:\n${ev.images.map((p) => `  ${p}`).join('\n')}` : '';
   const tl = ev.todoLine ? `\nTODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
   const body = String(ev.text ?? '').split('\n').map((l) => `> ${l}`).join('\n');
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)}。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}\n${body}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)}。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}\n${body}`;
 }
 
 function messageLine(ev) {
   const imgs = ev.images?.length ? `。画像 ${ev.images.length} 枚が付いている（Read ツールで読む: ${ev.images.join(' ')}）` : '';
   const tl = ev.todoLine ? `。TODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)} → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)} → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}`;
 }
 
 // git の外でも動く（一覧・返事・画面）。自分の CoS が分かれば印を付ける。
@@ -5587,6 +5672,21 @@ function selfTest() {
   selfTestInbox(assert);
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
+  selfTestBrief(assert);
+  {
+    // 「おはよう」の指示の案内（cos watch・mod）と、cos brief が自動でつなぐ指示・題
+    const at = new Date(2026, 11, 14, 8, 0).toISOString(); // 月曜
+    const mev = messageEvent({ id: 'mm1', kind: 'message', title: 'おはよう', body: 'おはよう', createdAt: at, intent: 'morning' });
+    assert(mev.intent === 'morning' && messageLine(mev).includes('cos brief --reply-to mm1 --file') && messageStreamLines(mev).includes('朝のまとめの依頼') && messageLine(mev).includes('金曜の夜から'), `brief: おはようの指示の案内に cos brief ${messageLine(mev)}`);
+    const tue = messageEvent({ id: 'mm2', kind: 'message', title: 'おはよう', body: 'おはよう', createdAt: new Date(2026, 11, 15, 8).toISOString(), intent: 'morning' });
+    assert(!messageLine(tue).includes('金曜') && !messageLine(messageEvent({ id: 'x', title: 't', body: 't', createdAt: at })).includes('朝のまとめ'), 'brief: 月曜でなければ週末の一言は出さない・ふつうの指示には出さない');
+    const nowMs = new Date(2026, 11, 14, 9, 0).getTime();
+    const d = '/tmp/cos-hub-x';
+    const msg = (id, h, extra = {}) => ({ id, kind: 'message', intent: 'morning', status: 'read', chief: { dir: d }, createdAt: new Date(2026, 11, 14, h).toISOString(), ...extra });
+    const items = [msg('a', 7), msg('b', 8), msg('old', 8, { createdAt: new Date(2026, 11, 13, 8).toISOString() }), msg('w', 8, { status: 'withdrawn' }), { id: 'br', kind: 'brief', replyTo: 'b', status: 'open', chief: { dir: d } }];
+    assert(pendingMorning(items, d, nowMs)?.id === 'a' && pendingMorning(items.slice(0, 1), '/tmp/elsewhere', nowMs) === null, 'brief: cos brief がつなぐのは、今日のまだまとめを返していない「おはよう」');
+    assert(/^今朝のまとめ 12\/14\(月\)$/.test(briefTitle(nowMs)), `brief: 題に日付と曜日 ${briefTitle(nowMs)}`);
+  }
   assert(watchStep({ events: [answeredEvent({ id: 'i1', kind: 'ask', title: 't', options: [], answer: { choice: null, text: 'はい', at: 'T' } })], retroNotify: false, timedOut: false }) === 'events', 'inbox: 答えが付いたら見張りが終わる');
   assert(watchStep({ events: [answeredEvent({ id: 'i2', kind: 'todo', title: 't', options: null, answer: { choice: 'cannot', text: '権限が無い', at: 'T' } })], retroNotify: false, timedOut: false }) === 'events' && answeredLine(answeredEvent({ id: 'i2', kind: 'todo', title: 't', options: null, answer: { choice: 'done', text: null, at: 'T' } })).includes('（やること）「t」にユーザーが答えた: done（やった）'), 'inbox: やることに答えが付いたら見張りが終わる');
   assert(alertFor(answeredEvent({ id: 'i1', kind: 'ask', title: 't', options: [], answer: { choice: null, text: 'はい', at: 'T' } })) === null, 'inbox: answered は鳴らさない（ユーザーが自分で答えた）');
@@ -6211,6 +6311,12 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos todo --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
                                             受け箱に「やること」を出す（ユーザーが手を動かす作業。「やった」か、コメント付きの「できない」で answered＝choice: done / cannot）
                                             --todo-line <id か番号>: TODO ファイルの行から出すとき（画面で行とつながり、「やった」でその行も済になる）
+  cos brief --file F [--reply-to ID] [--title T] [--supersedes ID] [--no-supersede]
+                                            受け箱に「今朝のまとめ」を出す（画面の「おはよう」のカードに、3つの段で出る。見張りは起こさない）
+                                            F は JSON: { "todo": [...], "read": [...], "reply": [...], "since"?, "weekend"?, "summary"?, "carry"? }（行の形は inbox-schema.md の brief）
+                                            行の todo に TODO の行の id を書くと、画面の「済」「要らない」でその行も済になる
+                                            --reply-to を書かなければ、今日のこの CoS 宛ての「おはよう」の指示（intent: morning）でまだまとめを返していないものに返す
+  cos brief carry [--json]                  この CoS のまとめで「あとで」にして、まだ次のまとめに持ち越していない行。--json の配列を、次のまとめの JSON の "carry" にそのまま入れる
   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--force]
                                             受け箱に「読むだけ」を出す（開いたら既読・見張りは起こさない）
                                             題や本文にユーザーへの作業・返事の求めがあれば、出さずに終了コード 1（todo / ask / review で出し直す。本当に読むだけなら --force）
@@ -6246,7 +6352,7 @@ if (isMain) {
     spawn: cmdSpawn, send: cmdSend, watch: cmdWatch, 'deploy-watch': cmdDeployWatch, status: cmdStatus, ls: cmdStatus,
     report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, 'is-chief': cmdIsChief, answer: cmdAnswer,
     'self-test': selfTest, alert: cmdAlert,
-    ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a),
+    ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a), brief: cmdBrief,
     inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic,
   };
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {

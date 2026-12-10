@@ -905,3 +905,100 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
 .reply-modal .rm-input textarea { width: 100%; box-sizing: border-box; min-height: 5.5em; }
 .reply-modal .rm-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
 .reply-modal .rm-foot .key-hint { flex: 1 1 10em; }
+
+/* 朝の「おはよう」と今朝のまとめ（morning.js・#sec-morning）。画面の一番上に1枚 */
+:root { --morning: #d97706; --morning-bg: #fff7e8; --late: #d92d20; }
+@media (prefers-color-scheme: dark) { :root { --morning: #f5a524; --morning-bg: #2b2414; --late: #ff6b5e; } }
+main > .morning { flex: 1 1 100%; min-width: 0; margin-top: 14px; }
+.morning .mc { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+.morning .mc-title { font-size: 18px; margin: 0; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.morning .mc-title small { font-size: 14px; color: var(--sub); font-weight: normal; }
+.morning .mc-sub { margin: 4px 0 0; color: var(--sub); }
+.morning .mc-warn { margin: 6px 0 0; color: var(--ask); font-size: 13px; }
+/* 1. おはよう: 大きなボタン。朝の色の枠 */
+.morning .mc-hello { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 18px; align-items: center; background: var(--morning-bg); border-color: var(--morning); }
+.morning .mc-sun { width: 44px; height: 44px; border-radius: 50%; background: radial-gradient(circle at 50% 50%, var(--morning) 0 45%, transparent 47%); box-shadow: 0 0 0 6px color-mix(in srgb, var(--morning) 18%, transparent); }
+.morning .mc-go { font-size: 17px; padding: 12px 28px; min-height: 52px; border-radius: 10px; background: var(--morning); border-color: var(--morning); color: #1d1300; }
+.morning .mc-foot { grid-column: 1 / -1; margin: 4px 0 0; font-size: 12.5px; color: var(--sub); display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.morning .mc-to { font: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 1px 4px; }
+.morning .mc-skip { border: 0; background: none; padding: 0; color: var(--sub); text-decoration: underline; cursor: pointer; font: inherit; }
+@media (max-width: 640px) {
+  .morning .mc-hello { grid-template-columns: auto minmax(0, 1fr); }
+  .morning .mc-go { grid-column: 1 / -1; width: 100%; }
+}
+/* 2. まとめています… */
+.morning .mc-wait { display: flex; gap: 14px; align-items: center; border-style: dashed; border-color: var(--morning); }
+.morning .mc-spin { width: 26px; height: 26px; flex: none; border-radius: 50%; border: 3px solid color-mix(in srgb, var(--morning) 25%, transparent); border-top-color: var(--morning); }
+@media (prefers-reduced-motion: no-preference) { .morning .mc-spin { animation: mc-spin 1s linear infinite; } }
+@keyframes mc-spin { to { transform: rotate(360deg); } }
+/* 3. 今朝のまとめ: 見出しの行に進み具合、3つの段を横に（狭ければ縦に） */
+.morning .mc-brief { border-color: var(--morning); }
+.morning .mc-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 10px; }
+.morning .mc-head .mc-title { flex: 1 1 auto; }
+.morning .mc-weekend { font-size: 12px; font-weight: 600; color: var(--morning); border: 1px solid currentColor; border-radius: 999px; padding: 0 8px; }
+.morning .mc-from { font-size: 12.5px; font-weight: normal; margin-left: 4px; }
+.morning .mc-prog { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--sub); font-variant-numeric: tabular-nums; }
+.morning .mc-prog b { color: var(--ink); }
+.morning .mc-bar { width: 140px; height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.morning .mc-bar i { display: block; height: 100%; background: var(--ok); border-radius: inherit; }
+@media (prefers-reduced-motion: no-preference) { .morning .mc-bar i { transition: width .3s ease-out; } }
+.morning .mc-summary { margin: 0 0 10px; }
+.morning .bs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 12px; align-items: start; }
+.morning .bs { min-width: 0; }
+.morning .bs-title { font-size: 13.5px; margin: 0 0 6px; display: flex; gap: 8px; align-items: baseline; }
+.morning .bs-n { color: var(--sub); font-weight: normal; font-size: 12px; font-variant-numeric: tabular-nums; }
+.morning .bs-none { color: var(--sub); margin: 0; font-size: 13px; }
+.morning .bl-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.morning .bl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; align-items: start; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--card); }
+@media (prefers-reduced-motion: no-preference) { .morning .bl { transition: opacity .25s ease-out; } }
+.morning .bl[data-result]:not([data-result=""]) { opacity: .5; background: transparent; }
+.morning .bl[data-result]:not([data-result=""]) .bl-text { text-decoration: line-through; text-decoration-color: var(--sub); }
+.morning .bl[data-result="later"]:not([data-result=""]) .bl-text { text-decoration: none; }
+.morning .bl[aria-busy="true"] { opacity: .7; }
+.morning .bl-main { min-width: 0; }
+.morning .bl-main p { margin: 0; overflow-wrap: anywhere; }
+.morning .bl-text { font-weight: 550; }
+.morning .bl-note { color: var(--sub); font-size: 13px; }
+.morning .bl-person { display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; font-weight: 650; }
+.morning .bl-person small { color: var(--sub); font-weight: normal; }
+.morning .bl-person.late small { color: var(--late); font-weight: 600; }
+.morning .late-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--late); display: inline-block; }
+.morning .bl-links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px !important; font-size: 12.5px; }
+.morning .bl-link { color: var(--accent); border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; text-decoration: none; }
+.morning .bl-link:hover { border-color: var(--accent); }
+.morning .bl-link.draft { color: var(--todo); }
+.morning .bl-carried, .morning .bl-todo { color: var(--sub); border: 1px dashed var(--line); border-radius: 6px; padding: 0 6px; }
+.morning .bl-draft { margin-top: 4px; font-size: 13px; }
+.morning .bl-draft summary { cursor: pointer; color: var(--sub); }
+.morning .bl-draft-text { white-space: pre-wrap; background: var(--code); border-radius: 6px; padding: 6px 8px; margin: 4px 0 !important; }
+.morning .btn.small { min-height: 26px; padding: 1px 10px; font-size: 12px; }
+.morning .bl-acts { display: flex; gap: 4px; align-items: flex-start; }
+.morning .bl-act { display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--line); background: var(--card); border-radius: 6px; height: 32px; padding: 0 8px; cursor: pointer; font-size: 12.5px; white-space: nowrap; }
+.morning .bl-act:hover:not(:disabled) { border-color: currentColor; }
+.morning .bl-act.act-done { color: var(--ok); }
+.morning .bl-act.act-later { color: var(--morning); }
+.morning .bl-act.act-drop { color: var(--sub); }
+.morning .bl-act:disabled { opacity: .45; cursor: default; }
+.morning .bl-icon { font-size: 14px; line-height: 1; font-family: ui-sans-serif, system-ui, sans-serif; }
+.morning .bl-res { font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.morning .bl-res[data-choice="done"] { color: var(--ok); }
+.morning .bl-res[data-choice="later"] { color: var(--morning); }
+.morning .bl-res[data-choice="drop"] { color: var(--sub); }
+.morning .bl-undo { border: 0; background: none; color: var(--sub); text-decoration: underline; cursor: pointer; font-size: 12px; padding: 0 2px; }
+/* 細い段（スマホ・3列に並べたとき）はボタンのラベルを隠して記号だけに */
+@container bs (max-width: 520px) { .morning .bl-alabel { display: none; } .morning .bl-act { min-width: 34px; justify-content: center; } }
+.morning .bs { container: bs / inline-size; }
+@media (max-width: 480px) {
+  .morning .bl { grid-template-columns: minmax(0, 1fr); }
+  .morning .bl-acts { justify-content: flex-end; }
+}
+.morning .bs-more { margin-top: 6px; }
+.morning .bs-more > summary { cursor: pointer; color: var(--sub); font-size: 13px; padding: 2px 0; }
+.morning .bs-more > .bl-list { margin-top: 6px; }
+/* 4. 終わり: 1行に縮む */
+.morning .mc-done { padding: 10px 16px; border-color: var(--ok); }
+.morning .mc-done > summary { cursor: pointer; list-style: none; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.morning .mc-done > summary::-webkit-details-marker { display: none; }
+.morning .mc-done > summary small { color: var(--sub); }
+.morning .mc-check { color: var(--ok); font-weight: 700; }
+.morning .mc-done-body { margin-top: 12px; }

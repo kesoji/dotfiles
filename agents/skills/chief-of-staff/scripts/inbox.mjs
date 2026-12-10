@@ -21,10 +21,10 @@ export const INBOX_V = 1;
 export const INBOX_DEFAULT_PORT = 7788;
 // 答えていない要返事・終わっていないやることを赤く出すまでの日数（画面と cos inbox の一覧）。
 export const STALE_ASK_DAYS = 3;
-export const KIND_LABEL = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', message: '指示' };
+export const KIND_LABEL = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ', message: '指示' };
 // CoS がユーザーに出す種類（cos ask / review / todo / tell）。message はユーザーが CoS に出す（画面の API だけが作る）。
-const KIND_ORDER = { ask: 0, review: 1, todo: 2, tell: 3 };
-const SORT_ORDER = { ...KIND_ORDER, message: 4 };
+const KIND_ORDER = { ask: 0, review: 1, todo: 2, tell: 3, brief: 4 };
+const SORT_ORDER = { ...KIND_ORDER, message: 5 };
 // ユーザーの返事を待つ種類（返事待ちの件数・通知・answered の出来事の対象）。tell は入らない（開いたら既読で終わる）。
 export const WAITING_KINDS = ['ask', 'review', 'todo'];
 // 指示の長さの上限（画面は短い指示向け。長いやり取りは herdr のペインで）。
@@ -162,7 +162,7 @@ export function makeId(nowMs, chiefName, rand = Math.random) {
 // 入力を確かめて項目にする（書き込まない）。
 export function buildItem(input, { nowMs = Date.now(), rand = Math.random } = {}) {
   const kind = input.kind;
-  if (!Object.hasOwn(KIND_ORDER, kind)) throw new InboxError(400, `kind は ask・review・todo・tell のどれかです: ${kind}`);
+  if (!Object.hasOwn(KIND_ORDER, kind)) throw new InboxError(400, `kind は ask・review・todo・tell・brief のどれかです: ${kind}`);
   const title = String(input.title ?? '').trim();
   if (!title) throw new InboxError(400, '題（--title）がありません');
   const chief = input.chief ?? {};
@@ -224,7 +224,226 @@ export function buildItem(input, { nowMs = Date.now(), rand = Math.random } = {}
     if (!REPO_RE.test(String(input.repo))) throw new InboxError(400, `--repo は GitHub の owner/name の形です: ${input.repo}`);
     item.repo = String(input.repo);
   }
+  // 今朝のまとめ（cos brief）: 3つの段と行を brief に持つ。本文が無ければ、段と行から Markdown を作る（古い画面・cos inbox show でも読める）。
+  // 行が1つも無ければ、作った時点で片付いている（read）。
+  if (kind === 'brief') {
+    item.brief = buildBrief(input.brief, { nowMs });
+    if (!item.body.trim()) item.body = briefBody(item.brief);
+    if (briefLines(item).length === 0) Object.assign(item, { status: 'read', readAt: item.createdAt });
+  } else if (input.brief) {
+    throw new InboxError(400, `まとめ（brief）を持てるのは kind: brief だけです（${kind}）`);
+  }
   return item;
+}
+
+// ───── 今朝のまとめ（kind: "brief"） ─────
+// 段は3つで固定（画面はこの順に描く）。行の片付けは done（済）・later（あとで＝次の朝にもう一度）・drop（要らない）。
+export const BRIEF_SECTIONS = [
+  { key: 'todo', title: '今日やること' },
+  { key: 'read', title: '読んでおくとよいこと' },
+  { key: 'reply', title: '返事が来た／まだ来ない' },
+];
+export const BRIEF_CHOICES = { done: '済', later: 'あとで', drop: '要らない' };
+export const BRIEF_DROP_NOTE = '要らない'; // 「要らない」で TODO の行を済にするときの一言
+const BRIEF_META = new Set(['since', 'weekend', 'summary', 'sections']);
+const BRIEF_URL_SCHEMES = new Set(['http:', 'https:', 'slack:']);
+const BRIEF_FROM_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}\/[A-Za-z0-9_-]{1,40}$/;
+
+function briefUrl(v, what) {
+  if (v === undefined || v === null || v === '') return null;
+  let u;
+  try {
+    u = new URL(String(v));
+  } catch {
+    throw new InboxError(400, `${what} が URL ではありません: ${v}`);
+  }
+  if (!BRIEF_URL_SCHEMES.has(u.protocol)) throw new InboxError(400, `${what} は http:・https:・slack: の URL です: ${v}`);
+  return String(v);
+}
+
+function briefLine(l, id) {
+  if (typeof l === 'string') l = { text: l };
+  if (!l || typeof l !== 'object' || Array.isArray(l)) throw new InboxError(400, `まとめの行の形が違います（文字か { text, … }）: ${JSON.stringify(l)}`);
+  const text = String(l.text ?? '').trim();
+  if (!text) throw new InboxError(400, `まとめの行に text がありません: ${JSON.stringify(l)}`);
+  const out = { id, text };
+  if (l.note) out.note = String(l.note);
+  const slack = briefUrl(l.slack, 'slack');
+  if (slack) out.slack = slack;
+  // draft: 下書きを開く URL。true なら「slack のスレッドに下書きがある」（slack のリンクで開く）
+  if (l.draft === true) {
+    if (!slack) throw new InboxError(400, `draft: true（Slack に下書きあり）には slack のリンクが要ります: ${text}`);
+    out.draft = slack;
+  } else {
+    const d = briefUrl(l.draft, 'draft');
+    if (d) out.draft = d;
+  }
+  if (l.draftText) out.draftText = String(l.draftText);
+  if (l.person) out.person = String(l.person);
+  if (l.waitDays !== undefined && l.waitDays !== null) {
+    const n = Number(l.waitDays);
+    if (!Number.isFinite(n) || n < 0) throw new InboxError(400, `waitDays は 0 以上の数です: ${l.waitDays}`);
+    out.waitDays = Math.floor(n);
+  }
+  if (l.waitSince) {
+    if (Number.isNaN(Date.parse(l.waitSince))) throw new InboxError(400, `waitSince は時刻（ISO）です: ${l.waitSince}`);
+    out.waitSince = String(l.waitSince);
+  }
+  // todo: TODO ファイルの行（{ file, id, title }）。cos brief が CoS の todoFiles から行の id を探して入れる
+  if (l.todo) {
+    if (typeof l.todo !== 'object' || !l.todo.file || !l.todo.id) throw new InboxError(400, `まとめの行の todo は { file, id }（cos brief が行の id から入れる）: ${JSON.stringify(l.todo)}`);
+    out.todo = { file: String(l.todo.file), id: String(l.todo.id), title: String(l.todo.title ?? '') };
+  }
+  // from: 前のまとめで「あとで」にした行（<まとめの id>/<行の id>）。cos brief carry が出す
+  if (l.from) {
+    if (!BRIEF_FROM_RE.test(String(l.from))) throw new InboxError(400, `from は <まとめの id>/<行の id> です: ${l.from}`);
+    out.from = String(l.from);
+  }
+  return out;
+}
+
+// CoS が書いた JSON（{ todo: [...], read: [...], reply: [...], since?, weekend?, summary? }。段は sections: { … } の中でもよい）→ 項目の brief。
+export function buildBrief(input, { nowMs = Date.now() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InboxError(400, 'まとめ（brief）は JSON のオブジェクトです（{ "todo": [...], "read": [...], "reply": [...] }）');
+  const nested = input.sections && typeof input.sections === 'object' && !Array.isArray(input.sections);
+  const src = nested ? input.sections : input;
+  const keys = new Set(BRIEF_SECTIONS.map((x) => x.key));
+  const bad = [...Object.keys(src).filter((k) => !keys.has(k) && (nested || !BRIEF_META.has(k))), ...(nested ? Object.keys(input).filter((k) => !BRIEF_META.has(k)) : [])];
+  if (bad.length) throw new InboxError(400, `まとめに知らない欄があります: ${bad.join(', ')}（段は ${[...keys].join('・')}、ほかは since・weekend・summary）`);
+  const sections = BRIEF_SECTIONS.map(({ key, title }) => {
+    const list = src[key] ?? [];
+    if (!Array.isArray(list)) throw new InboxError(400, `まとめの段 ${key} は配列です`);
+    return { key, title, lines: list.map((l, i) => briefLine(l, `${key}-${i + 1}`)) };
+  });
+  if (input.since && Number.isNaN(Date.parse(input.since))) throw new InboxError(400, `since は時刻（ISO）です: ${input.since}`);
+  return {
+    day: localDay(nowMs),
+    since: input.since ? String(input.since) : null,
+    // 週末のぶん（月曜の朝は範囲が金曜の夜から）。書かなければ、月曜に作ったものを週末のぶんとする
+    weekend: typeof input.weekend === 'boolean' ? input.weekend : new Date(nowMs).getDay() === 1,
+    summary: input.summary ? String(input.summary) : null,
+    sections,
+  };
+}
+
+// まとめの行をすべて（段の順）
+export function briefLines(item) {
+  return (item?.brief?.sections ?? []).flatMap((s) => s.lines ?? []);
+}
+
+// 古い画面・cos inbox show のための本文（Markdown）
+export function briefBody(b) {
+  const out = [];
+  if (b.summary) out.push(b.summary, '');
+  for (const s of b.sections) {
+    if (!s.lines.length) continue;
+    out.push(`### ${s.title}`);
+    for (const l of s.lines) {
+      const who = l.person ? `${l.person}: ` : '';
+      const links = [l.slack ? `[Slack](${l.slack})` : null, l.draft ? `[下書き](${l.draft})` : null].filter(Boolean).join(' ');
+      out.push(`- ${who}${l.text}${l.note ? `（${l.note}）` : ''}${links ? ` ${links}` : ''}`);
+    }
+    out.push('');
+  }
+  return out.join('\n').trim() || '（今朝は出すものがありません）';
+}
+
+// 行を片付ける（choice は done・later・drop）・戻す（undo）。全部の行が片付いたら read（readAt）、戻したら open に戻す。
+export function applyBriefLine(item, lineId, choice, nowIso = new Date().toISOString()) {
+  if (item.kind !== 'brief') throw new InboxError(400, `${item.id} は${KIND_LABEL[item.kind] ?? item.kind}の項目です（行を片付けられるのは今朝のまとめ）`);
+  if (item.status === 'withdrawn') throw new InboxError(409, `${item.id} は取り下げられています`);
+  const undo = choice === 'undo' || choice === null;
+  if (!undo && !Object.hasOwn(BRIEF_CHOICES, choice)) throw new InboxError(400, `行の片付けは done（済）・later（あとで）・drop（要らない）・undo（戻す）のどれかです: ${choice}`);
+  const cur = briefLines(item).find((l) => l.id === lineId);
+  if (!cur) throw new InboxError(404, `${item.id} に行 ${lineId} はありません`);
+  if (!undo && cur.result) throw new InboxError(409, `行 ${lineId} はもう「${BRIEF_CHOICES[cur.result.choice] ?? cur.result.choice}」です（戻すなら undo）`);
+  if (undo && !cur.result) return item;
+  if (undo && cur.carriedTo) throw new InboxError(409, `行 ${lineId} はもう次のまとめ（${cur.carriedTo}）に持ち越しています`);
+  const next = { ...item, brief: { ...item.brief, sections: item.brief.sections.map((s) => ({ ...s, lines: s.lines.map((l) => {
+    if (l.id !== lineId) return l;
+    const { result: _r, ...rest } = l;
+    return undo ? rest : { ...rest, result: { choice, at: nowIso } };
+  }) })) } };
+  const left = briefLines(next).filter((l) => !l.result).length;
+  if (left === 0) return { ...next, status: 'read', readAt: nowIso };
+  const { readAt: _a, ...open } = next;
+  return { ...open, status: 'open' };
+}
+
+// まとめの行1つを書き換える（片付けの結果に TODO の行の扱いを書き足すため）
+function patchBriefLine(item, lineId, fn) {
+  return { ...item, brief: { ...item.brief, sections: item.brief.sections.map((s) => ({ ...s, lines: s.lines.map((l) => (l.id === lineId ? fn(l) : l)) })) } };
+}
+
+// 行の片付け（画面の POST /api/items/:id/lines/:lineId）。TODO の行に紐づく行なら、済・要らないでその行も済にし（要らないは一言「要らない」）、
+// 戻すと、この片付けで済にした TODO の行を未完了に戻す。TODO の書き換えに失敗しても片付けは残し、result.todoError に理由を書く。
+export function resolveBriefLine(dir, id, lineId, choice, { today = localDay(Date.now()), commit = true } = {}) {
+  return withInboxLock(dir, () => {
+    const cur = getItem(dir, id);
+    let next = applyBriefLine(cur, lineId, choice);
+    if (next === cur) return cur;
+    const before = briefLines(cur).find((l) => l.id === lineId);
+    const line = briefLines(next).find((l) => l.id === lineId);
+    if (line.todo) {
+      try {
+        if (line.result && line.result.choice !== 'later') {
+          const r = setTodoDoneInFile(line.todo.file, line.todo.id, true, { today, note: line.result.choice === 'drop' ? BRIEF_DROP_NOTE : null, commit });
+          next = patchBriefLine(next, lineId, (l) => ({ ...l, result: { ...l.result, todoDone: r.changed } }));
+        } else if (!line.result && before.result?.todoDone) {
+          setTodoDoneInFile(line.todo.file, line.todo.id, false, { today, commit });
+        }
+      } catch (e) {
+        if (line.result) next = patchBriefLine(next, lineId, (l) => ({ ...l, result: { ...l.result, todoError: String(e.message ?? e) } }));
+      }
+    }
+    writeItem(dir, next);
+    return next;
+  });
+}
+
+// cos brief carry: この CoS のまとめで「あとで」にして、まだ次のまとめに持ち越していない行（古い順）。
+// 次のまとめの JSON の段にそのまま入れられる形（section・from を付け、片付けの結果は外す）。from を付けた行を cos brief で出すと、元の行に carriedTo が付き、ここに出なくなる。
+export function briefCarry(items, chiefDir) {
+  const out = [];
+  for (const b of items) {
+    if (b.kind !== 'brief' || b.status === 'withdrawn' || !b.brief || !sameDir(b.chief?.dir, chiefDir)) continue;
+    for (const s of b.brief.sections) {
+      for (const l of s.lines) {
+        if (l.result?.choice !== 'later' || l.carriedTo) continue;
+        const { id, result, from: _f, ...rest } = l;
+        out.push({ section: s.key, ...rest, from: `${b.id}/${id}`, laterAt: result.at, briefDay: b.brief.day });
+      }
+    }
+  }
+  return out.sort((a, b) => String(a.laterAt).localeCompare(String(b.laterAt)));
+}
+
+// cos brief の JSON の行の todo（TODO の行の id か { file, id }）を、その CoS の TODO ファイルの行（{ file, id, title }）にする。
+// carry の行（section 付き）も段に振り分ける。resolve は (files, key) → { file, id, title }（todoLineRef）。
+export function briefInput(json, { files = [], today, resolve = (fs, key) => todoLineRef(fs, key, today) } = {}) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new InboxError(400, 'まとめの JSON はオブジェクトです（{ "todo": [...], "read": [...], "reply": [...] }）');
+  const nested = json.sections && typeof json.sections === 'object' && !Array.isArray(json.sections);
+  const src = { ...(nested ? json.sections : json) };
+  // carry: [...]（cos brief carry の出力をそのまま貼ったもの）は、各行の section の段の後ろに足す
+  const carry = Array.isArray(json.carry) ? json.carry : [];
+  for (const c of carry) {
+    const key = c?.section;
+    if (!BRIEF_SECTIONS.some((x) => x.key === key)) throw new InboxError(400, `carry の行の section が段ではありません: ${JSON.stringify(c)}`);
+    const { section: _s, laterAt: _l, briefDay: _d, carriedTo: _c, ...line } = c;
+    src[key] = [...(Array.isArray(src[key]) ? src[key] : []), line];
+  }
+  for (const { key } of BRIEF_SECTIONS) {
+    if (!Array.isArray(src[key])) continue;
+    src[key] = src[key].map((l) => {
+      if (!l || typeof l !== 'object' || !l.todo) return l;
+      const key2 = typeof l.todo === 'object' ? String(l.todo.id ?? '') : String(l.todo);
+      const fs = typeof l.todo === 'object' && l.todo.file ? files.filter((f) => f === l.todo.file) : files;
+      if (!fs.length) throw new InboxError(400, `この CoS の TODO ファイルではありません: ${l.todo.file ?? '(TODO ファイルが無い)'}`);
+      return { ...l, todo: resolve(fs, key2) };
+    });
+  }
+  const { carry: _c, sections: _s, ...meta } = json;
+  return nested ? { ...meta, sections: src } : { ...meta, ...Object.fromEntries(Object.entries(src).filter(([k]) => k !== 'carry')) };
 }
 
 // 画像の種類を中身の先頭から決める（png・jpeg・gif・webp）。どれでもなければ null。
@@ -268,8 +487,11 @@ export function messageTitle(text, max = 60) {
 export const workerAnswerPrefix = (worker) => `作業セッション ${worker} の質問への答え: `;
 // imageCount は貼った画像の枚数。画像があれば文が空でも送れる（本文は「（画像 N 枚）」）。
 // todoLine は、TODO の行から「話す」で書いた指示のときの、その行（{ file, id, title }。todoLineRef の形）。
-export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
+// intent は指示の種類の印（今は 'morning'＝朝のまとめの依頼＝画面の「おはよう」ボタンだけ）。
+export const MESSAGE_INTENTS = ['morning'];
+export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null, intent = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
   if (!chief?.dir || !chief?.name) throw new InboxError(400, '宛先の CoS（chief.name・chief.dir）がありません');
+  if (intent != null && !MESSAGE_INTENTS.includes(intent)) throw new InboxError(400, `指示の印（intent）が違います: ${intent}（${MESSAGE_INTENTS.join('・')}）`);
   if (worker != null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(String(worker))) throw new InboxError(400, `作業セッションの ID が不正です: ${worker}`);
   if (!String(text ?? '').trim() && imageCount > 0) text = `（画像 ${imageCount} 枚）`;
   if (worker != null && String(text ?? '').trim()) text = `${workerAnswerPrefix(worker)}${String(text).trim()}`;
@@ -295,6 +517,7 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
     ...(todoLine ? { todoLine: { file: String(todoLine.file), id: String(todoLine.id), title: String(todoLine.title ?? '') } } : {}),
     // スレッドへの返事（続きの指示）: replyTo は元の指示（スレッドの頭）の id、inReplyTo は返事した相手の項目の id（頭と同じなら持たない）
     ...(replyTo ? { replyTo: String(replyTo), ...(inReplyTo && inReplyTo !== replyTo ? { inReplyTo: String(inReplyTo) } : {}) } : {}),
+    ...(intent ? { intent } : {}),
   };
 }
 
@@ -387,6 +610,7 @@ export function messageEvent(item, items = null) {
   const ev = { event: 'message', id: item.id, title: item.title, text: item.body, at: item.createdAt };
   if (item.images?.length) ev.images = item.images.map((x) => x.path);
   if (item.todoLine) ev.todoLine = item.todoLine;
+  if (item.intent) ev.intent = item.intent;
   if (item.replyTo) {
     ev.replyTo = item.replyTo;
     const byId = (id) => (items || []).find((x) => x.id === id);
@@ -657,6 +881,18 @@ export function createItem(dir, input, opts = {}) {
       writeItem(dir, applyWithdraw(old, item.createdAt, { supersededBy: item.id }));
     }
     if (msg?.status === 'open') writeItem(dir, applyAck(msg, item.createdAt));
+    // 今朝のまとめの持ち越し（行の from）: 元のまとめの行に carriedTo を付ける（cos brief carry に二度は出さない）
+    if (item.kind === 'brief') {
+      const marks = new Map();
+      for (const l of briefLines(item).filter((x) => x.from)) {
+        const [bid, lid] = l.from.split('/');
+        const src = marks.get(bid) ?? getItem(dir, bid);
+        if (src.kind !== 'brief' || !sameDir(src.chief?.dir, item.chief.dir)) throw new InboxError(400, `${l.from} はこの CoS の今朝のまとめの行ではありません`);
+        if (!briefLines(src).some((x) => x.id === lid)) throw new InboxError(400, `${bid} に行 ${lid} はありません（from: ${l.from}）`);
+        marks.set(bid, patchBriefLine(src, lid, (x) => ({ ...x, carriedTo: item.id })));
+      }
+      for (const src of marks.values()) writeItem(dir, src);
+    }
     // 同じ指示への前の「読むだけ」（受け取りました・始めました）は、続きが出た時点で既読にする（画面ではスレッドの中に小さく残る）。
     if (msg) {
       for (const x of listItems(dir).items) {
@@ -672,7 +908,7 @@ export function createItem(dir, input, opts = {}) {
 // images は画面から届いた画像（decodeImages の入力の形）。<受け箱>/files/<id>/ に書き、項目の images に { path, type, size, name } を持たせる。
 // replyTo は、スレッドの中の項目の id（元の指示でも、その返事の項目でも）。元の指示（頭）に寄せて replyTo、相手の項目を inReplyTo に持つ。
 // 元の指示は、同じ CoS 宛てのものだけ。
-export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null, replyTo = null }, opts = {}) {
+export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null, replyTo = null, intent = null }, opts = {}) {
   const imgs = decodeImages(images);
   return withInboxLock(dir, () => {
     let root = null;
@@ -684,7 +920,7 @@ export function createMessage(dir, { chief, text, worker = null, images = null, 
       if (!sameDir(root.chief?.dir, chief.dir)) throw new InboxError(400, `${root.id} は別の CoS（${root.chief?.name}）宛ての指示です`);
       inReplyTo = target.id;
     }
-    const mk = (o) => buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine, replyTo: root?.id ?? null, inReplyTo }, o);
+    const mk = (o) => buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine, replyTo: root?.id ?? null, inReplyTo, intent }, o);
     let item = mk(opts);
     for (let i = 0; existsSync(join(dir, `${item.id}.json`)); i++) {
       if (i > 20) throw new InboxError(409, `受け箱に ${item.id} がもうあります`);
@@ -754,7 +990,7 @@ export function inboxStamp(dir) {
 
 // 新しい要返事・確認依頼・やることを知らせる。失敗しても投げない。COS_INBOX_NOTIFY=0 で出さない（試験用）。
 export function notifyNew(item, env = process.env) {
-  if (env.COS_INBOX_NOTIFY === '0' || !WAITING_KINDS.includes(item.kind)) return [];
+  if (env.COS_INBOX_NOTIFY === '0' || !(WAITING_KINDS.includes(item.kind) || item.kind === 'brief')) return [];
   const via = [];
   for (const [bin, args] of notifyCommands(item, process.platform)) {
     try {
@@ -874,9 +1110,10 @@ function closedAt(x) {
 //   GET  /api/items/:id/links/:n          項目のリンクが指す手元のファイルの中身（項目に書かれたファイルだけ。.html は sandbox 付きの HTML、写真は画像、ほかはテキスト）
 //   POST /api/items/:id/answer  { choice, text }   ask は選択肢の key、review は approve / reject、todo は done / cannot
 //   POST /api/items/:id/read
+//   POST /api/items/:id/lines/:lineId  { choice }   今朝のまとめの行を片付ける（done・later・drop）・戻す（undo）。TODO の行に紐づけば、その行も済にする／戻す
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示）
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
-//   POST /api/messages  { to, text, worker?, images?, replyTo? }   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。to は元の指示と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
+//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。to は元の指示と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
 //   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）。
@@ -940,7 +1177,7 @@ export function handleApi(dir, method, pathname, {
         if (!file) throw new InboxError(400, `${chief.name} の TODO ファイルではありません: ${body.todoLine.file ?? '(なし)'}`);
         todoLine = todoLineRef([file], String(body.todoLine.id ?? ''), today);
       }
-      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null, images: body?.images ?? null, todoLine, replyTo: body?.replyTo || null })) };
+      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null, images: body?.images ?? null, todoLine, replyTo: body?.replyTo || null, intent: body?.intent || null })) };
     }
     if (seg[0] !== 'api' || seg[1] !== 'items') throw new InboxError(404, 'そういう API はありません');
     if (seg.length === 2 && method === 'GET') {
@@ -964,6 +1201,9 @@ export function handleApi(dir, method, pathname, {
     }
     const id = seg[2];
     if (seg.length === 3 && method === 'GET') return { status: 200, json: publicItem(getItem(dir, id)) };
+    if (seg.length === 5 && seg[3] === 'lines' && method === 'POST') {
+      return { status: 200, json: publicItem(resolveBriefLine(dir, id, seg[4], body?.choice ?? null, { today, commit })) };
+    }
     if (seg.length === 5 && seg[3] === 'images' && method === 'GET') {
       const img = getItem(dir, id).images?.[Number(seg[4])];
       const root = join(resolve(dir), 'files') + sep;
@@ -1887,6 +2127,102 @@ export function selfTestInbox(assert) {
 }
 
 // TODO ファイルの API（/api/todos）と、受け箱の項目とのつながり（todoLine）。cos self-test から呼ぶ。
+// 今朝のまとめ（kind: brief）と「おはよう」の指示（intent: morning）の試験
+export function selfTestBrief(assert) {
+  const D = '2026-12-14';
+  const root = mkdtempSync(join(tmpdir(), 'cos-brief-'));
+  try {
+    const dir = join(root, 'inbox');
+    const hub = join(root, 'hub');
+    mkdirSync(join(hub, '.claude'), { recursive: true });
+    const file = join(hub, 'TODO.md');
+    writeFileSync(join(hub, '.claude', 'cos.json'), JSON.stringify({ todoFiles: ['TODO.md'] }));
+    writeFileSync(file, '- [ ] **12/14: 請求書を出す**\n- [ ] **いつでも: 机を片付ける**\n');
+    const files = todoFilesOf(hub, homedir());
+    const [t1, t2] = parseTodos(readFileSync(file, 'utf8'), D).todos;
+    const H = { name: 'hub', dir: hub };
+    const api = (m, p, body = null) => handleApi(dir, m, p, { body, chiefs: () => [H], today: D, commit: false });
+    const monday = new Date(2026, 11, 14, 8, 0).getTime();
+
+    // 「おはよう」の指示: intent: morning を持ち、見張りの出来事にも付く。知らない intent は 400
+    const mr = api('POST', '/api/messages', { to: hub, text: 'おはよう', intent: 'morning' });
+    const m = mr.json;
+    assert(mr.status === 200 && m.kind === 'message' && m.intent === 'morning' && m.title === 'おはよう' && messageEvent(m).intent === 'morning', `brief: おはようの指示は intent: morning ${JSON.stringify(m)}`);
+    assert(api('POST', '/api/messages', { to: hub, text: 'x', intent: 'night' }).status === 400 && !('intent' in api('POST', '/api/messages', { to: hub, text: 'ふつう' }).json), 'brief: 知らない intent は 400・ふつうの指示は intent を持たない');
+
+    // cos brief の JSON: 行の todo（行の id）を TODO ファイルの行にする。無い行は 400
+    const json = {
+      summary: '週末は静か',
+      todo: [{ text: '請求書を出す', todo: t1.id, slack: 'https://x.slack.com/archives/C1/p1' }, { text: '机', todo: t2.id }, '電話をかける'],
+      read: [{ text: '障害の振り返り', slack: 'https://x.slack.com/archives/C2/p2' }],
+      reply: [{ text: '見積もりの返事', person: '山田さん', waitDays: 4, slack: 'https://x.slack.com/archives/C3/p3', draft: true, draftText: 'お世話になっております' }],
+    };
+    const input = briefInput(json, { files, today: D });
+    assert(input.todo[0].todo.file === file && input.todo[0].todo.id === t1.id && input.todo[0].todo.title === '請求書を出す' && input.todo[2] === '電話をかける', `brief: todo の行の id を TODO の行にする ${JSON.stringify(input.todo[0])}`);
+    let threw = null;
+    try { briefInput({ todo: [{ text: 'x', todo: 'zzzzzz' }] }, { files, today: D }); } catch (e) { threw = e; }
+    assert(threw instanceof InboxError && threw.status === 400, 'brief: TODO に無い行は 400');
+    for (const [bad, why] of [[{ todo: [{ text: '' }] }, 'text が空'], [{ todo: 'x' }, '段が配列でない'], [{ todos: [] }, '知らない欄'], [{ todo: [{ text: 'x', slack: 'javascript:alert(1)' }] }, 'slack が http(s)・slack: でない'], [{ todo: [{ text: 'x', draft: true }] }, 'draft: true で slack が無い'], [{ todo: [{ text: 'x', waitDays: -1 }] }, 'waitDays が負'], [[], '配列']]) {
+      let e2 = null;
+      try { buildBrief(bad); } catch (e) { e2 = e; }
+      assert(e2 instanceof InboxError && e2.status === 400, `brief: 形の違うまとめは 400（${why}）`);
+    }
+    assert(buildBrief({ sections: { todo: ['a'] }, since: '2026-12-11T18:00:00+09:00' }, { nowMs: monday }).sections[0].lines[0].text === 'a', 'brief: 段は sections の中でもよい');
+
+    // まとめを出す: おはようの指示が既読になり、スレッドは「完了」。行に id が付き、月曜は週末のぶん。本文は段と行の Markdown
+    const cH = { name: 'hub', dir: hub };
+    const b = createItem(dir, { kind: 'brief', chief: cH, title: '今朝のまとめ 12/14(月)', body: '', brief: input, replyTo: m.id }, { nowMs: monday });
+    const lines = briefLines(b);
+    assert(b.kind === 'brief' && b.status === 'open' && b.replyTo === m.id && getItem(dir, m.id).status === 'read', 'brief: まとめは open で出て、おはようの指示を既読にする');
+    assert(b.brief.day === D && b.brief.weekend === true && b.brief.sections.map((x) => `${x.key}:${x.lines.length}`).join() === 'todo:3,read:1,reply:1' && lines.map((l) => l.id).join() === 'todo-1,todo-2,todo-3,read-1,reply-1', `brief: 3つの段と行の id・月曜は週末のぶん ${JSON.stringify(b.brief).slice(0, 300)}`);
+    assert(lines[4].draft === lines[4].slack && lines[4].person === '山田さん' && lines[4].waitDays === 4 && b.body.includes('### 今日やること') && b.body.includes('山田さん: 見積もりの返事') && b.body.startsWith('週末は静か'), `brief: 下書き（draft: true は slack のリンク）・相手・本文 ${b.body}`);
+    assert(buildBrief({}, { nowMs: new Date(2026, 11, 15, 8).getTime() }).weekend === false && buildBrief({ weekend: true }, { nowMs: new Date(2026, 11, 15, 8).getTime() }).weekend === true, 'brief: 月曜でなければ週末のぶんにしない（weekend で上書きできる）');
+    const { threadState: tState, threadLog: tLog, buildThreads: tBuild } = threadFns();
+    const itemsNow = () => listItems(dir).items;
+    assert(tState(getItem(dir, m.id), tLog(itemsNow(), m.id), Date.now()).turn === 'done' && tBuild(itemsNow(), {}).byRoot.get(m.id).focus.length === 0, 'brief: まとめを返したスレッドは「完了」・手が要る項目には数えない');
+    assert(openCounts(itemsNow()).tell === 0 && !Object.hasOwn(openCounts(itemsNow()), 'brief') && answeredFor(itemsNow(), hub).length === 0, 'brief: 未対応の件数・見張りの answered には入れない');
+
+    // 行を片付ける: 済は TODO の行も済、要らないは補足「要らない」で済、あとでは TODO に触らない。戻すと TODO も戻る
+    const P = (lid, choice) => api('POST', `/api/items/${b.id}/lines/${lid}`, { choice });
+    const r1 = P('todo-1', 'done');
+    const l1 = briefLines(r1.json).find((l) => l.id === 'todo-1');
+    assert(r1.status === 200 && l1.result.choice === 'done' && l1.result.todoDone === true && r1.json.status === 'open' && readFileSync(file, 'utf8').startsWith('- [x] **12/14: 請求書を出す**（済 2026-12-14）'), `brief: 済で TODO の行も済 ${JSON.stringify(l1)} ${readFileSync(file, 'utf8')}`);
+    const r2 = P('todo-2', 'drop');
+    assert(r2.status === 200 && readFileSync(file, 'utf8').includes('- [x] **いつでも: 机を片付ける**（済 2026-12-14: 要らない）'), `brief: 要らないで TODO の行を「要らない」で済 ${readFileSync(file, 'utf8')}`);
+    assert(P('todo-1', 'later').status === 409 && P('todo-9', 'done').status === 404 && P('todo-3', 'maybe').status === 400 && api('POST', `/api/items/${m.id}/lines/todo-1`, { choice: 'done' }).status === 400, 'brief: 片付け済み 409・無い行 404・知らない choice 400・まとめでない項目 400');
+    const u1 = P('todo-1', 'undo');
+    assert(u1.status === 200 && !briefLines(u1.json).find((l) => l.id === 'todo-1').result && readFileSync(file, 'utf8').startsWith('- [ ] **12/14: 請求書を出す**\n'), `brief: 戻すと TODO の行も未完了に戻る ${readFileSync(file, 'utf8')}`);
+    assert(P('read-1', 'later').status === 200 && P('reply-1', 'done').status === 200 && P('todo-3', 'done').status === 200, 'brief: あとで・済（TODO に紐づかない行）');
+    const last = P('todo-1', 'done').json;
+    assert(last.status === 'read' && typeof last.readAt === 'string' && briefLines(last).every((l) => l.result), 'brief: 全部の行を片付けたら read');
+    const reopened = P('todo-3', 'undo').json;
+    assert(reopened.status === 'open' && !('readAt' in reopened), 'brief: 戻したら open に戻る');
+    P('todo-3', 'done');
+
+    // あとでの持ち越し: cos brief carry の形で、次のまとめに from で入れると、元の行に carriedTo が付いて二度は出ない
+    const carry = briefCarry(itemsNow(), hub);
+    assert(carry.length === 1 && carry[0].from === `${b.id}/read-1` && carry[0].section === 'read' && carry[0].text === '障害の振り返り' && !('result' in carry[0]) && carry[0].briefDay === D, `brief: あとでにした行が carry に出る ${JSON.stringify(carry)}`);
+    assert(briefCarry(itemsNow(), join(root, 'other')).length === 0, 'brief: 別の CoS のまとめの行は出さない');
+    const in2 = briefInput({ todo: ['新しい件'], carry }, { files, today: D });
+    assert(in2.read.length === 1 && in2.read[0].from === `${b.id}/read-1` && !('section' in in2.read[0]) && !('carry' in in2), `brief: carry は section の段の後ろに入る ${JSON.stringify(in2)}`);
+    const b2 = createItem(dir, { kind: 'brief', chief: cH, title: '今朝のまとめ 12/15(火)', body: '', brief: in2 }, { nowMs: monday + 86400000 });
+    assert(briefLines(b2).find((l) => l.section === undefined && l.from)?.from === `${b.id}/read-1` && briefLines(getItem(dir, b.id)).find((l) => l.id === 'read-1').carriedTo === b2.id && briefCarry(listItems(dir).items, hub).length === 0, 'brief: 持ち越した行は元のまとめで carriedTo・carry に二度は出ない');
+    assert(P('read-1', 'undo').status === 409, 'brief: 持ち越した行は戻せない');
+    let e3 = null;
+    try { createItem(dir, { kind: 'brief', chief: cH, title: 'x', body: '', brief: { read: [{ text: 'y', from: `${m.id}/read-1` }] } }); } catch (e) { e3 = e; }
+    assert(e3 instanceof InboxError && e3.status === 400, 'brief: from がまとめの行でなければ 400');
+
+    // 行の無いまとめは、出した時点で片付いている
+    const empty = createItem(dir, { kind: 'brief', chief: cH, title: '今朝のまとめ 空', body: '', brief: {} });
+    assert(empty.status === 'read' && empty.body === '（今朝は出すものがありません）', 'brief: 行が無いまとめは read で出る');
+    let e4 = null;
+    try { createItem(dir, { kind: 'tell', chief: cH, title: 'x', body: 'y', brief: {} }); } catch (e) { e4 = e; }
+    assert(e4 instanceof InboxError && e4.status === 400 && applyBriefLine.length >= 3, 'brief: brief を持てるのは kind: brief だけ');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 export function selfTestTodoApi(assert) {
   const D = '2026-11-25';
   const root = mkdtempSync(join(tmpdir(), 'cos-todoapi-'));
