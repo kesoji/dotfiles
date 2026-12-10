@@ -89,7 +89,13 @@ async function refreshStatus($: EngineInterface) {
   await draw($)
 }
 
+// CoS が空いている（idle）ときだけ起こす。動いている・承認などを待っているあいだに来た出来事はためておき、
+// 空いたとき（session.state の idle）に1回の起こしにまとめる（$.prompt.submit はターンが始まった時点で返るので、
+// 返ったあとに次を出すと、待っているあいだの出来事が別々のターンになっていた）。
 async function flush($: EngineInterface) {
+  if (S.submitting || S.pending.length === 0) return
+  const st = (await $.session.info()).state?.status
+  if (st !== undefined && st !== 'idle') return
   if (S.submitting || S.pending.length === 0) return
   S.submitting = true
   const texts = S.pending
@@ -108,7 +114,6 @@ async function flush($: EngineInterface) {
   } finally {
     S.submitting = false
   }
-  if (S.pending.length) void flush($)
 }
 
 async function onLine($: EngineInterface, raw: string) {
@@ -223,6 +228,13 @@ export const register: Register = (on) => {
     void refreshStatus($)
     $.clock.every(STATUS_EVERY_MS, () => void refreshStatus($))
     return started
+  })
+
+  // CoS が空いたら、ためておいた出来事で起こす
+  on('session.state', async ($, e, next) => {
+    const r = await next(e)
+    if (S.isChief && e.status === 'idle') void flush($)
+    return r
   })
 
   // mod の見張りが動いている（か、Bash の見張りが終わるのを待って引き継ぐ）あいだは、Bash の cos watch を張らせない
