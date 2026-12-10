@@ -11,6 +11,7 @@
 #   （CLAUDE_AUTOCOMPACT_PCT_OVERRIDE。COS_AUTOCOMPACT_PCT で変えられる）。
 # - 起動時に振り返りの期限を、要約や /clear のあとに CoS であることと立て直す手順を文脈に戻すフックを足す
 #   （chief-settings.json）。同じフックがこのセッションを CoS として記録する（振り返りで会話ログを読むため）。
+# - 見張りの mod（mod/cos-watch）を --plugin-dir で読み込む（COS_WATCH_MOD=0 で読み込まない）。
 # - 起動したら chief-of-staff スキルを読み込む。
 set -euo pipefail
 
@@ -29,4 +30,9 @@ cd "$root"
 export COS_CHIEF=1
 export COS_ROOT="$root"
 export CLAUDE_AUTOCOMPACT_PCT_OVERRIDE="${COS_AUTOCOMPACT_PCT:-60}"
-exec claude --name "CoS $(basename "$main")${sub:+/$sub}" --settings "$here/chief-settings.json" "$@" "/chief-of-staff"
+# 見張りの mod（cos-watch）を読み込む。COS_WATCH_MOD=0 なら読み込まない（Bash の cos watch で見張る）。
+mod=()
+if [ "${COS_WATCH_MOD:-1}" != 0 ] && [ -f "$here/mod/cos-watch/.claude-plugin/plugin.json" ]; then
+  mod=(--plugin-dir "$here/mod/cos-watch")
+fi
+exec claude --name "CoS $(basename "$main")${sub:+/$sub}" --settings "$here/chief-settings.json" ${mod[@]+"${mod[@]}"} "$@" "/chief-of-staff"

@@ -8,6 +8,7 @@
 //   cos direct <ID> [--off]   ユーザーが作業セッションと直接やり取り中の印（見張りがターンの終わりで CoS を起こさない）
 //   cos send <ID> (<text> | --file <file> | --first) [--seen]
 //   cos watch [--timeout 秒(既定 3000)] [--interval 秒(既定 5)]
+//   cos watch --stream [--interval 秒]   終わらずに、起こすたびに1行の JSON を出し続ける（cos-watch の mod が読む・時間切れなし）
 //   cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...] | --cancel <ID>
 //   cos status [--all] [--json]
 //   cos report <ID>
@@ -32,6 +33,7 @@
 //   cos self-test
 //   cos chief               CoS のセッションを起動する（bin/cos が scripts/chief.sh へ渡す）
 //   cos root [--sub]        この場所の CoS のディレクトリ（chief.sh 用）
+//   cos is-chief [--session SID]   このセッションが CoS か（cos-watch の mod 用。CoS なら 0）
 //
 // 状態の正本（git 管理外・worktree をまたいで1つ）:
 //   <git-common-dir>/cos/ledger.json    作業セッションの台帳
@@ -2142,8 +2144,22 @@ function cmdSend(argv) {
 }
 
 async function cmdWatch(argv) {
-  const { opt } = parseArgs(argv, []);
+  const { opt } = parseArgs(argv, ['stream']);
   const intervalMs = Number(opt.interval ?? 5) * 1000;
+  // --stream: 終わらずに出し続ける（cos-watch の mod が子プロセスとして読む）。1回の起こし（出来事のまとまり）を
+  // 1行の JSON { stream, at, events, text } で出す。text は今の watch の出力と同じ「出来事の JSON ＋案内文」
+  // （張り直しの案内の代わりに「張り直さない」）。時間切れは無い。起動して lock を取ったら { stream: 'ready' } を出す。
+  const stream = Boolean(opt.stream);
+  let buf = [];
+  const say = (s = '') => (stream ? buf.push(s) : console.log(s));
+  const again = stream ? '見張りは cos-watch の mod が続けています（cos watch を張り直さない）。' : '対応したら cos watch を張り直してください。';
+  // 1行を書き、パイプが受け取ってから返る。読み手がいない（EPIPE など）なら false＝渡し済みの印を付けずに終わる。
+  if (stream) process.stdout.on('error', () => {});
+  const emit = (kind, events = []) => {
+    const line = `${JSON.stringify({ stream: kind, at: now(), pid: process.pid, events, text: buf.join('\n') })}\n`;
+    buf = [];
+    return new Promise((res) => process.stdout.write(line, (err) => res(!err)));
+  };
   requireHerdr();
   const ctx = repoCtx();
   // 見張りは CoS ごとに1本だけ。2本目は出来事を1つも渡さずに終わる（受け箱の答えを「渡し済み」にしたまま消える見張りを作らない）。
@@ -2162,10 +2178,18 @@ async function cmdWatch(argv) {
   const timeoutMs = (autoTimeout ? periodicTimeoutSec(baseTimeoutSec, ctx.cfg.periodic, Date.now(), periodicItems) : baseTimeoutSec) * 1000;
   const interval = ctx.cfg.retroIntervalDays;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'watch');
+  if (stream && !(await emit('ready'))) process.exit(1);
   // 期限の記録が無ければここで作る（期間の始まり＝台帳の最初の依頼）。
   if (!existsSync(ctx.retroFile)) updateRetro(ctx, () => {});
   const t0 = Date.now();
-  const relinkTried = new Set();
+  let relinkTried = new Set();
+  // 出し続ける型で、1回起こしたあと: 1本ずつの watch を張り直したのと同じ状態に戻す（付け直しを試し直す・警告をまた出す）
+  const rearm = () => {
+    relinkTried = new Set();
+    inbox.stamp = null; // 渡した印を付けた受け箱を読み直す
+    inbox.warned = false;
+    inbox.periodicWarned = false;
+  };
   let awake = null;
   // autoCloseTried: 確認依頼を出し済みの作業セッションの自動の片付けを最後に試した時刻（id → ms）。毎周 fetch しないため
   const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0, autoClosed: [], autoCloseTried: new Map() };
@@ -2282,28 +2306,34 @@ async function cmdWatch(argv) {
         return true;
       });
     }
-    const step = watchStep({ events: [...events, ...deployEvents, ...answeredEvents, ...autoClosedEvents], periodic: periodicEvents, retroNotify, timedOut: Date.now() - t0 > timeoutMs });
+    const step = watchStep({ events: [...events, ...deployEvents, ...answeredEvents, ...autoClosedEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
     if (step === 'periodic') {
       // 音は鳴らさない（alertOn の対象外。決まった時刻の仕事で、ユーザーの手は要らない）
       for (const ev of periodicEvents) {
         logEvent(ctx, { kind: 'periodic', name: ev.name, last: ev.last, dueSince: ev.dueSince });
-        console.log(JSON.stringify(ev));
+        say(JSON.stringify(ev));
       }
-      console.log('');
-      for (const ev of periodicEvents) console.log(periodicEventLine(ctx, ev));
-      console.log('\n対応したら cos watch を張り直してください。');
-      return;
+      say('');
+      for (const ev of periodicEvents) say(periodicEventLine(ctx, ev));
+      say(`\n${again}`);
+      if (!stream) return;
+      if (!(await emit('periodic', periodicEvents))) process.exit(1);
+      rearm();
+      continue;
     }
     if (step === 'retro-due') {
       const r = peekRetro(ctx);
       const { dueAt } = retroDue(r, interval, Date.now());
       const ev = { event: 'retro-due', since: r.since, dueAt: new Date(dueAt).toISOString(), intervalDays: interval };
       logEvent(ctx, { kind: 'retro-due', since: r.since });
-      console.log(JSON.stringify(ev));
-      console.log(`\n週1回の振り返りの期限です（${fmtWhen(Date.parse(r.since))} から ${interval} 日・期限 ${fmtWhen(dueAt)}）。`);
-      console.log('chief-of-staff スキルの「週1回の振り返り」に沿って cos retro collect から始めてください（ユーザーとの話の途中なら区切りで）。今日はもう知らせません。');
-      console.log('\n対応したら cos watch を張り直してください。');
-      return;
+      say(JSON.stringify(ev));
+      say(`\n週1回の振り返りの期限です（${fmtWhen(Date.parse(r.since))} から ${interval} 日・期限 ${fmtWhen(dueAt)}）。`);
+      say('chief-of-staff スキルの「週1回の振り返り」に沿って cos retro collect から始めてください（ユーザーとの話の途中なら区切りで）。今日はもう知らせません。');
+      say(`\n${again}`);
+      if (!stream) return;
+      if (!(await emit('retro-due', [ev]))) process.exit(1);
+      rearm();
+      continue;
     }
     if (step === 'events') {
       for (const ev of events) {
@@ -2325,25 +2355,31 @@ async function cmdWatch(argv) {
           });
         }
         logEvent(ctx, { kind: 'event', ...ev });
-        console.log(JSON.stringify(ev));
+        say(JSON.stringify(ev));
       }
       for (const ev of deployEvents) {
         logEvent(ctx, { kind: ev.event, id: ev.id, repo: ev.repo, sha: ev.sha });
-        console.log(JSON.stringify(ev));
+        say(JSON.stringify(ev));
       }
       for (const ev of answeredEvents) {
         logEvent(ctx, ev.event === 'message' ? { kind: 'message', item: ev.id } : { kind: 'answered', item: ev.id, itemKind: ev.kind, worker: ev.worker, choice: ev.choice });
-        console.log(JSON.stringify(ev));
+        say(JSON.stringify(ev));
       }
-      for (const ev of autoClosedEvents) console.log(JSON.stringify(ev)); // 記録は closeWorker が closed（auto 付き）で残し済み
+      for (const ev of autoClosedEvents) say(JSON.stringify(ev)); // 記録は closeWorker が closed（auto 付き）で残し済み
       inbox.autoClosed = [];
       // 渡した印を付ける（同じ答えで二度起こさない）。付けられなくても出来事は出す。
-      try {
-        markDelivered(inbox.dir, answeredEvents.map((ev) => ev.id));
-      } catch (e) {
-        console.error(`cos watch: 受け箱に「渡した」の印を付けられません（次の見張りでもう一度出ます）: ${e.message}`);
-      }
-      console.log('');
+      // 出し続ける型では、1行を書けたあとで付ける（読み手がいなければ付けない＝次の見張りでもう一度出る）。
+      const deliver = () => {
+        try {
+          markDelivered(inbox.dir, answeredEvents.map((ev) => ev.id));
+          return true;
+        } catch (e) {
+          console.error(`cos watch: 受け箱に「渡した」の印を付けられません（次の見張りでもう一度出ます）: ${e.message}`);
+          return false;
+        }
+      };
+      if (!stream) deliver();
+      say('');
       for (const ev of events) {
         const what = {
           idle: 'ターンが終わった',
@@ -2354,11 +2390,11 @@ async function cmdWatch(argv) {
             ? `報告書が「質問」のまま ${ctx.cfg.stallMin} 分以上、誰も答えていない（ユーザーに伝えたか確かめ、答えが出ていれば cos send で渡す）`
             : `ターンが終わったまま ${ctx.cfg.stallMin} 分以上動いていない（止まった疑い。cos read で画面を見る）`,
         }[ev.status];
-        console.log(`${ev.id}（${ev.agent}）: ${what}・報告書の状態「${ev.report ?? '読めない'}」${ev.startBlocked ? '・まだ依頼書を渡していない（片付いたら cos send --first）' : ''}${ev.startFailed ? '・最初の指示が止まっていたが、そのあと動き出した（running に戻しました）' : ''}${ev.apiError ? `・画面に API のエラー（応答の途中で切れて止まった。cos send ${ev.id} --seen で続きを促す）` : ''}`);
+        say(`${ev.id}（${ev.agent}）: ${what}・報告書の状態「${ev.report ?? '読めない'}」${ev.startBlocked ? '・まだ依頼書を渡していない（片付いたら cos send --first）' : ''}${ev.startFailed ? '・最初の指示が止まっていたが、そのあと動き出した（running に戻しました）' : ''}${ev.apiError ? `・画面に API のエラー（応答の途中で切れて止まった。cos send ${ev.id} --seen で続きを促す）` : ''}`);
       }
-      for (const ev of deployEvents) console.log(deployLine(ev));
-      for (const ev of answeredEvents) console.log(ev.event === 'message' ? messageLine(ev) : answeredLine(ev));
-      for (const ev of autoClosedEvents) console.log(autoClosedLine(ev));
+      for (const ev of deployEvents) say(deployLine(ev));
+      for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev) : messageLine(ev)) : answeredLine(ev));
+      for (const ev of autoClosedEvents) say(autoClosedLine(ev));
       // 急ぐ種類は音と通知で知らせる（ユーザーが CoS の画面を見ていなくても気づけるように）
       const rang = [];
       // cos close で片付けた直後の作業セッションは gone として拾われるが、CoS が自分で終わらせたので鳴らさない
@@ -2370,9 +2406,14 @@ async function cmdWatch(argv) {
         const r = sendAlert(ctx, { title: a.title, body: a.body, level: a.level, source: 'watch', windowMs: ctx.cfg.alertWindowMin * 60_000 });
         rang.push(`${a.title}（${r.suppressed ? '同じ件を鳴らし済み' : r.fired ? a.level : '鳴らせなかった'}）`);
       }
-      if (rang.length) console.log(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
-      console.log('\n対応したら cos watch を張り直してください。');
-      return;
+      if (rang.length) say(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
+      say(`\n${again}`);
+      if (!stream) return;
+      if (!(await emit('events', [...events, ...deployEvents, ...answeredEvents, ...autoClosedEvents]))) process.exit(1);
+      // 印を付けられなかった答えは次の周でもう一度出る。5 秒ごとに起こし続けないよう、少し待ってから回る
+      if (!deliver()) await new Promise((r) => setTimeout(r, 60_000));
+      rearm();
+      continue;
     }
     if (step === 'timeout') {
       console.log(JSON.stringify({ event: 'timeout' }));
@@ -2662,6 +2703,38 @@ function printRows(rows) {
   }
 }
 
+// 見張りの生死（cos status --json）。lock の pid が生きているか、出し続ける型（--stream＝mod の子プロセス）か。
+function watchState(ctx) {
+  const file = join(ctx.dir, 'watch.lock');
+  let pid = null;
+  try {
+    pid = Number.parseInt(readFileSync(file, 'utf8'), 10) || null;
+  } catch {
+    return { pid: null, alive: false, stream: false };
+  }
+  const alive = pid !== null && pidAlive(pid);
+  let stream = false;
+  if (alive) {
+    try {
+      stream = /\swatch\b.*\s--stream\b/.test(execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8' }));
+    } catch {
+      // ps が無くても生死は出す
+    }
+  }
+  return { pid, alive, stream };
+}
+
+// この CoS の受け箱の未対応の数（cos status --json）。読めなければ { error }。
+function inboxCounts(ctx) {
+  try {
+    const { items } = listItems(inboxDir());
+    const own = items.filter((x) => sameDir(x.chief?.dir, ctx.root));
+    return { ...openCounts(own), unacked: unackedFor(items, ctx.root).length, undelivered: answeredFor(items, ctx.root).length };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
 function cmdStatus(argv) {
   const { opt } = parseArgs(argv, ['all', 'json']);
   const ctx = repoCtx();
@@ -2692,7 +2765,7 @@ function cmdStatus(argv) {
         return { name: p.name, everyMin: p.everyMin, hours: p.hoursText, days: p.daysText, lastDone: cur.lastDone ?? null, lastEmitted: cur.lastEmitted ?? null, next: nextMs === null ? null : new Date(nextMs).toISOString() };
       });
     })() : undefined;
-    console.log(JSON.stringify({ workers: rows, herdrError: herdrErr, retro, periodic, repos, deploys: Object.values(readDeploys(ctx).deploys) }, null, 2));
+    console.log(JSON.stringify({ workers: rows, herdrError: herdrErr, retro, periodic, repos, deploys: Object.values(readDeploys(ctx).deploys), watch: watchState(ctx), inbox: inboxCounts(ctx) }, null, 2));
     return;
   }
   if (herdrErr) console.log(`（herdr に問い合わせられません: ${herdrErr}）`);
@@ -4285,6 +4358,14 @@ function answeredLine(ev) {
   return `受け箱 ${ev.id}（${KIND_LABEL[ev.kind] ?? ev.kind}${ev.worker ? `・${ev.worker}` : ''}）「${ev.title}」にユーザーが答えた: ${what}`;
 }
 
+// 出し続ける型（mod が CoS を起こす文）の指示: 本文と画像のパスまで入れる（cos inbox show を打たなくてよい）。ack は今までどおり CoS が打つ。
+function messageStreamLines(ev) {
+  const imgs = ev.images?.length ? `\n画像 ${ev.images.length} 枚（Read ツールで読む）:\n${ev.images.map((p) => `  ${p}`).join('\n')}` : '';
+  const tl = ev.todoLine ? `\nTODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
+  const body = String(ev.text ?? '').split('\n').map((l) => `> ${l}`).join('\n');
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}\n${body}`;
+}
+
 function messageLine(ev) {
   const imgs = ev.images?.length ? `。画像 ${ev.images.length} 枚が付いている（Read ツールで読む: ${ev.images.join(' ')}）` : '';
   const tl = ev.todoLine ? `。TODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
@@ -4769,6 +4850,24 @@ function cmdTodoFile(argv) {
   });
 }
 
+// cos is-chief [--session SID]: このセッションが CoS か（cos-watch の mod が、CoS のセッションでだけ動くために呼ぶ）。
+// COS_CHIEF=1（cos chief で起動）か、chief.json に記録されたセッションなら 0 で終わり、判定の語を出す。それ以外は 1。
+function cmdIsChief(argv) {
+  const { opt } = parseArgs(argv, []);
+  const sid = typeof opt.session === 'string' ? opt.session : process.env.CLAUDE_CODE_SESSION_ID;
+  let sessions;
+  try {
+    const cwd = process.env.COS_ROOT && existsSync(process.env.COS_ROOT) ? process.env.COS_ROOT : process.cwd();
+    const file = join(locate(cwd, process.env.COS_DIR).dir, 'chief.json');
+    sessions = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).sessions : undefined;
+  } catch {
+    sessions = undefined;
+  }
+  const d = knownOnlyDecision({ env: process.env, sid, sessions });
+  console.log(d);
+  if (d !== 'chief' && d !== 'emit') process.exitCode = 1;
+}
+
 function cmdRoot(argv) {
   const { opt } = parseArgs(argv, ['sub']);
   const ctx = repoCtx();
@@ -5060,6 +5159,46 @@ function selfTestWatchGuards(assert) {
     assert(!existsSync(lf), 'watch lock: 終わるときに消す');
     const w3 = watch({ timeout: 3000, killSignal: 'SIGTERM' });
     assert(w3.signal === null && w3.status === 143 && !existsSync(lf), `watch lock: SIGTERM でも消す ${JSON.stringify([w3.status, w3.signal, w3.stderr])}`);
+
+    // cos watch --stream: 終わらずに出し続ける・timeout を出さない・1行ごとに渡し済みにする・読み手がいなければ渡し済みにしない
+    {
+      const inboxUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'inbox.mjs')).href;
+      // 見張りが動いているあいだに、別のプロセスが時間をおいて答えと指示を足す（spawnSync で待つ間も進むように）
+      const later = (ms, code) => {
+        const c = spawn(process.execPath, ['--input-type=module', '-e', `import * as I from ${JSON.stringify(inboxUrl)}; setTimeout(() => { ${code} }, ${ms});`], { env, stdio: 'ignore', detached: true });
+        c.unref();
+      };
+      const ask = (title) => createItem(inbox, { kind: 'ask', chief: { name: 'selftest', dir: chiefDir }, title, options: [{ key: 'y', label: 'はい' }] });
+      const s1 = ask('stream の試験 1');
+      answerItem(inbox, s1.id, { choice: 'y' });
+      const s2 = ask('stream の試験 2');
+      const C = JSON.stringify({ name: 'selftest', dir: chiefDir });
+      later(2500, `I.answerItem(${JSON.stringify(inbox)}, ${JSON.stringify(s2.id)}, { choice: 'y' }); I.createMessage(${JSON.stringify(inbox)}, { chief: ${C}, text: 'stream の指示\\n二行目' });`);
+      const ws = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'watch', '--stream', '--timeout', '1', '--interval', '1'], { cwd: SKILL_DIR, env, encoding: 'utf8', timeout: 7000, killSignal: 'SIGTERM' });
+      const lines = ws.stdout.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { bad: l }; } });
+      const evLines = lines.filter((l) => l.stream === 'events');
+      const ids = evLines.flatMap((l) => l.events.map((e) => e.id));
+      assert(ws.status === 143 && lines[0]?.stream === 'ready' && !lines.some((l) => l.bad), `watch --stream: 自分では終わらない（時間切れなし）・最初に ready・どの行も1行の JSON ${JSON.stringify([ws.status, ws.stderr, ws.stdout.slice(0, 300)])}`);
+      assert(!ws.stdout.includes('"timeout"') && !ws.stdout.includes('張り直してください'), 'watch --stream: timeout を出さない・張り直しの案内を出さない');
+      assert(evLines.length >= 2 && ids.filter((i) => i === s1.id).length === 1 && ids.filter((i) => i === s2.id).length === 1, `watch --stream: 1つ目を出したあとも出し続け、同じ答えを二度出さない ${JSON.stringify(ids)}`);
+      const msg = evLines.flatMap((l) => l.events).find((e) => e.event === 'message');
+      const msgLine = evLines.find((l) => l.events.some((e) => e.event === 'message'));
+      assert(msg && msgLine.text.includes('> stream の指示') && msgLine.text.includes('> 二行目') && msgLine.text.includes(`cos inbox ack ${msg.id}`) && msgLine.text.includes(JSON.stringify(msg)), 'watch --stream: 指示は本文まで文に入れ、ack は CoS に任せる（出来事の JSON も入れる）');
+      assert(getItem(inbox, s1.id).deliveredAt && getItem(inbox, s2.id).deliveredAt && getItem(inbox, msg.id).deliveredAt && getItem(inbox, msg.id).status === 'open', 'watch --stream: 出した答え・指示を渡し済みにする（指示は未読のまま）');
+      assert(!existsSync(lf), 'watch --stream: 止められたら lock を消す');
+      // 読み手が最初の1行で去ったあとに来た答えは、渡し済みにしない（次の見張りでもう一度出る）
+      const s3 = ask('stream の試験 3');
+      later(2000, `I.answerItem(${JSON.stringify(inbox)}, ${JSON.stringify(s3.id)}, { choice: 'y' });`);
+      const cosPath = fileURLToPath(import.meta.url).replace(/'/g, `'\\''`);
+      const gone = spawnSync('sh', ['-c', `'${process.execPath}' '${cosPath}' watch --stream --interval 1 | head -n 1`], { cwd: SKILL_DIR, env, encoding: 'utf8', timeout: 8000, killSignal: 'SIGTERM' });
+      assert(gone.status === 0 && JSON.parse(gone.stdout).stream === 'ready', `watch --stream: 読み手が去ったら見張りも終わる ${JSON.stringify([gone.status, gone.signal, gone.stderr])}`);
+      assert(getItem(inbox, s3.id).status === 'answered' && !getItem(inbox, s3.id).deliveredAt && !existsSync(lf), 'watch --stream: 書けなかった答えは渡し済みにしない・lock を消す');
+      // 2本目（lock が取られている）は ready を出さずに終わる
+      writeFileSync(lf, `${process.pid}\n`);
+      const w4 = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'watch', '--stream', '--interval', '1'], { cwd: SKILL_DIR, env, encoding: 'utf8', timeout: 5000 });
+      assert(w4.status === 1 && w4.stdout === '' && w4.stderr.includes('もう動いています'), `watch --stream: lock があれば ready を出さずに終了コード 1 ${JSON.stringify([w4.status, w4.stdout])}`);
+      rmSync(lf, { force: true });
+    }
 
     // 案2: 名前の付け直し先
     const W = { id: 'x1', agent: 'x1', kind: 'claude', pane: 'w1:p1', agentSession: 'S1' };
@@ -6020,6 +6159,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
                                             完了のままの自動の確認依頼・自動の片付けもしない。blocked・gone・API のエラーは今までどおり出す。--off で外す・cos close で消える
   cos send <ID> (<text> | --file <file> | --first) [--seen]   作業中の相手には画面を出して止まる（見たら --seen）
   cos watch [--timeout 秒] [--interval 秒]     出来事か振り返りの期限まで待つ（作業セッション0本でも待つ・CoS は裏で走らせる・CoS ごとに1本だけ・--timeout の既定は0本なら 10800・いれば 3000）
+  cos watch --stream [--interval 秒]         終わらずに、CoS を起こすたびに1行の JSON（{stream, events, text}）を出し続ける（cos-watch の mod が子プロセスとして読む・時間切れなし）
                                             cos.json の periodic があれば、時間帯の中で everyMin を過ぎたら periodic を出す（時間帯の外で起動したら、既定の時間切れを次に時間帯に入る時刻までに縮める）
   cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...]
                                             push のあとに打つ（--event の既定は push,workflow_run）。そのコミットの workflow run を cos watch が見て deploy-done / deploy-failed / deploy-missing を出す
@@ -6078,6 +6218,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
                                             済にする（- [x] と（済 日付））・未完了に戻す。書き換えたら、git が追っているファイルならそのファイルだけをコミットする（push はしない）
                                             受け箱の「やること」（cos todo）とは別物。CoS も見張りも起こさない。画面（受け箱の「TODO」の欄）にはすぐ出る
   cos root [--sub]                          この場所の CoS のディレクトリ（cos.json を上へ探す）。--sub は最上位からの相対
+  cos is-chief [--session SID]              このセッションが CoS か（COS_CHIEF=1 か chief.json の記録。CoS なら終了コード 0）
   cos self-test`;
 
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -6085,7 +6226,7 @@ if (isMain) {
   const [cmd, ...rest] = process.argv.slice(2);
   const table = {
     spawn: cmdSpawn, send: cmdSend, watch: cmdWatch, 'deploy-watch': cmdDeployWatch, status: cmdStatus, ls: cmdStatus,
-    report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, answer: cmdAnswer,
+    report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, 'is-chief': cmdIsChief, answer: cmdAnswer,
     'self-test': selfTest, alert: cmdAlert,
     ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a),
     inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic,

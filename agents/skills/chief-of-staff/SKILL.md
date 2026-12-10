@@ -37,6 +37,7 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
 - 起動時は、フック（`chief-settings.json` → `cos reorient --hook`）が振り返りの期限を1行戻す。要約や /clear のあとは「CoS であること・読み直すもの・いまの作業セッションの一覧・振り返りの期限」を文脈に戻す。
 - 同じフックが、このセッションを CoS として `<git-common-dir>/cos/chief.json` に記録する（振り返りで会話ログを読むため）。`/chief-of-staff` で途中から CoS になったセッションも、`cos watch`・`cos spawn` などを打った時点で記録される。
 - `claude` に渡したい引数はそのまま続けて書ける（例 `cos chief --model opus`）。
+- 見張りの mod（`mod/cos-watch`。下の「見張りを mod で動かす」）を `--plugin-dir` で読み込む。読み込まないなら `COS_WATCH_MOD=0 cos chief`（今までどおり Bash の `cos watch` で見張る）。
 - herdr から `claude --resume` などで `cos chief` を通らずに CoS のセッションを開き直したときは、ユーザー全体の設定のフック（`cos reorient --hook --known-only`、matcher `resume|compact|clear`）が、chief.json に記録済みのセッションに限って要約後と同じ文脈と「`cos chief --resume <セッションID>` で開き直すと自動要約と起動のフックが入る」注意を戻す。記録に無いセッション・作業セッション・`cos chief` で起動したセッション（`COS_CHIEF=1`。chief-settings.json のフックが出すので二重にしない）では何も出さない。
 - すでに走っている claude を CoS にするなら、`/chief-of-staff` と打つか「CoS として動いて」と言う（この場合は自動要約のしきい値と起動・要約後のフックは付かない）。
 
@@ -44,7 +45,8 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
 
 1. `cos status` で依頼中の作業セッションと振り返りの期限、受け箱の未対応を見る（台帳と受け箱はファイルなので会話が消えても残る）。
 2. リポジトリの `chiefRules` を読む。
-3. 見張りを1本だけ張る: `cos watch` を **Bash の run_in_background** で走らせる。何か起きると終了して CoS が起こされる。すでに張っていれば張らない。**作業セッションが0本でも張る**（振り返りの期限も見張っている）。
+3. **ステータスラインに「[CoS] 見張り ● mod」と出ていれば、mod が見張っている。Bash の `cos watch` は張らない**（下の「見張りを mod で動かす」。張ろうとすると mod が止める）。「◐ Bash の見張りが動いている」なら、この会話で張った Bash の見張りがまだ動いている（終われば mod が 10 秒ほどで引き継ぐので、出来事に対応したあと張り直さない。張ろうとすると mod が止める）。ステータスラインに何も出ていなければ（mod が無い CoS）、次のとおり。
+   見張りを1本だけ張る: `cos watch` を **Bash の run_in_background** で走らせる。何か起きると終了して CoS が起こされる。すでに張っていれば張らない。**作業セッションが0本でも張る**（振り返りの期限も見張っている）。
    - 「張っているか」は、**この会話で自分が run_in_background で起動し、まだ終了の通知が来ていない `cos watch` があるか**で判断する。`pgrep -f "cos.mjs watch"` などパソコン全体のプロセスで判断しない。ほかのリポジトリの CoS も `cos watch` を動かしているので、取り違えると自分の見張りが無いまま出来事を取りこぼす（自分が起動した見張りでないと、終わっても通知が来ない）。
    - `cos watch` は CoS ごとに1本しか動かない（状態の置き場所の `watch.lock` に pid を書く）。生きている見張りがもういれば、その pid を出して終了コード 1 で終わり、出来事は1つも渡さない（受け箱の答えを「渡し済み」にしない）。この会話で張った見張りが無いのにそうなったら、出た pid が何かを確かめる（裏のシェルの外に立てた見張りの残り）。
    - 見張りを止めるときも、自分の裏のシェルだけを止める（TaskStop など）。`pkill -f "cos.mjs watch"` のようにまとめて止めない（ほかのリポジトリの CoS の見張りまで止まる）。
@@ -93,6 +95,17 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
 時間切れは `--timeout` が無ければ自動で決まる: 起動したときに動いている作業セッションが0本なら 10800 秒、1本以上なら 3000 秒（何も起きない起床を減らす）。cos.json に `periodic` があれば、時間切れを次の `periodic` を出す時刻（+60 秒）より前に来ないように延ばす（夜に張った見張りは、時間切れで夜中に終わらず、翌朝の `periodic` で終わる）。次の `periodic` が既定より近ければ既定のまま（その時刻に `periodic` を出して終わる）。
 定期の確認（30 分ごとに Slack を見回る、など）は `--timeout` に頼らず、cos.json の `periodic` に書く。時間切れは別の出来事で見張りが起き続けると来ないので、見回りが遅れる。`periodic` なら見張りが1周ごとに時刻を見て `periodic` を出す。
 macOS では、動いている作業セッションがいるあいだ `cos watch` が `caffeinate` を抱えてスリープを止める（cos.json の `keepAwake`）。手で `caffeinate` を張らなくてよい。
+
+### 見張りを mod で動かす（cos-watch・試作）
+
+`cos chief` で起動した CoS には、Claude Code の mod `cos-watch`（`mod/cos-watch/`）が入る。mod が見張りを裏で動かし続け、出来事のときだけ CoS を起こす（時間切れで起きるターンが無くなる）。
+- mod は CoS のセッション（`COS_CHIEF=1`、または chief.json に記録されたセッション）でだけ動く。作業セッションやふつうの claude では何もしない。
+- 起動すると `cos watch --stream` を子プロセスとして動かす。出来事が来ると「Prompt from the cos-watch plugin」として、今の `cos watch` の出力と同じ「出来事の JSON ＋案内文」で CoS を起こす。**CoS はいつもと同じく出来事ごとに対応し、見張りは張り直さない**。CoS が動いているあいだに来た出来事は、次の起こしにまとめて届く。
+- 受け箱の指示（`message`）は本文と画像のパスまで文に入っている。`cos inbox show` は要らない。読んだら `cos inbox ack <id>` は今までどおり打つ。
+- ステータスラインの `[CoS]` の行: 見張り（`● mod`＝動いている・`◐`＝Bash の見張りが lock を持っているので待っている・`▲`＝立て直し中・`✗`＝止まっている）・作業セッションの本数・受け箱の未対応（要返事・確認・やること・指示未読）・最後の Slack 見回り（cos.json の `periodic` の `slack-check`）。1 分ごとに `cos status --json` で更新する。
+- 子プロセスが落ちたら mod が立て直す。3 回続けて立て直せなければ「✗ 止まっている」にして通知で鳴らす（端末に通知の道が無ければ `cos alert`）。そのときは `cos status` で取りこぼしを見て、mod が直るまで Bash の `cos watch` で見張る（✗ のあいだは mod は Bash の見張りを止めない）。
+- mod の見張りが動いているあいだ、Bash の `cos watch` は mod が止めて理由を返す（二重張りの防止。lock でも弾かれる）。
+- mod を読み直す（reload）と子プロセスも止まり、すぐ張り直す。渡し済みの記録は cos.mjs が持つので、取りこぼしは無い。ただし、CoS を起こす文を入れる前に読み直しが入ると、その文は失われる（受け箱は渡し済み）。`cos status` と `cos inbox` で確かめる。
 
 | 出来事 | 対応 |
 | --- | --- |
@@ -269,9 +282,11 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 | `cos direct <ID> [--off]` | ユーザーがその作業セッションと直接やり取りしている印（`cos status` に「直接」）。印のあいだ `cos watch` はターンの終わりで起こさない（上の「見張りと対応」）。`--off` で外す・`cos close` で消える |
 | `cos send <ID> (<text> \| --file <file> \| --first) [--seen]` | 追加の指示を送る。`--first` は依頼書を（もう一度）渡す。相手が作業中なら画面の最後を出して止まる（報告書より先に進んでいることがある）。画面を見て、それでも送るなら `--seen`。エージェント名が herdr から外れていれば（`agent_not_found`）、台帳の会話のセッション ID・ペインでエージェントを探して `herdr agent rename` で付け直してから送り、直したことを1行出す |
 | `cos watch [--timeout 秒] [--interval 秒]` | 出来事（ターン終了・承認待ち・いなくなった・デプロイの終わり・受け箱の答え＝`answered`・ユーザーからの指示＝`message`・取り込み待ちの自動の片付け＝`auto-closed`）・定期の見回り（`periodic`）か振り返りの期限（`retro-due`）まで待って終わる。作業セッションが0本でも待つ。`--timeout` の既定は、動いている作業セッションが0本なら 10800・いれば 3000（`periodic` があれば、次の `periodic` の時刻より前には時間切れにしない）。CoS ごとに1本だけ（`watch.lock`。生きている見張りがいれば pid を出して終了コード 1・何も渡さない）。エージェント名が herdr から外れた作業セッションは付け直す。デプロイは張り直さなくても、走っている見張りが次の問い合わせから拾う。macOS では動いている作業セッションがいるあいだ `caffeinate -i -w <watch の pid>` を抱えてスリープを止める（`keepAwake`） |
+| `cos watch --stream [--interval 秒]` | 終わらずに見張り続け、CoS を起こすたびに1行の JSON `{ stream, at, pid, events, text }` を出す（`stream` は `ready`（lock を取った）・`events`・`periodic`・`retro-due`。`text` は `cos watch` の出力と同じ文で、張り直しの案内の代わりに「張り直さない」）。時間切れは無い。受け箱の答え・指示は、1行を書けたあとで渡し済みにする（読み手がいなければ渡し済みにしない）。lock は `cos watch` と同じ（1本だけ）。cos-watch の mod が使う |
+| `cos is-chief [--session SID]` | このセッションが CoS か（`COS_CHIEF=1` か chief.json の記録）。CoS なら終了コード 0。cos-watch の mod が使う |
 | `cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...]` | push のあとに打つ。デプロイを見張りの台帳（`<git-common-dir>/cos/deploys.json`）に足してすぐ返る。`cos watch` が `deployPollSec` ごとに `gh run list --commit` でそのコミットの run を見て、全部終わったら `deploy-done`（成功）／`deploy-failed`（失敗した workflow と run の URL）、`deployMissingSec` 秒 run が無ければ `deploy-missing` を出し、台帳から消す。全部終わってももう1回同じ顔ぶれで終わっているのを見てから出す（`workflow_run` で続く workflow を待つ）。登録のときに1回 gh を呼んで、リポジトリ・workflow の名前の誤りをその場で知らせる |
 | `cos deploy-watch --cancel <ID>` | デプロイの見張りをやめる（ID は `cos status` に出る。例 `app@1a2b3c4`） |
-| `cos status [--all] [--json]` | 一覧（herdr の状態・報告書の状態・コミット数・マージ済みか・未コミット数・見張り中のデプロイ・受け箱のこの CoS の未対応と返事待ち・全 CoS の返事待ち（参考））。エージェント名が herdr から外れている作業セッションには「（名前なし・cos send で直る）」を添える（`--json` では `nameLost`）。報告書が「完了」になってから `staleDoneHours` 以上たっても台帳に残っている作業セッションには「← 取り込み待ち（完了から N 時間／N 日）」を添える（2日未満は時間。`--json` では `staleDone`＝経過のミリ秒）。「完了」になった時刻は、`cos watch` が記録したターンの終わり（events.jsonl）のうち最後まで「完了」が続いている最初のもの。記録が無ければ（見張りを張っていなかった・最後の記録が「完了」でない）報告書の更新時刻 |
+| `cos status [--all] [--json]` | 一覧（herdr の状態・報告書の状態・コミット数・マージ済みか・未コミット数・見張り中のデプロイ・受け箱のこの CoS の未対応と返事待ち・全 CoS の返事待ち（参考））。エージェント名が herdr から外れている作業セッションには「（名前なし・cos send で直る）」を添える（`--json` では `nameLost`）。報告書が「完了」になってから `staleDoneHours` 以上たっても台帳に残っている作業セッションには「← 取り込み待ち（完了から N 時間／N 日）」を添える（2日未満は時間。`--json` では `staleDone`＝経過のミリ秒）。「完了」になった時刻は、`cos watch` が記録したターンの終わり（events.jsonl）のうち最後まで「完了」が続いている最初のもの。記録が無ければ（見張りを張っていなかった・最後の記録が「完了」でない）報告書の更新時刻。`--json` には見張りの生死（`watch`: lock の `pid`・`alive`・mod の見張りか＝`stream`）と、この CoS の受け箱の未対応（`inbox`: `ask`・`review`・`todo`・`tell`・`unacked`＝未読の指示・`undelivered`＝答えが付いて未配達）も出る |
 | `cos report <ID>` | 報告書を出す（片付け済みなら控えから） |
 | `cos read <ID> [--lines N]` | 作業セッションの画面を読む（止まった理由を見るときだけ）。エージェント名が外れていれば付け直す |
 | `cos check <ID>` | 取り込み前の機械検査。報告書の状態（完了か）・「検証」の `requireInReport`／`forbidInReport` の語と実行したコマンドの行（`reportCommands`）・`<defaultBase>..<branch>` のコミットの `Claude-Session`（作業セッション自身の値は `~/.claude/sessions/*.json` と作業ツリーの会話ログから引く。マージのコミットは見ない）・土台の遅れ（`baseLagWarn` 以上で警告）。結果は「OK／警告 n 件」の1行と中身。警告があると終了コード 1。ブランチの無い依頼は報告書の状態だけ |

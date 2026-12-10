@@ -1,0 +1,5 @@
+{
+  "name": "cos-watch",
+  "version": "0.1.0",
+  "description": "CoS（chief of staff）の見張り（cos watch --stream）を裏で動かし続け、出来事のときだけ CoS を起こす。見張りと受け箱の様子をステータスラインに出す。"
+}
