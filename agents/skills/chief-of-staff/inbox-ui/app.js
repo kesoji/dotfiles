@@ -12,6 +12,7 @@ const state = {
   filter: urlView().cos ?? (load('cos-inbox-filter') || ''), // URL（?cos=）が先、無ければ前に選んだもの
   kind: (() => { const k = urlView().kind ?? load('cos-inbox-kind'); return FILTER_KINDS.includes(k) ? k : ''; })(), // 種類の絞り込み（CoS の絞り込みとは独立。両方が効く。URL は ?kind=）
   drafts: new Map(), // id → { choice, text, rejecting }（描き直しても書きかけを失わない）
+  openRows: new Set(), // この画面で開いた1行の項目（読むだけ・済んだもの）の id。既読になって行が作り直されても開いたまま保つ（読み直すまで）
   kept: new Set(), // この画面で開いて既読にした「読むだけ」（読んでいる最中に消さない）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
   openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string' && !x.startsWith('thread:')) : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id・`msg:指示の id`＝送った指示の行）。localStorage に覚える
@@ -420,7 +421,7 @@ function answerSummary(item) {
 // 1行の項目（読むだけ・済んだもの）。開くと本文。読むだけは開いたら既読にする。
 // compact はスレッドの中の小さい行（CoS の名前と元の指示は見出しにあるので出さず、種類を出す）。
 function row(item, compact = false) {
-  const el = h('details', { class: compact ? 'row compact' : 'row', id: `item-${item.id}` },
+  const el = h('details', { class: compact ? 'row compact' : 'row', id: `item-${item.id}`, open: state.openRows.has(item.id) },
     h('summary', {},
       compact ? h('span', { class: 'who', text: `${KIND_JA[item.kind] || item.kind}${item.worker ? ` / ${item.worker}` : ''}` }) : whoBlock(item),
       h('span', { class: 't' }, refLinks(item.title, item.repo)),
@@ -428,6 +429,7 @@ function row(item, compact = false) {
       h('span', { class: 'age' })),
     h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true })));
   el.addEventListener('toggle', () => {
+    if (el.open) state.openRows.add(item.id); else state.openRows.delete(item.id);
     const cur = state.items.find((x) => x.id === item.id);
     if (el.open && cur && cur.kind === 'tell' && cur.status === 'open') {
       state.kept.add(item.id);
