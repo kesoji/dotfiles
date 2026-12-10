@@ -2276,6 +2276,7 @@ async function cmdWatch(argv) {
         const { items } = listItems(inbox.dir);
         inbox.answered = answeredFor(items, ctx.root);
         inbox.messages = messagesFor(items, ctx.root);
+        inbox.items = items; // 続きの指示の出来事に、元の指示と相手の項目の題を添えるため
         inbox.stamp = stamp;
       }
     } catch (e) {
@@ -2283,7 +2284,7 @@ async function cmdWatch(argv) {
       inbox.warned = true;
     }
     // answered（この CoS の項目への答え）と message（この CoS 宛ての指示）。どちらも他の CoS の分では起きない。
-    const answeredEvents = [...inbox.answered.map(answeredEvent), ...inbox.messages.map(messageEvent)];
+    const answeredEvents = [...inbox.answered.map(answeredEvent), ...inbox.messages.map((m) => messageEvent(m, inbox.items))];
     // 見張りが聞かずに片付けた件（autoStaleReviews）。鳴らさず、CoS が会話で一言伝える。
     const autoClosedEvents = inbox.autoClosed;
     const others = events.length + deployEvents.length + answeredEvents.length + autoClosedEvents.length;
@@ -4358,18 +4359,29 @@ function answeredLine(ev) {
   return `受け箱 ${ev.id}（${KIND_LABEL[ev.kind] ?? ev.kind}${ev.worker ? `・${ev.worker}` : ''}）「${ev.title}」にユーザーが答えた: ${what}`;
 }
 
+// 続きの指示（スレッドへの返事）の案内: どの指示の続きか・相手の項目（1行）と、元の指示の本文の引用（CoS が前の文脈を探さなくて済むように）
+function followupHead(ev) {
+  if (!ev.replyTo) return '';
+  const target = ev.inReplyTo ? `・返事した相手は ${ev.inReplyToKind ? `${KIND_LABEL[ev.inReplyToKind] ?? ev.inReplyToKind} ` : ''}${ev.inReplyToTitle ? `「${ev.inReplyToTitle}」` : ''}（${ev.inReplyTo}）` : '';
+  return `（指示 ${ev.replyTo}${ev.replyToTitle ? `「${ev.replyToTitle}」` : ''} の続き（スレッドへの返事）${target}。返事は --reply-to ${ev.replyTo} で、元のスレッドにつながる）`;
+}
+function followupQuote(ev) {
+  if (!ev.replyTo || !ev.replyToText) return '';
+  return `\n元の指示の本文:\n${String(ev.replyToText).split('\n').map((l) => `> ${l}`).join('\n')}`;
+}
+
 // 出し続ける型（mod が CoS を起こす文）の指示: 本文と画像のパスまで入れる（cos inbox show を打たなくてよい）。ack は今までどおり CoS が打つ。
 function messageStreamLines(ev) {
   const imgs = ev.images?.length ? `\n画像 ${ev.images.length} 枚（Read ツールで読む）:\n${ev.images.map((p) => `  ${p}`).join('\n')}` : '';
   const tl = ev.todoLine ? `\nTODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
   const body = String(ev.text ?? '').split('\n').map((l) => `> ${l}`).join('\n');
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}\n${body}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)}。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}\n${body}`;
 }
 
 function messageLine(ev) {
   const imgs = ev.images?.length ? `。画像 ${ev.images.length} 枚が付いている（Read ツールで読む: ${ev.images.join(' ')}）` : '';
   const tl = ev.todoLine ? `。TODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)} → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}`;
 }
 
 // git の外でも動く（一覧・返事・画面）。自分の CoS が分かれば印を付ける。
@@ -5582,6 +5594,12 @@ function selfTest() {
     const mev = messageEvent({ id: 'm1', title: '題', body: '題\n本文', createdAt: 'T' });
     assert(watchStep({ events: [mev], retroNotify: false, timedOut: false }) === 'events' && alertFor(mev) === null, 'inbox: 指示が届いたら見張りが終わる・鳴らさない');
     assert(messageLine(mev).includes('cos inbox ack m1') && messageLine(mev).includes('--reply-to m1') && !mev.images && !messageLine(mev).includes('画像'), 'inbox: 指示の出来事の案内');
+    const root = { id: 'r1', kind: 'message', title: '元の題', body: '元の題\n元の本文' };
+    const tgt = { id: 't1', kind: 'tell', title: '足しました', replyTo: 'r1' };
+    const fev = messageEvent({ id: 'f1', kind: 'message', title: '返事', body: '返事\nです', createdAt: 'T', replyTo: 'r1', inReplyTo: 't1' }, [root, tgt]);
+    assert(fev.replyTo === 'r1' && fev.inReplyTo === 't1' && fev.inReplyToTitle === '足しました' && fev.replyToText === root.body, 'inbox: 続きの指示の出来事は replyTo と相手の項目を持つ');
+    const fl = messageStreamLines(fev);
+    assert(fl.includes('指示 r1「元の題」 の続き（スレッドへの返事）') && fl.includes('「足しました」（t1）') && fl.includes('> 元の本文') && fl.includes('> 返事') && fl.includes('--reply-to r1') && messageLine(fev).includes('指示 r1') && !messageStreamLines(mev).includes('続き'), `inbox: 続きの指示の案内に元の指示と相手の項目の引用 ${fl}`);
     const iev = messageEvent({ id: 'm2', title: '題', body: '題', createdAt: 'T', images: [{ path: '/x/files/m2/1.png', type: 'image/png', size: 3 }] });
     assert(iev.images.join() === '/x/files/m2/1.png' && messageLine(iev).includes('画像 1 枚') && messageLine(iev).includes('/x/files/m2/1.png'), 'inbox: 画像付きの指示は、出来事と案内に絶対パスを出す');
   }

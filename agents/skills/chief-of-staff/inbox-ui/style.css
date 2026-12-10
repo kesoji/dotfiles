@@ -890,3 +890,18 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
   .yt-todo { grid-template-columns: auto minmax(0, 1fr); }
   .yt-todo .yt-acts { grid-column: 2; justify-self: start; }
 }
+
+/* スレッドへの返事（続きの指示）: 「返事する」ボタンとモーダル */
+.reply-line { margin: 6px 0 2px; }
+.reply-btn { font-size: 12px; padding: 3px 10px; }
+.timeline li.you .tl-kind { color: var(--accent); font-weight: 600; }
+.reply-modal { width: min(560px, calc(100vw - 24px)); max-height: calc(100vh - 48px); padding: 16px 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: inherit; box-shadow: 0 12px 40px rgba(0, 0, 0, .25); }
+.reply-modal::backdrop { background: rgba(0, 0, 0, .35); }
+.reply-modal .rm-title { margin: 0 0 6px; font-size: 16px; }
+.reply-modal .rm-to { margin: 0 0 8px; font-size: 13px; color: var(--sub); }
+.reply-modal .rm-quote { margin: 0 0 10px; padding: 6px 10px; border-left: 3px solid var(--line); background: var(--code); border-radius: 0 6px 6px 0; font-size: 13px; }
+.reply-modal .rm-quote p { margin: 0; overflow-wrap: anywhere; }
+.reply-modal .rm-qbody { margin-top: 4px; color: var(--sub); white-space: pre-wrap; max-height: 8em; overflow: auto; }
+.reply-modal .rm-input textarea { width: 100%; box-sizing: border-box; min-height: 5.5em; }
+.reply-modal .rm-foot { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.reply-modal .rm-foot .key-hint { flex: 1 1 10em; }

@@ -427,7 +427,7 @@ function row(item, compact = false) {
       h('span', { class: 't' }, refLinks(item.title, item.repo)),
       h('span', { class: 'state' }),
       h('span', { class: 'age' })),
-    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true })));
+    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), compact && rootOf(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
   el.addEventListener('toggle', () => {
     if (el.open) state.openRows.add(item.id); else state.openRows.delete(item.id);
     const cur = state.items.find((x) => x.id === item.id);
@@ -442,6 +442,60 @@ function row(item, compact = false) {
 // ───── スレッド（1つの指示から続く項目のまとまり。thread.js の buildThreads） ─────
 // 答える場所は「送った指示」の行の中だけ（msgRow）。手が要る項目（要返事・確認依頼・やること）はカード、未読の読むだけは1行で、その行の下に出す。
 const CARD_OF = { ask: askCard, review: reviewCard, todo: todoCard };
+
+// ───── スレッドへの返事（続きの指示） ─────
+// 送った指示の行と、その中の CoS の項目（読むだけ・締めの報告）に「返事する」を付ける。押すとモーダルが開き、元の指示と同じ CoS への続きの指示（POST /api/messages の replyTo）として送る。
+// 入力欄は指示の入力欄と同じ（画像は Cmd+V・ドラッグ・「画像」ボタン。Enter か ⌘Enter で送る・Esc で閉じる）。書きかけは相手の項目ごとに覚える。
+const rootOf = (x) => (x.kind === 'message' && !x.replyTo ? x : state.items.find((y) => y.id === x.replyTo && y.kind === 'message'));
+function replyButton(target) {
+  return h('button', { class: 'btn reply-btn', type: 'button', text: '返事する', title: 'この件への続きの指示を、その場で書いて送る', onclick: () => openReplyModal(target) });
+}
+let replyModal = null;
+function openReplyModal(target) {
+  const root = rootOf(target);
+  if (!root) { showError('元の指示が見つかりません'); return; }
+  if (!replyModal) {
+    const dlg = h('dialog', { class: 'reply-modal', 'aria-labelledby': 'reply-modal-title' });
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); }); // 外（暗いところ）を押したら閉じる
+    document.body.append(dlg);
+    replyModal = dlg;
+  }
+  const dlg = replyModal;
+  const d = draftOf(`reply:${target.id}`);
+  if (!d.images) d.images = [];
+  const send = h('button', { class: 'btn primary', type: 'submit', text: 'CoS に送る', title: `Enter か ${MOD_ENTER} でも送れる` });
+  const sync = () => { send.disabled = d.sending || !(d.text.trim() || d.images.length); };
+  const pics = imagePicker({ list: d.images, onchange: sync, onerror: showError });
+  const text = autoText({ value: d.text, placeholder: '返事を書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ）', label: 'CoS への返事', oninput: (v) => { d.text = v; sync(); }, onsubmit: () => form.requestSubmit() });
+  const quoteBody = String(target.body || '').trim();
+  const quote = h('blockquote', { class: 'rm-quote' },
+    h('p', { class: 'rm-qhead' }, target.kind === 'message' ? 'あなたの指示' : [chiefTag(target.chief.name), ` の${KIND_JA[target.kind] || target.kind}`], `「${target.title}」`),
+    quoteBody && target.kind !== 'message' ? h('p', { class: 'rm-qbody', text: quoteBody.length > 280 ? `${quoteBody.slice(0, 280)}…` : quoteBody }) : null);
+  const form = h('form', {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      if (send.disabled) return;
+      d.sending = true; sync();
+      try {
+        await api('POST', '/api/messages', { to: root.chief.dir, text: d.text.trim(), images: pics.count() ? pics.images() : undefined, replyTo: target.id });
+        state.drafts.delete(`reply:${target.id}`);
+        dlg.close();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        d.sending = false; sync(); refresh();
+      }
+    },
+  }, h('div', { class: 'rm-input' }, text), pics.strip, h('div', { class: 'rm-foot' }, h('button', { class: 'btn', type: 'button', text: 'やめる', onclick: () => dlg.close() }), pics.button, h('span', { class: 'key-hint', text: `Enter か ${MOD_ENTER} で送る・Esc で閉じる` }), send));
+  pics.attach(text, form);
+  dlg.replaceChildren(
+    h('h3', { id: 'reply-modal-title', class: 'rm-title', text: '返事する' }),
+    h('p', { class: 'rm-to' }, '宛先: ', chiefTag(root.chief.name), h('span', { class: 'rm-root', text: ` ・元の指示「${root.title}」の続き` })),
+    quote, form);
+  sync();
+  if (!dlg.open) dlg.showModal();
+  text.focus();
+}
 
 // ───── 作業セッションの質問（CoS がまだ受け箱に出していないもの。wq.js の workerQuestions） ─────
 // 要返事の列にカードで出す。答えは、その CoS 宛ての指示（POST /api/messages の worker 付き）として送り、CoS が cos send で作業セッションに渡す。
@@ -519,6 +573,7 @@ function nowText(root) {
   if (s.turn === 'you') return `あなたの番: ${s.item.title}`;
   if (s.turn === 'done') return `完了: ${s.item.title}`;
   if (s.turn === 'quiet') return `最後の知らせ ${when(s.at)}`;
+  if (s.why === 'followup') return s.item.status === 'open' ? 'CoS の番（続きの指示が未読）' : `CoS の番（続きの指示を読んだ・${when(s.at)}・まだ返事なし）`;
   if (s.why === 'answer') return `CoS の番（最後の答え ${when(s.at)}・まだ報告なし）`;
   if (s.why === 'tell') return `CoS の番（最後の知らせ ${when(s.at)}・締めの報告なし）`;
   return root.status === 'open' ? '' : 'CoS の番（まだ返事なし）';
@@ -536,6 +591,12 @@ function threadTimeline(id) {
   const t = state.threads.get(id);
   const below = new Set(t ? [...t.focus, ...t.unread].map((x) => x.id) : []);
   return h('ol', { class: 'timeline' }, log.map((x) => {
+    if (x.kind === 'message') { // あなたの続きの指示
+      const mine = [h('span', { class: 'tl-at', text: when(x.createdAt) }), h('span', { class: 'tl-kind', text: 'あなた' }), h('span', { class: 'tl-t', text: x.title }), h('span', { class: 'tl-ans', text: msgState(x) })];
+      return h('li', { class: `you${x.status === 'withdrawn' ? ' withdrawn' : ''}` }, h('details', { class: 'tl-item', id: `item-${x.id}` },
+        h('summary', { class: 'tl-line', title: '押すと本文' }, ...mine),
+        h('div', { class: 'tl-body' }, h('p', { class: 'body plain', text: x.body }), sentThumbs(x))));
+    }
     const ans = answerText(x);
     const head = [
       h('span', { class: 'tl-at', text: when(x.createdAt) }),
@@ -547,7 +608,7 @@ function threadTimeline(id) {
     if (below.has(x.id) || x.status === 'withdrawn') return h('li', { class: cls }, h('div', { class: 'tl-line' }, ...head));
     return h('li', { class: cls }, h('details', { class: 'tl-item', id: `item-${x.id}` },
       h('summary', { class: 'tl-line', title: '押すと本文' }, ...head),
-      h('div', { class: 'tl-body' }, bodyBlock(x, false) || h('p', { class: 'body plain', text: '（本文なし）' }), linksBlock(x))));
+      h('div', { class: 'tl-body' }, bodyBlock(x, false) || h('p', { class: 'body plain', text: '（本文なし）' }), linksBlock(x), h('p', { class: 'reply-line' }, replyButton(x)))));
   }));
 }
 const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ' };
@@ -574,7 +635,8 @@ function msgRow(item) {
     h('div', { class: 'inner' },
       h('p', { class: 'body plain', text: item.body }),
       sentThumbs(item),
-      threadTimeline(item.id)));
+      threadTimeline(item.id),
+      h('p', { class: 'reply-line' }, replyButton(item))));
   det.addEventListener('toggle', () => {
     if (det.open === state.openCards.has(key)) return;
     if (det.open) state.openCards.add(key); else state.openCards.delete(key);
@@ -1009,7 +1071,7 @@ function render() {
   // 完了の行と、最後の出来事が 24 時間より前の静かな行は、下に畳む（件数だけ出し、押すと開く。新しい 30 件まで）。
   // ただし CoS がまだ読んでいない指示・作業中の指示は畳まない。完了の行も、締めの報告が未読のうち（24 時間以内）は畳まない。
   // 未読の読むだけが残っていても、最後の出来事が 24 時間より前なら畳む（読まずに置いた古い知らせで、この場所を埋めない）。
-  const msgsAll = all.filter((x) => x.kind === 'message' && seen(x)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const msgsAll = all.filter((x) => x.kind === 'message' && !x.replyTo && seen(x)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const thr = (m) => T.byRoot.get(m.id);
   const yours = msgsAll.filter((m) => thr(m)?.focus.length).sort((a, b) => String(thr(a).at).localeCompare(String(thr(b).at)));
   const restMsgs = msgsAll.filter((m) => !thr(m)?.focus.length);

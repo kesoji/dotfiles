@@ -8,7 +8,7 @@
 //     items     その指示につながる項目（取り下げたものを除く・古い順）
 //     focus     手が要る項目（未対応の要返事・確認依頼・やること）。送った指示の行の中にカードで出す
 //     unread    未読の読むだけ（この画面で開いて既読にした kept も含む）。送った指示の行の中に1行で出す
-//     prev      それ以外（済んだ項目・既読の読むだけ）。行を開いた中の時系列にだけ出る
+//     prev      それ以外（済んだ項目・既読の読むだけ・ユーザーの続きの指示）。行を開いた中の時系列にだけ出る
 //     at        手が要る項目のうちいちばん古いものの時刻（無ければ未読の読むだけ・無ければ最初の項目）。「あなたの番」の行の並びに使う
 //   inThread  指示につながる項目の id（取り下げたものも含む）。列（要返事・確認依頼・やること・読むだけ・済んだもの）には出さない
 //   byRoot    指示の id → スレッド
@@ -22,7 +22,7 @@ function buildThreads(items, opts) {
   const groups = new Map();
   const inThread = new Set();
   for (const x of items) {
-    if (!x.replyTo || x.kind === 'message') continue;
+    if (!x.replyTo) continue;
     const root = byId.get(x.replyTo);
     if (!root || root.kind !== 'message') continue;
     inThread.add(x.id);
@@ -46,9 +46,9 @@ function buildThreads(items, opts) {
 // ───── スレッドの「いまどうなったか」 ─────
 // 画面（送った指示の行・スレッドの見出し）と cos status（threadsWaitingCos）が同じこの関数を使う。DOM に触らない。
 
-// 指示につながる項目を、取り下げたものも含めて古い順に（時系列で読むため。取り下げは画面で薄く出す）
+// 指示につながる項目（ユーザーの続きの指示も）を、取り下げたものも含めて古い順に（時系列で読むため。取り下げは画面で薄く出す）
 function threadLog(items, rootId) {
-  return items.filter((x) => x.replyTo === rootId && x.kind !== 'message')
+  return items.filter((x) => x.replyTo === rootId)
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
 }
 
@@ -71,7 +71,7 @@ function answerText(x) {
 // スレッドのいまの番。{ turn, why, item, at }
 //   turn 'you'  未対応の要返事・確認依頼・やることがある（item はいちばん古いもの）
 //        'done' 最後の出来事が締めの報告（closes の付いた tell）。item はその tell
-//        'cos'  それ以外。why 'answer'＝最後がユーザーの答え（at はその時刻）・'tell'＝最後が締めでない読むだけ・'none'＝続きがまだ無い
+//        'cos'  それ以外。why 'followup'＝最後がユーザーの続きの指示（at はその時刻。取り下げでなければ、完了していたスレッドもここに戻る）・'answer'＝最後がユーザーの答え（at はその時刻）・'tell'＝最後が締めでない読むだけ・'none'＝続きがまだ無い
 //        'quiet' 最後が締めでない読むだけで、それが nowMs から QUIET_MS（24 時間）より前（why 'old-tell'）。
 //               締めの印ができる前の古いスレッドに「CoS の番」を出し続けないため、番は出さない。最後がユーザーの答えなら古くても 'cos' のまま。
 // 出来事は、CoS の項目が出た時刻と、ユーザーが答えた時刻。取り下げた項目は数えない。nowMs を渡さなければ 'quiet' にしない。
@@ -82,12 +82,13 @@ function threadState(root, items, nowMs) {
   if (wait) return { turn: 'you', why: 'wait', item: wait, at: wait.createdAt };
   const ev = [];
   for (const x of log) {
-    ev.push({ at: String(x.createdAt), who: 'cos', item: x });
+    ev.push({ at: String(x.createdAt), who: x.kind === 'message' ? 'you' : 'cos', item: x });
     if (x.status === 'answered' && x.answer && x.answer.at) ev.push({ at: String(x.answer.at), who: 'you', item: x });
   }
   if (!ev.length) return { turn: 'cos', why: 'none', item: null, at: (root && (root.readAt || root.createdAt)) || null };
   ev.sort((a, b) => a.at.localeCompare(b.at));
   const last = ev[ev.length - 1];
+  if (last.who === 'you' && last.item.kind === 'message') return { turn: 'cos', why: 'followup', item: last.item, at: last.at };
   if (last.who === 'you') return { turn: 'cos', why: 'answer', item: last.item, at: last.at };
   if (last.item.kind === 'tell' && last.item.closes) return { turn: 'done', why: 'closes', item: last.item, at: last.at };
   if (nowMs != null && nowMs - Date.parse(last.at) > QUIET_MS) return { turn: 'quiet', why: 'old-tell', item: last.item, at: last.at };
