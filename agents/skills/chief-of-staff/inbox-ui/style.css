@@ -154,6 +154,8 @@ h2 small { font-weight: normal; color: var(--sub); }
 .fold-btn { border: 0; background: none; padding: 2px 0; margin-top: 2px; cursor: pointer; color: var(--sub); font-size: 13px; }
 .fold-btn::before { content: "▸ "; }
 .fold.open > .fold-btn::before { content: "▾ "; }
+.fold-btn[hidden] { display: none; }
+.fold-top { margin: 0 0 2px; } /* 開いているあいだ本文の上に出る「本文を閉じる」 */
 .fold-btn:hover { color: var(--accent); }
 
 .links { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 0; }

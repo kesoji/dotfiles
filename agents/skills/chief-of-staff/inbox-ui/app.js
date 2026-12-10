@@ -260,27 +260,51 @@ foldAllBtn.addEventListener('click', () => {
 });
 
 // 本文。長い本文は、カードでは最初の約2行だけを出し、2行目の途中から下へ透明にしていく（題と選択肢を先に見せる）。
-// 「本文を開く」か薄くなっている本文を押すと全部が開き、「閉じる」で戻る。開閉は state.openBodies に覚える（描き直しても保つ）。
-// preview: false（1行の項目を開いたときの本文）は、開いた時点で全部を出す。
+// 「▸ 本文を開く」か薄くなっている本文を押すと全部が開く。開いたら本文の上と下に「▾ 本文を閉じる」を出し、どちらでも閉じられる。
+// 押したボタンの場所で開閉を続けられるよう、開け閉めの後は、代わりに出たボタンが押したボタンと同じ高さに来るようにスクロールを合わせる
+// （開く → 上の「閉じる」がそこに来る・閉じる → 「開く」がそこに来る）。開閉は state.openBodies に覚える（描き直しても保つ）。
+// preview: false（1行の項目を開いたときの本文・時系列の1件）は、開いた時点で全部を出す（開閉のボタンは無い）。
 function bodyBlock(item, preview = true) {
   if (!item.body || !item.body.trim()) return null;
   const body = h('div', { class: 'body' }, markdown(item.body, item.repo));
   if (!preview || !(item.body.length > 700 || item.body.split('\n').length > 14)) return body;
+  const top = h('button', { class: 'fold-btn fold-top', type: 'button', text: '本文を閉じる', 'aria-expanded': 'true' });
   const btn = h('button', { class: 'fold-btn', type: 'button' });
-  const wrap = h('div', { class: 'fold' }, body, btn);
+  const wrap = h('div', { class: 'fold' }, top, body, btn);
   const set = (open) => {
     wrap.classList.toggle('open', open);
-    btn.textContent = open ? '閉じる' : '本文を開く';
+    top.hidden = !open;
+    btn.textContent = open ? '本文を閉じる' : '本文を開く';
     btn.setAttribute('aria-expanded', String(open));
     if (open) state.openBodies.add(item.id); else state.openBodies.delete(item.id);
   };
-  btn.addEventListener('click', () => set(!wrap.classList.contains('open')));
+  // from（押したボタン）の画面の高さに、開閉の後に出ているボタン（開いたら上の「閉じる」・閉じたら「開く」）を合わせる
+  const toggleAt = (from) => {
+    const y = from.getBoundingClientRect().top;
+    const open = !wrap.classList.contains('open');
+    set(open);
+    const to = open ? top : btn;
+    keepAt(to, y);
+    to.focus({ preventScroll: true });
+  };
+  top.addEventListener('click', () => toggleAt(top));
+  btn.addEventListener('click', () => toggleAt(btn));
   body.addEventListener('click', (e) => { // 薄くなっている本文を押しても開く（中のリンクはそのまま開く）
     if (wrap.classList.contains('open') || e.target.closest('a')) return;
     set(true);
   });
   set(state.openBodies.has(item.id));
   return wrap;
+}
+// el の画面の高さが y になるようにスクロールする（スクロールする入れ物＝構成図のポップアップなどがあればその中、無ければページ）
+function keepAt(el, y) {
+  const dy = el.getBoundingClientRect().top - y;
+  if (!dy) return;
+  for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+    const oy = getComputedStyle(p).overflowY;
+    if ((oy === 'auto' || oy === 'scroll') && p.scrollHeight > p.clientHeight) { p.scrollTop += dy; return; }
+  }
+  window.scrollBy(0, dy);
 }
 
 // 手元のファイルのリンクは、もう片方のホスト名（127.0.0.1 ⇄ localhost）の URL で開く。同じサーバーだがオリジンが別なので、
