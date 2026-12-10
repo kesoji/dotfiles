@@ -2014,7 +2014,7 @@ function cmdSpawn(argv) {
   if (where === 'worktree') console.log(`  作業ツリー: ${cwd}（ブランチ ${branch}・base ${base.slice(0, 10)}）`);
   else console.log(`  作業ツリー: ${cwd}（ブランチなし・detached ${base.slice(0, 10)}・準備 ${setup === 'true' ? 'なし' : setup}）`);
   console.log(`  依頼書: ${briefFile}\n  報告書: ${reportFile}`);
-  console.log('見張りがまだなら cos watch を裏で走らせてください。');
+  console.log('見張りがまだなら cos watch を裏で走らせてください（ステータスラインに「[CoS] 見張り ● mod」と出ていれば張らない）。');
   if (openPr) return openPr();
 }
 
@@ -3267,7 +3267,7 @@ function reorientText(ctx, { header, notes = [], retroIsDue, inputErr }) {
     ...dueTodoNotes(ctx),
     '1. chief-of-staff スキル（~/.claude/skills/chief-of-staff/SKILL.md）を読み直す。',
     rules ? `2. このリポジトリの CoS の決まり（${rules}）を読み直す。` : '2. リポジトリに .claude/cos.json の chiefRules があれば読み直す。',
-    '3. 下の一覧で依頼中の作業セッションを確かめ、`cos watch` が裏で動いていなければ run_in_background で張り直す（作業セッションが0本でも張る＝振り返りの期限も見張っている）。',
+    '3. 下の一覧で依頼中の作業セッションを確かめ、`cos watch` が裏で動いていなければ run_in_background で張り直す（作業セッションが0本でも張る＝振り返りの期限も見張っている）。ステータスラインに「[CoS] 見張り ● mod」か「◐」と出ていれば、cos-watch の mod が見張っているので張らない。',
     '4. ユーザーとの決定は ROADMAP などの耐久層に残っているので、要約に無いことは推測せずそこから引く。',
     ...(retroIsDue ? ['5. 週1回の振り返りの期限を過ぎています。ユーザーとの話の区切りで、スキルの「週1回の振り返り」に沿って進める。'] : []),
     ...(inputErr ? [`（フックの入力が読めませんでした: ${inputErr}）`] : []),
@@ -4389,7 +4389,7 @@ export function pendingHookText(items, chiefDir, maxTitles = 5) {
   if (xs.length === 0) return null;
   const lines = xs.slice(0, maxTitles).map((x) => `- ${x.id}「${x.title}」`);
   if (xs.length > maxTitles) lines.push(`- ほか ${xs.length - maxTitles} 件`);
-  return [`受け箱に答えが付いて未読の項目が ${xs.length} 件あります（cos inbox）。cos watch を張って受け取ってください（run_in_background で。動いていれば張らなくてよい）。`, ...lines].join('\n');
+  return [`受け箱に答えが付いて未読の項目が ${xs.length} 件あります（cos inbox）。cos watch を張って受け取ってください（run_in_background で。動いていれば張らなくてよい。ステータスラインに「[CoS] 見張り ● mod」と出ていれば mod が渡すので張らない）。`, ...lines].join('\n');
 }
 
 // cos inbox pending-hook: chief-settings.json の UserPromptSubmit から呼ぶ。どの CoS かは COS_ROOT（cos chief が入れる）、
