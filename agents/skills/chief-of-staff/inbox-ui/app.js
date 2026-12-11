@@ -109,6 +109,8 @@ function refresh() { // 全件を取り直す。取り直している最中に�
       state.counts = j.counts;
       state.staleAskDays = j.staleAskDays ?? 3;
       render();
+      webNotify.scan(state.items, workerQuestions(state.chiefs, state.items)); // 新しく届いた手の要るものを通知する（notify.js）
+      webNotify.openFromUrl(); // ?item=<id>（terminal-notifier の通知から開いた）
     } catch (e) {
       showError(`受け箱を読めません: ${e.message}`);
     } finally {
@@ -139,18 +141,26 @@ function setConn(s) {
   el.dataset.state = s;
   el.textContent = { live: '同期中', lost: '切れました。つなぎ直しています…', connecting: 'つないでいます…' }[s];
 }
+// 通知を出せる（notify.js の webNotify.enabled）あいだは ?notify=1 でつなぐ＝サーバーが数え、CLI は macOS の通知を出さない。
+// 通知を入れる・切るたびに、つなぎ直して申告し直す。
+let es = null;
 function connect() {
-  const es = new EventSource('/api/events');
-  es.addEventListener('hello', () => { setConn('live'); refresh(); });
-  es.addEventListener('change', () => refresh());
-  es.onerror = () => {
+  if (es) es.close();
+  const me = new EventSource(webNotify.enabled() ? '/api/events?notify=1' : '/api/events');
+  es = me;
+  me.addEventListener('hello', () => { setConn('live'); webNotify.connected(); refresh(); });
+  me.addEventListener('change', () => refresh());
+  me.addEventListener('alert', (e) => { try { webNotify.alert(JSON.parse(e.data)); } catch { /* 読めない知らせは捨てる */ } });
+  me.onerror = () => {
+    if (es !== me) return;
     setConn('lost');
-    if (es.readyState === EventSource.CLOSED) { // ブラウザがつなぎ直しをやめたときは自分でやり直す
-      es.close();
-      setTimeout(connect, 1500);
+    if (me.readyState === EventSource.CLOSED) { // ブラウザがつなぎ直しをやめたときは自分でやり直す
+      me.close();
+      setTimeout(() => { if (es === me) connect(); }, 1500);
     }
   };
 }
+webNotify.onChange = () => connect();
 
 // ───── 複数行の入力欄 ─────
 // Enter で送る・Shift+Enter で改行。⌘Enter（Mac 以外は Ctrl+Enter）でも送る。
@@ -1187,6 +1197,7 @@ function render() {
   }
   if (state.openCards.size !== before) saveOpenCards();
   if (!foldAllBtn.isConnected) $('conn').before(foldAllBtn);
+  if (!webNotify.btn.isConnected) $('conn').before(webNotify.btn);
   syncFoldAll();
   syncWorkerPop(); // 構成図のポップアップが開いていれば、中身を今の項目に合わせる（wpop.js）
   paintMorning(); // 一番上の「おはよう」・今朝のまとめ（morning.js）

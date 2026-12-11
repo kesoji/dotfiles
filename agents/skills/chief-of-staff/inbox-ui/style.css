@@ -129,6 +129,12 @@ h2 small { font-weight: normal; color: var(--sub); }
 .col-n:empty { display: none; }
 .fold-all { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 0 10px; font-size: 12px; cursor: pointer; color: var(--sub); white-space: nowrap; margin-left: auto; }
 .fold-all[hidden] { display: none; }
+/* 画面からの通知の入・切（notify.js）。入は緑の点・拒まれているときは赤の点 */
+.notify-btn { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 0 10px; font-size: 12px; cursor: pointer; color: var(--sub); white-space: nowrap; }
+.notify-btn[hidden] { display: none; }
+.notify-btn::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; background: var(--tell); }
+.notify-btn[data-state="on"]::before { background: var(--ok); }
+.notify-btn[data-state="denied"]::before { background: var(--danger); }
 
 .body { overflow-wrap: anywhere; }
 .body > :first-child { margin-top: 0; }

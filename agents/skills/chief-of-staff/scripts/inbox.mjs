@@ -791,15 +791,121 @@ export function upgradeItem(j) {
   }
 }
 
-// 新しい要返事・確認依頼・やることを知らせるコマンド（herdr の通知と macOS の通知の両方を出す）。
-export function notifyCommands(item, platform) {
+// 新しい要返事・確認依頼・やることを知らせるコマンド（herdr の通知と macOS の通知）。
+// macOS の通知は、osascript だと送り主が「スクリプトエディタ」になり、押すとスクリプトエディタが開く。そこで:
+//   web: 受け箱の画面が開いていて通知を出せる（webNotifyActive）なら、macOS の通知は画面（Web Notifications）に任せて出さない。
+//   tn:  terminal-notifier があれば（{ bin, url }）、osascript の代わりにそれで出す（押すと url＝受け箱の画面のその項目が開く）。
+export function notifyCommands(item, platform, { web = false, tn = null } = {}) {
   const title = `${KIND_LABEL[item.kind]}（${item.chief.name}）`;
   const cmds = [['herdr', ['notification', 'show', title, '--body', item.title, '--sound', 'request']]];
-  if (platform === 'darwin') {
-    const q = (s) => `"${String(s).replace(/[\\"]/g, '\\$&')}"`;
-    cmds.push(['osascript', ['-e', `display notification ${q(item.title)} with title ${q(`CoS 受け箱: ${title}`)}`]]);
-  }
+  if (platform === 'darwin' && !web) cmds.push(macNotifyCommand(`CoS 受け箱: ${title}`, item.title, { tn, group: item.id }));
   return cmds;
+}
+
+// macOS の通知1つを出すコマンド。tn（{ bin, url }）があれば terminal-notifier、無ければ osascript。sound は osascript の音の名前（無ければ鳴らさない）。
+export function macNotifyCommand(title, body, { tn = null, sound = null, group = null } = {}) {
+  if (tn?.bin) {
+    return [tn.bin, ['-title', String(title), '-message', String(body || ' '), ...(tn.url ? ['-open', tn.url] : []), ...(group ? ['-group', `cos-${group}`] : []), ...(sound ? ['-sound', sound] : [])]];
+  }
+  const q = (s) => `"${String(s).replace(/[\\"]/g, '\\$&')}"`;
+  return ['osascript', ['-e', `display notification ${q(body)} with title ${q(title)}${sound ? ` sound name ${q(sound)}` : ''}`]];
+}
+
+// PATH の上の実行ファイル（terminal-notifier を探す）。無ければ null。
+export function binOnPath(name, pathEnv = process.env.PATH, exists = existsSync) {
+  for (const d of String(pathEnv ?? '').split(':')) {
+    if (d && isAbsolute(d) && exists(join(d, name))) return join(d, name);
+  }
+  return null;
+}
+
+// ───────── 画面の通知（Web Notifications） ─────────
+// 画面（inbox-ui/notify.js）は、ユーザーが通知を許可して入にしていると、/api/events に ?notify=1 を付けてつなぐ。
+// サーバーはその数を <受け箱>/.web/notify-<pid>-<port>.json に書き（つなぐ・切れるたびと、20 秒ごとの脈）、
+// CLI（cos ask など・cos alert）はそれを読んで、画面が通知を出せるあいだは osascript の通知を出さない。
+// サーバーが落ちた（pid が無い）・脈が古い・読めないときは「出せない」とみなす＝今までどおり osascript で出す。
+// 置き場所を下のディレクトリ（.web）にするのは、脈で受け箱のディレクトリの更新時刻を変えない（watchInbox が画面に change を送らない）ため。
+export const WEB_NOTIFY_STALE_SEC = 90;
+const webDir = (dir) => join(dir, '.web');
+const webNotifyFile = (dir, pid, port) => join(webDir(dir), `notify-${pid}-${port}.json`);
+
+export function writeWebNotify(dir, { pid = process.pid, port, clients, nowMs = Date.now() }) {
+  try {
+    const f = webNotifyFile(dir, pid, port);
+    mkdirSync(webDir(dir), { recursive: true });
+    writeFileSync(`${f}.tmp`, `${JSON.stringify({ pid, port, clients, beatAt: new Date(nowMs).toISOString() })}\n`);
+    renameSync(`${f}.tmp`, f);
+  } catch {
+    // 書けなければ CLI は osascript に倒れる
+  }
+}
+
+export function clearWebNotify(dir, { pid = process.pid, port }) {
+  rmSync(webNotifyFile(dir, pid, port), { force: true });
+}
+
+// 通知を出せる画面の数（動いているサーバーぶんの合計）。
+export function webNotifyClients(dir, { nowMs = Date.now(), alive = pidAlive } = {}) {
+  let n = 0;
+  let names = [];
+  try {
+    names = readdirSync(webDir(dir));
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    if (!/^notify-\d+-\d+\.json$/.test(name)) continue;
+    try {
+      const j = JSON.parse(readFileSync(join(webDir(dir), name), 'utf8'));
+      if (!alive(j.pid) || !(nowMs - Date.parse(j.beatAt) < WEB_NOTIFY_STALE_SEC * 1000)) continue;
+      n += Math.max(0, Number(j.clients) || 0);
+    } catch {
+      // 読めないものは数えない
+    }
+  }
+  return n;
+}
+export const webNotifyActive = (dir, opts) => webNotifyClients(dir, opts) > 0;
+
+// 急ぎの知らせ（cos alert・cos watch の音と通知）を画面に渡す。<受け箱>/.web/alerts/<時刻>-<乱数>.json に1件1ファイルで置き、
+// サーバーが拾って SSE の alert で画面に送る（送ったら消す）。{ title, body, level, kind?, worker?, chiefDir? }。置けたら true。
+// kind は cos watch の知らせの種類（question なら画面は作業セッションの質問のカードと同じ通知として扱う）。
+export const WEB_ALERT_TTL_SEC = 120;
+export function postWebAlert(dir, alert, { nowMs = Date.now(), rand = Math.random } = {}) {
+  try {
+    const d = join(webDir(dir), 'alerts');
+    mkdirSync(d, { recursive: true });
+    const id = `${nowMs}-${Math.floor(rand() * 1e9).toString(36)}`;
+    const f = join(d, `${id}.json`);
+    writeFileSync(`${f}.tmp`, `${JSON.stringify({ id, at: new Date(nowMs).toISOString(), title: String(alert.title), body: String(alert.body ?? ''), level: alert.level === 'info' ? 'info' : 'urgent', kind: alert.kind ?? null, worker: alert.worker ?? null, chiefDir: alert.chiefDir ?? null })}\n`);
+    renameSync(`${f}.tmp`, f);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 置かれた急ぎの知らせを取り出して消す。古すぎるもの（WEB_ALERT_TTL_SEC より前）は送らずに消す。
+export function takeWebAlerts(dir, { nowMs = Date.now() } = {}) {
+  const d = join(webDir(dir), 'alerts');
+  let names = [];
+  try {
+    names = readdirSync(d);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names.filter((x) => x.endsWith('.json')).sort()) {
+    const f = join(d, name);
+    try {
+      const j = JSON.parse(readFileSync(f, 'utf8'));
+      if (nowMs - Date.parse(j.at) < WEB_ALERT_TTL_SEC * 1000) out.push(j);
+    } catch {
+      // 読めないものは捨てる
+    }
+    rmSync(f, { force: true });
+  }
+  return out;
 }
 
 // ───────── 置き場所の読み書き ─────────
@@ -1008,13 +1114,17 @@ export function inboxStamp(dir) {
 }
 
 // 新しい要返事・確認依頼・やることを知らせる。失敗しても投げない。COS_INBOX_NOTIFY=0 で出さない（試験用）。
-export function notifyNew(item, env = process.env) {
+// 受け箱の画面が通知を出せるあいだは、macOS の通知は画面に任せる（返す via に web）。画面は項目が増えたのを SSE で知って自分で出す。
+export function notifyNew(item, env = process.env, { dir = inboxDir(env), platform = process.platform } = {}) {
   if (env.COS_INBOX_NOTIFY === '0' || !(WAITING_KINDS.includes(item.kind) || item.kind === 'brief')) return [];
-  const via = [];
-  for (const [bin, args] of notifyCommands(item, process.platform)) {
+  const web = platform === 'darwin' && webNotifyActive(dir);
+  const tnBin = platform === 'darwin' && !web ? binOnPath('terminal-notifier', env.PATH) : null;
+  const tn = tnBin ? { bin: tnBin, url: `${serverInfo(dir)?.url ?? `http://127.0.0.1:${INBOX_DEFAULT_PORT}/`}?item=${encodeURIComponent(item.id)}` } : null;
+  const via = web ? ['web'] : [];
+  for (const [bin, args] of notifyCommands(item, platform, { web, tn })) {
     try {
       execFileSync(bin, args, { stdio: 'ignore', timeout: 10_000 });
-      via.push(bin);
+      via.push(basename(bin));
     } catch {
       // 片方が出せなくても、もう片方は出す
     }
@@ -1507,11 +1617,22 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
     rev++;
     for (const res of clients) push(res, 'change', { rev });
   };
+  // 通知を出せる画面（?notify=1 でつないだもの）の数を、CLI が読む記録に書く（webNotifyClients）
+  const notifyCount = () => [...clients].filter((r) => r.cosNotify).length;
+  const beatNotify = () => {
+    if (server.listening) writeWebNotify(dir, { port: server.address().port, clients: notifyCount() });
+  };
+  // 急ぎの知らせ（cos alert が <受け箱>/.web/alerts/ に置く）を拾って、つないでいる画面に alert で送る
+  const alertPoll = setInterval(() => {
+    if (!clients.size) return;
+    for (const a of takeWebAlerts(dir)) for (const res of clients) push(res, 'alert', a);
+  }, 1000);
   const stopWatch = watchInbox(dir, changed);
   // TODO ファイル（CoS がコマンドで・ユーザーが手で書き換える）の変更も同じ change で知らせる
   const stopTodoWatch = watchTodoFiles(() => (chiefs ?? (() => listChiefs(chiefsDir())))().flatMap((c) => todoFilesOf(c.dir, homedir())), changed);
   const beat = setInterval(() => {
     for (const res of clients) res.write(': ping\n\n');
+    beatNotify();
   }, 20_000);
   const server = createServer((req, res) => {
     const ok = allowed();
@@ -1522,8 +1643,13 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
         res.write('retry: 1000\n\n');
         push(res, 'hello', { rev });
+        res.cosNotify = url.searchParams.get('notify') === '1';
         clients.add(res);
-        req.on('close', () => clients.delete(res));
+        if (res.cosNotify) beatNotify();
+        req.on('close', () => {
+          clients.delete(res);
+          if (res.cosNotify) beatNotify();
+        });
         return undefined;
       }
       if (req.method === 'GET') {
@@ -1565,7 +1691,17 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
     stopWatch();
     stopTodoWatch();
     clearInterval(beat);
+    clearInterval(alertPoll);
     for (const res of clients) res.end();
+    try {
+      clearWebNotify(dir, { port: listenPort });
+    } catch {
+      // 消せなくても、脈が古くなれば CLI は数えない
+    }
+  });
+  let listenPort = port;
+  server.on('listening', () => {
+    listenPort = server.address().port;
   });
   server.listen(port, host);
   return server;
@@ -1804,6 +1940,36 @@ export function selfTestInbox(assert) {
   assert(notifyCommands(review, 'linux').length === 1 && notifyNew(tell, {}).length === 0 && notifyNew(ask, { COS_INBOX_NOTIFY: '0' }).length === 0 && notifyNew(todo, { COS_INBOX_NOTIFY: '0' }).length === 0, 'inbox: tell は知らせない・止められる');
   assert(notifyCommands(todo, 'linux')[0][1].join(' ') === 'notification show やること（cos-main） --body API を有効にして試す --sound request', 'inbox: やることの知らせ');
   assert(notifyCommands({ ...ask, title: 'a"b\\c' }, 'darwin')[1][1][1].includes('"a\\"b\\\\c"'), 'inbox: 通知の文のエスケープ');
+  // 受け箱の画面が通知を出せるあいだは macOS の通知を出さない・terminal-notifier があれば押すと画面のその項目が開く
+  assert(notifyCommands(ask, 'darwin', { web: true }).length === 1 && notifyCommands(ask, 'darwin', { web: true })[0][0] === 'herdr', 'inbox: 画面が通知を出せるあいだは osascript を出さない');
+  {
+    const tnc = notifyCommands(ask, 'darwin', { tn: { bin: '/x/terminal-notifier', url: 'http://127.0.0.1:7788/?item=i1' } })[1];
+    assert(tnc[0] === '/x/terminal-notifier' && tnc[1].join(' ').includes('-open http://127.0.0.1:7788/?item=i1') && tnc[1].includes('-title'), `inbox: terminal-notifier の知らせ ${JSON.stringify(tnc)}`);
+    assert(binOnPath('terminal-notifier', '/a:/b', (f) => f === '/b/terminal-notifier') === '/b/terminal-notifier' && binOnPath('terminal-notifier', 'rel:/a', () => false) === null, 'inbox: PATH から探す');
+    const wd = mkdtempSync(join(tmpdir(), 'cos-webnotify-'));
+    try {
+      const T = Date.parse('2026-12-11T10:00:00Z');
+      assert(webNotifyClients(wd) === 0 && webNotifyClients(join(wd, 'none')) === 0, 'inbox: 記録が無ければ画面は通知を出せない');
+      writeWebNotify(wd, { pid: 111, port: 7788, clients: 2, nowMs: T });
+      writeWebNotify(wd, { pid: 222, port: 7799, clients: 1, nowMs: T });
+      writeWebNotify(wd, { pid: 333, port: 7800, clients: 5, nowMs: T });
+      const alive = (pid) => pid !== 333;
+      assert(webNotifyClients(wd, { nowMs: T + 1000, alive }) === 3, 'inbox: 動いているサーバーぶんの、通知を出せる画面の数');
+      assert(webNotifyClients(wd, { nowMs: T + (WEB_NOTIFY_STALE_SEC + 1) * 1000, alive }) === 0, 'inbox: 脈が古ければ数えない（osascript に倒す）');
+      writeWebNotify(wd, { pid: 111, port: 7788, clients: 0, nowMs: T });
+      clearWebNotify(wd, { pid: 222, port: 7799 });
+      assert(!webNotifyActive(wd, { nowMs: T + 1000, alive }), 'inbox: 画面が閉じた・サーバーが止まった');
+      writeFileSync(join(wd, '.web', 'notify-9-9.json'), 'こわれた');
+      assert(webNotifyClients(wd, { nowMs: T + 1000, alive }) === 0, 'inbox: 読めない記録は数えない');
+      assert(listItems(wd).items.length === 0 && listItems(wd).skipped.length === 0, 'inbox: 画面の通知の記録は項目として読まない');
+      assert(postWebAlert(wd, { title: 'w1 質問', body: 'b', level: 'info', kind: 'question', worker: 'w1', chiefDir: '/c' }, { nowMs: T }) && postWebAlert(wd, { title: '古い', level: 'x' }, { nowMs: T - (WEB_ALERT_TTL_SEC + 1) * 1000 }), 'inbox: 急ぎの知らせを置く');
+      const got = takeWebAlerts(wd, { nowMs: T + 500 });
+      assert(got.length === 1 && got[0].title === 'w1 質問' && got[0].level === 'info' && got[0].worker === 'w1' && got[0].kind === 'question' && got[0].chiefDir === '/c', `inbox: 置いた知らせを取り出す・古いものは送らない ${JSON.stringify(got)}`);
+      assert(takeWebAlerts(wd, { nowMs: T + 600 }).length === 0 && readdirSync(join(wd, '.web', 'alerts')).length === 0, 'inbox: 取り出したら消す');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  }
 
   // launchd の plist
   const pl = servicePlist({ node: '/n/bin/node', script: '/h/.claude/skills/chief-of-staff/scripts/cos.mjs', port: 7788, log: '/h/Library/Logs/cos-inbox.log', home: '/h' });

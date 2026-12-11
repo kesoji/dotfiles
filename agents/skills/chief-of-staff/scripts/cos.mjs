@@ -86,6 +86,7 @@ import {
   messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
   briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
+  binOnPath, clearWebNotify, macNotifyCommand, postWebAlert, webNotifyActive,
 } from './inbox.mjs';
 import {
   TodoError, addTodoToFile, dueState, findTodo, parseTodos, readTodoFile, resolveTodoPath, setTodoDoneInFile, selfTestTodoFile, sortTodos, todoFilesOf,
@@ -372,13 +373,12 @@ export function alertThrottle(last, title, nowMs, windowMs) {
 }
 
 // 知らせの出し方。urgent は request の音・info は done の音。herdr が無いときの予備に macOS の通知。
-export function alertCommands(level, title, body, platform) {
+// web（受け箱の画面が通知を出せる）なら macOS の予備は出さない（画面が SSE の alert で出す。osascript の通知は押すとスクリプトエディタが開くため）。
+// tn（{ bin, url }）があれば、予備は osascript の代わりに terminal-notifier（押すと受け箱の画面が開く）。
+export function alertCommands(level, title, body, platform, { web = false, tn = null } = {}) {
   const sound = level === 'info' ? 'done' : 'request';
   const cmds = [['herdr', ['notification', 'show', title, '--body', body, '--sound', sound]]];
-  if (platform === 'darwin') {
-    const q = (s) => `"${String(s).replace(/[\\"]/g, '\\$&')}"`;
-    cmds.push(['osascript', ['-e', `display notification ${q(body)} with title ${q(title)} sound name ${q(level === 'info' ? 'Glass' : 'Sosumi')}`]]);
-  }
+  if (platform === 'darwin' && !web) cmds.push(macNotifyCommand(title, body, { tn, sound: level === 'info' ? 'Glass' : 'Sosumi' }));
   return cmds;
 }
 
@@ -2406,7 +2406,7 @@ async function cmdWatch(argv) {
         if (ev.status === 'gone' && closedNow.has(ev.id)) continue;
         const a = alertFor(ev, ctx.cfg.alertOn);
         if (!a) continue;
-        const r = sendAlert(ctx, { title: a.title, body: a.body, level: a.level, source: 'watch', windowMs: ctx.cfg.alertWindowMin * 60_000 });
+        const r = sendAlert(ctx, { title: a.title, body: a.body, level: a.level, source: 'watch', windowMs: ctx.cfg.alertWindowMin * 60_000, kind: a.kind, worker: ev.event ? null : ev.id, chiefDir: chiefOf(ctx).dir });
         rang.push(`${a.title}（${r.suppressed ? '同じ件を鳴らし済み' : r.fired ? a.level : '鳴らせなかった'}）`);
       }
       if (rang.length) say(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
@@ -2457,7 +2457,7 @@ function keepAwake(cur, enabled, active) {
 
 // 急ぎの知らせを鳴らす。失敗しても投げない（見張りや監視のスクリプトを止めない）。
 // ctx が null（git の外）なら重複の抑えと記録は飛ばす。返すのは { fired, via, suppressed }。
-function sendAlert(ctx, { title, body = '', level = 'urgent', source = 'cli', windowMs }) {
+function sendAlert(ctx, { title, body = '', level = 'urgent', source = 'cli', windowMs, kind = null, worker = null, chiefDir = null }) {
   let fire = true;
   if (ctx) {
     try {
@@ -2479,16 +2479,23 @@ function sendAlert(ctx, { title, body = '', level = 'urgent', source = 'cli', wi
   let via = null;
   const errs = [];
   if (fire) {
-    for (const [bin, args] of alertCommands(level, title, body, process.platform)) {
+    // 受け箱の画面が通知を出せるなら、画面にも渡す（macOS の予備は出さない）。渡せたら web も知らせた先に数える。
+    let web = false;
+    const idir = inboxDir();
+    if (process.platform === 'darwin' && webNotifyActive(idir)) web = postWebAlert(idir, { title, body, level, kind, worker, chiefDir });
+    const tnBin = process.platform === 'darwin' && !web ? binOnPath('terminal-notifier') : null;
+    const tn = tnBin ? { bin: tnBin, url: serverInfo(idir)?.url ?? `http://127.0.0.1:${INBOX_DEFAULT_PORT}/` } : null;
+    for (const [bin, args] of alertCommands(level, title, body, process.platform, { web, tn })) {
       try {
         execFileSync(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], timeout: 10_000 });
-        via = bin;
+        via = basename(bin);
         break;
       } catch (e) {
         const msg = e.code === 'ENOENT' ? '見つかりません' : String(e.stderr ?? '').trim().split('\n')[0] || `終了コード ${e.status ?? e.signal ?? '?'}`;
         errs.push(`${bin}: ${msg}`);
       }
     }
+    if (web) via = via ? `${via}＋web` : 'web';
     if (!via) {
       console.error(`cos alert: 知らせを出せませんでした（${errs.join(' / ')}）`);
       // 鳴らせなかった件は重複の記録から外す（次に打ったときは鳴らす）
@@ -4621,6 +4628,7 @@ function cmdInboxServe(argv) {
   });
   const stop = () => {
     clearServerInfo(dir, process.pid);
+    if (server.listening) clearWebNotify(dir, { port: server.address().port });
     process.exit(0);
   };
   process.on('SIGINT', stop);
@@ -5046,6 +5054,8 @@ function selfTestAlert(assert) {
   assert(alertCommands('info', 'T', 'B', 'linux')[0][1].at(-1) === 'done' && alertCommands('info', 'T', 'B', 'linux').length === 1, 'alert: info は done の音・macOS 以外は予備なし');
   assert(c[1][0] === 'osascript' && c[1][1][1].includes('with title "T"'), 'alert: macOS の予備');
   assert(alertCommands('urgent', 'a"b', 'c\\d', 'darwin')[1][1][1].startsWith('display notification "c\\\\d" with title "a\\"b"'), 'alert: osascript の引用');
+  assert(alertCommands('urgent', 'T', 'B', 'darwin', { web: true }).length === 1, 'alert: 受け箱の画面が通知を出せるあいだは macOS の予備を出さない');
+  { const t = alertCommands('info', 'T', 'B', 'darwin', { tn: { bin: '/x/terminal-notifier', url: 'http://127.0.0.1:7788/' } })[1]; assert(t[0] === '/x/terminal-notifier' && t[1].join(' ') === '-title T -message B -open http://127.0.0.1:7788/ -sound Glass', `alert: terminal-notifier の予備 ${JSON.stringify(t)}`); }
 }
 
 // cos direct: ユーザーが直接やり取りしている作業セッションでは、ターンの終わりで CoS を起こさない
