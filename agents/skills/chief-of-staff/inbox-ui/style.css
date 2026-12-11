@@ -1002,3 +1002,10 @@ main > .morning { flex: 1 1 100%; min-width: 0; margin-top: 14px; }
 .morning .mc-done > summary small { color: var(--sub); }
 .morning .mc-check { color: var(--ok); font-weight: 700; }
 .morning .mc-done-body { margin-top: 12px; }
+/* 今朝のまとめの行への FB（吹き出し。TODO の行の「話した指示」と同じ .bubble）。控えめに、送ったものがあれば色を付けて件数 */
+.morning .bl-fb { display: inline-flex; align-items: center; gap: 4px; border: 1px solid transparent; background: none; border-radius: 6px; padding: 0 6px; color: var(--sub); cursor: pointer; font: inherit; font-size: 12px; position: relative; }
+.morning .bl-fb:hover { border-color: var(--line); color: var(--accent); }
+.morning .bl-fb.has { color: var(--accent); font-weight: 600; }
+.morning .bl-fb .bubble { width: 12px; height: 9px; }
+.morning .bl-fb-unread { width: 6px; height: 6px; border-radius: 50%; background: var(--ask); display: inline-block; }
+.morning .bl[data-result]:not([data-result=""]) .bl-fb { opacity: 1; }

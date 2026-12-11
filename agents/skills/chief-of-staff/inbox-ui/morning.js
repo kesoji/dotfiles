@@ -6,7 +6,8 @@
 //   4. 終わり         全部の行を片付けたら「今朝の分は終わり ✓」の1行に縮む（押すと中身）
 // 宛先の CoS は、前に選んだもの（localStorage）→ cos-hub → CoS が1つならそれ。カードの下の「宛先」で変えられる。
 // 片付けた行は、構成図の「あなた」の今日のクリアと連続日数に数える（game.js の clearsByDay）。
-// app.js の関数（h・state・api・refresh・showError・chiefTag・inline・ago・load・save）と game.js の dayOf を使う。
+// 行の吹き出し（FB）は、その場のモーダル（app.js の openMessageModal）で、まとめを出した CoS への指示（briefLine 付き）を送る。行の片付けには触らない。
+// app.js の関数（h・state・api・refresh・showError・chiefTag・inline・ago・load・save・openMessageModal）と game.js の dayOf を使う。
 'use strict';
 
 const MORNING_DEFAULT = 'cos-hub'; // 既定の宛先（カードの「宛先」で変えると localStorage に覚える）
@@ -74,6 +75,28 @@ async function briefAct(item, line, choice) {
   }
 }
 
+// この行に送った FB（取り下げを除く・古い順）
+function lineFbs(item, l) {
+  return state.items.filter((m) => m.kind === 'message' && m.briefLine && m.briefLine.item === item.id && m.briefLine.line === l.id && m.status !== 'withdrawn')
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+const sectionTitle = (item, l) => (item.brief.sections.find((s) => s.lines.some((x) => x.id === l.id)) || {}).title || '';
+
+// 行への FB: その場のモーダル（app.js の openMessageModal＝スレッドの「返事する」と同じもの）で、まとめを出した CoS への指示として送る。
+// 行の片付け（済・あとで・要らない）と、まとめの状態には触らない。
+function openBriefFb(item, l) {
+  const fbs = lineFbs(item, l);
+  const quote = h('blockquote', { class: 'rm-quote' },
+    h('p', { class: 'rm-qhead' }, `今朝のまとめ・${sectionTitle(item, l)}`),
+    h('p', { class: 'rm-qbody', text: `${l.person ? `${l.person}: ` : ''}${l.text}${l.note ? `\n${l.note}` : ''}` }),
+    fbs.length ? h('p', { class: 'rm-qbody', text: `この行に送った FB ${fbs.length} 件（最後: ${ago(fbs[fbs.length - 1].createdAt)}・${fbs[fbs.length - 1].status === 'open' ? 'CoS は未読' : 'CoS が読んだ'}）` }) : null);
+  openMessageModal({
+    key: `brief-fb:${item.id}/${l.id}`, heading: 'この行について CoS に伝える', chief: item.chief, note: '今朝のまとめの行への FB', quote,
+    placeholder: '例: この種類は読まなくていい・もっと詳しく・誰に聞けばいい？（Enter で送る・Shift+Enter で改行）', label: '今朝のまとめの行への FB',
+    extra: { briefLine: { item: item.id, line: l.id } },
+  });
+}
+
 // 返事待ちの日数（waitSince があればそこから数える。無ければ CoS が書いた waitDays）
 function lineWaitDays(l) {
   if (l.waitSince) return Math.max(0, Math.floor((Date.now() - Date.parse(l.waitSince)) / 86400000));
@@ -92,6 +115,12 @@ function briefLineEl(item, l) {
     l.draft ? h('a', { class: 'bl-link draft', href: l.draft, target: '_blank', rel: 'noopener', text: '下書きを開く' }) : null,
     l.from ? h('span', { class: 'bl-carried', title: `前のまとめ（${l.from.split('/')[0]}）で「あとで」にした行`, text: '前回のあとで' }) : null,
     l.todo ? h('span', { class: 'bl-todo', title: `TODO の行「${l.todo.title || l.todo.id}」に紐づいている（済・要らないで、その行も済になる）`, text: '☑ TODO' }) : null,
+    (() => { // FB の吹き出し（送った件数）。片付けた行にも出す
+      const n = lineFbs(item, l);
+      const unread = n.some((m) => m.status === 'open');
+      return h('button', { class: `bl-fb${n.length ? ' has' : ''}`, type: 'button', 'aria-label': `この行について CoS に伝える: ${l.text}${n.length ? `（送った FB ${n.length} 件）` : ''}`, title: n.length ? `この行に FB を ${n.length} 件送った${unread ? '（CoS は未読あり）' : ''}。押すと続けて書ける` : 'この行について CoS に伝える（その場で書いて送る）', onclick: () => openBriefFb(item, l) },
+        h('i', { class: 'bubble', 'aria-hidden': 'true' }), n.length ? h('b', { text: String(n.length) }) : 'FB', unread ? h('span', { class: 'bl-fb-unread', 'aria-hidden': 'true' }) : null);
+    })(),
   ].filter(Boolean);
   const draft = l.draftText ? h('details', { class: 'bl-draft' },
     h('summary', { text: '下書きの文を見る' }),
@@ -208,7 +237,8 @@ function paintMorning(force = false) {
   const skipped = load(MORNING_SKIP_KEY) === today && !brief && !asked;
   const hide = Boolean(state.kind) || skipped || (!state.chiefs.length && !brief);
   const minute = Math.floor(Date.now() / 60000);
-  const sig = JSON.stringify([hide, today, brief && [brief.id, brief.status, brief.brief], asked && [asked.id, asked.status], target && [target.name, target.watch && target.watch.alive], state.chiefs.map((c) => c.name), morningUi.sending, [...state.busy].filter((k) => k.includes('/')), new Date().getHours() < 9, minute]);
+  const fbSig = brief ? state.items.filter((m) => m.kind === 'message' && m.briefLine && m.briefLine.item === brief.id).map((m) => [m.id, m.status]) : null;
+  const sig = JSON.stringify([hide, today, brief && [brief.id, brief.status, brief.brief], fbSig, asked && [asked.id, asked.status], target && [target.name, target.watch && target.watch.alive], state.chiefs.map((c) => c.name), morningUi.sending, [...state.busy].filter((k) => k.includes('/')), new Date().getHours() < 9, minute]);
   if (!force && sig === morningUi.sig) return;
   morningUi.sig = sig;
   el.hidden = hide;

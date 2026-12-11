@@ -451,9 +451,10 @@ function replyButton(target) {
   return h('button', { class: 'btn reply-btn', type: 'button', text: '返事する', title: 'この件への続きの指示を、その場で書いて送る', onclick: () => openReplyModal(target) });
 }
 let replyModal = null;
-function openReplyModal(target) {
-  const root = rootOf(target);
-  if (!root) { showError('元の指示が見つかりません'); return; }
+// その場で書いて送るモーダル（スレッドへの返事・今朝のまとめの行への FB が使う）。
+//   key: 書きかけの鍵・heading: 見出し・chief: 宛先の CoS（{ name, dir }）・note: 宛先の横の一言・quote: 上に出す引用（要素）・
+//   placeholder・label: 入力欄・extra: POST /api/messages に足すもの（replyTo・briefLine など）・onsent: 送った後
+function openMessageModal({ key, heading, chief, note, quote, placeholder, label, extra, onsent }) {
   if (!replyModal) {
     const dlg = h('dialog', { class: 'reply-modal', 'aria-labelledby': 'reply-modal-title' });
     dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); }); // 外（暗いところ）を押したら閉じる
@@ -461,25 +462,22 @@ function openReplyModal(target) {
     replyModal = dlg;
   }
   const dlg = replyModal;
-  const d = draftOf(`reply:${target.id}`);
+  const d = draftOf(key);
   if (!d.images) d.images = [];
   const send = h('button', { class: 'btn primary', type: 'submit', text: 'CoS に送る', title: `Enter か ${MOD_ENTER} でも送れる` });
   const sync = () => { send.disabled = d.sending || !(d.text.trim() || d.images.length); };
   const pics = imagePicker({ list: d.images, onchange: sync, onerror: showError });
-  const text = autoText({ value: d.text, placeholder: '返事を書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ）', label: 'CoS への返事', oninput: (v) => { d.text = v; sync(); }, onsubmit: () => form.requestSubmit() });
-  const quoteBody = String(target.body || '').trim();
-  const quote = h('blockquote', { class: 'rm-quote' },
-    h('p', { class: 'rm-qhead' }, target.kind === 'message' ? 'あなたの指示' : [chiefTag(target.chief.name), ` の${KIND_JA[target.kind] || target.kind}`], `「${target.title}」`),
-    quoteBody && target.kind !== 'message' ? h('p', { class: 'rm-qbody', text: quoteBody.length > 280 ? `${quoteBody.slice(0, 280)}…` : quoteBody }) : null);
+  const text = autoText({ value: d.text, placeholder, label, oninput: (v) => { d.text = v; sync(); }, onsubmit: () => form.requestSubmit() });
   const form = h('form', {
     onsubmit: async (e) => {
       e.preventDefault();
       if (send.disabled) return;
       d.sending = true; sync();
       try {
-        await api('POST', '/api/messages', { to: root.chief.dir, text: d.text.trim(), images: pics.count() ? pics.images() : undefined, replyTo: target.id });
-        state.drafts.delete(`reply:${target.id}`);
+        await api('POST', '/api/messages', { to: chief.dir, text: d.text.trim(), images: pics.count() ? pics.images() : undefined, ...extra });
+        state.drafts.delete(key);
         dlg.close();
+        if (onsent) onsent();
       } catch (err) {
         showError(err.message);
       } finally {
@@ -489,12 +487,24 @@ function openReplyModal(target) {
   }, h('div', { class: 'rm-input' }, text), pics.strip, h('div', { class: 'rm-foot' }, h('button', { class: 'btn', type: 'button', text: 'やめる', onclick: () => dlg.close() }), pics.button, h('span', { class: 'key-hint', text: `Enter か ${MOD_ENTER} で送る・Esc で閉じる` }), send));
   pics.attach(text, form);
   dlg.replaceChildren(
-    h('h3', { id: 'reply-modal-title', class: 'rm-title', text: '返事する' }),
-    h('p', { class: 'rm-to' }, '宛先: ', chiefTag(root.chief.name), h('span', { class: 'rm-root', text: ` ・元の指示「${root.title}」の続き` })),
+    h('h3', { id: 'reply-modal-title', class: 'rm-title', text: heading }),
+    h('p', { class: 'rm-to' }, '宛先: ', chiefTag(chief.name), note ? h('span', { class: 'rm-root', text: ` ・${note}` }) : null),
     quote, form);
   sync();
   if (!dlg.open) dlg.showModal();
   text.focus();
+}
+function openReplyModal(target) {
+  const root = rootOf(target);
+  if (!root) { showError('元の指示が見つかりません'); return; }
+  const quoteBody = String(target.body || '').trim();
+  const quote = h('blockquote', { class: 'rm-quote' },
+    h('p', { class: 'rm-qhead' }, target.kind === 'message' ? 'あなたの指示' : [chiefTag(target.chief.name), ` の${KIND_JA[target.kind] || target.kind}`], `「${target.title}」`),
+    quoteBody && target.kind !== 'message' ? h('p', { class: 'rm-qbody', text: quoteBody.length > 280 ? `${quoteBody.slice(0, 280)}…` : quoteBody }) : null);
+  openMessageModal({
+    key: `reply:${target.id}`, heading: '返事する', chief: root.chief, note: `元の指示「${root.title}」の続き`, quote,
+    placeholder: '返事を書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ）', label: 'CoS への返事', extra: { replyTo: target.id },
+  });
 }
 
 // ───── 作業セッションの質問（CoS がまだ受け箱に出していないもの。wq.js の workerQuestions） ─────

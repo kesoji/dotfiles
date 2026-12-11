@@ -489,12 +489,15 @@ export const workerAnswerPrefix = (worker) => `作業セッション ${worker} �
 // todoLine は、TODO の行から「話す」で書いた指示のときの、その行（{ file, id, title }。todoLineRef の形）。
 // intent は指示の種類の印（今は 'morning'＝朝のまとめの依頼＝画面の「おはよう」ボタンだけ）。
 export const MESSAGE_INTENTS = ['morning'];
-export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null, intent = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
+// briefLine は、今朝のまとめの行から FB を送ったときの、その行（{ item, line, section, text, slack? }。briefLineRef の形）。本文の頭に briefLinePrefix が付く。
+export const briefLinePrefix = (b) => `今朝のまとめ「${b.text}」（${BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section}）について: `;
+export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null, intent = null, briefLine = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
   if (!chief?.dir || !chief?.name) throw new InboxError(400, '宛先の CoS（chief.name・chief.dir）がありません');
   if (intent != null && !MESSAGE_INTENTS.includes(intent)) throw new InboxError(400, `指示の印（intent）が違います: ${intent}（${MESSAGE_INTENTS.join('・')}）`);
   if (worker != null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(String(worker))) throw new InboxError(400, `作業セッションの ID が不正です: ${worker}`);
   if (!String(text ?? '').trim() && imageCount > 0) text = `（画像 ${imageCount} 枚）`;
   if (worker != null && String(text ?? '').trim()) text = `${workerAnswerPrefix(worker)}${String(text).trim()}`;
+  if (briefLine && String(text ?? '').trim()) text = `${briefLinePrefix(briefLine)}${String(text).trim()}`;
   const body = String(text ?? '').trim();
   if (!body) throw new InboxError(400, '指示が空です');
   if ([...body].length > MAX_MESSAGE_CHARS) throw new InboxError(400, `指示が長すぎます（${MAX_MESSAGE_CHARS} 字まで。長いやり取りは herdr のペインで）`);
@@ -518,7 +521,21 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
     // スレッドへの返事（続きの指示）: replyTo は元の指示（スレッドの頭）の id、inReplyTo は返事した相手の項目の id（頭と同じなら持たない）
     ...(replyTo ? { replyTo: String(replyTo), ...(inReplyTo && inReplyTo !== replyTo ? { inReplyTo: String(inReplyTo) } : {}) } : {}),
     ...(intent ? { intent } : {}),
+    ...(briefLine ? { briefLine: { item: String(briefLine.item), line: String(briefLine.line), section: String(briefLine.section), text: String(briefLine.text), ...(briefLine.slack ? { slack: String(briefLine.slack) } : {}) } } : {}),
   };
+}
+
+// 画面の「今朝のまとめの行への FB」: { item: まとめの id, line: 行の id } を、受け箱のまとめの行（{ item, line, section, text, slack? }）にする。
+// まとめでない・行が無い・形が違うは 400、まとめが無いは 404。宛先は、そのまとめを出した CoS だけ（chiefDir を渡すと確かめる）。
+export function briefLineRef(dir, ref, chiefDir = null) {
+  if (!ref || typeof ref !== 'object' || Array.isArray(ref) || !ref.item || !ref.line) throw new InboxError(400, `briefLine は { item: まとめの id, line: 行の id } です: ${JSON.stringify(ref)}`);
+  const b = getItem(dir, String(ref.item));
+  if (b.kind !== 'brief' || !b.brief) throw new InboxError(400, `${b.id} は今朝のまとめではありません`);
+  if (chiefDir && !sameDir(b.chief?.dir, chiefDir)) throw new InboxError(400, `${b.id} は別の CoS（${b.chief?.name}）のまとめです（FB はまとめを出した CoS に送る）`);
+  const sec = b.brief.sections.find((x) => x.lines.some((l) => l.id === String(ref.line)));
+  if (!sec) throw new InboxError(400, `${b.id} に行 ${ref.line} はありません`);
+  const l = sec.lines.find((x) => x.id === String(ref.line));
+  return { item: b.id, line: l.id, section: sec.key, text: l.text, ...(l.slack ? { slack: l.slack } : {}) };
 }
 
 // CoS が指示を読んだ印（message）。もう読んでいれば何も変えない。
@@ -611,6 +628,7 @@ export function messageEvent(item, items = null) {
   if (item.images?.length) ev.images = item.images.map((x) => x.path);
   if (item.todoLine) ev.todoLine = item.todoLine;
   if (item.intent) ev.intent = item.intent;
+  if (item.briefLine) ev.briefLine = item.briefLine;
   if (item.replyTo) {
     ev.replyTo = item.replyTo;
     const byId = (id) => (items || []).find((x) => x.id === id);
@@ -908,7 +926,7 @@ export function createItem(dir, input, opts = {}) {
 // images は画面から届いた画像（decodeImages の入力の形）。<受け箱>/files/<id>/ に書き、項目の images に { path, type, size, name } を持たせる。
 // replyTo は、スレッドの中の項目の id（元の指示でも、その返事の項目でも）。元の指示（頭）に寄せて replyTo、相手の項目を inReplyTo に持つ。
 // 元の指示は、同じ CoS 宛てのものだけ。
-export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null, replyTo = null, intent = null }, opts = {}) {
+export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null, replyTo = null, intent = null, briefLine = null }, opts = {}) {
   const imgs = decodeImages(images);
   return withInboxLock(dir, () => {
     let root = null;
@@ -920,7 +938,8 @@ export function createMessage(dir, { chief, text, worker = null, images = null, 
       if (!sameDir(root.chief?.dir, chief.dir)) throw new InboxError(400, `${root.id} は別の CoS（${root.chief?.name}）宛ての指示です`);
       inReplyTo = target.id;
     }
-    const mk = (o) => buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine, replyTo: root?.id ?? null, inReplyTo, intent }, o);
+    const bl = briefLine ? briefLineRef(dir, briefLine, chief.dir) : null;
+    const mk = (o) => buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine, replyTo: root?.id ?? null, inReplyTo, intent, briefLine: bl }, o);
     let item = mk(opts);
     for (let i = 0; existsSync(join(dir, `${item.id}.json`)); i++) {
       if (i > 20) throw new InboxError(409, `受け箱に ${item.id} がもうあります`);
@@ -1113,7 +1132,7 @@ function closedAt(x) {
 //   POST /api/items/:id/lines/:lineId  { choice }   今朝のまとめの行を片付ける（done・later・drop）・戻す（undo）。TODO の行に紐づけば、その行も済にする／戻す
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示）
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
-//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。to は元の指示と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
+//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。to は元の指示と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
 //   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）。
@@ -1177,7 +1196,7 @@ export function handleApi(dir, method, pathname, {
         if (!file) throw new InboxError(400, `${chief.name} の TODO ファイルではありません: ${body.todoLine.file ?? '(なし)'}`);
         todoLine = todoLineRef([file], String(body.todoLine.id ?? ''), today);
       }
-      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null, images: body?.images ?? null, todoLine, replyTo: body?.replyTo || null, intent: body?.intent || null })) };
+      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null, images: body?.images ?? null, todoLine, replyTo: body?.replyTo || null, intent: body?.intent || null, briefLine: body?.briefLine ?? null })) };
     }
     if (seg[0] !== 'api' || seg[1] !== 'items') throw new InboxError(404, 'そういう API はありません');
     if (seg.length === 2 && method === 'GET') {
@@ -2211,6 +2230,30 @@ export function selfTestBrief(assert) {
     let e3 = null;
     try { createItem(dir, { kind: 'brief', chief: cH, title: 'x', body: '', brief: { read: [{ text: 'y', from: `${m.id}/read-1` }] } }); } catch (e) { e3 = e; }
     assert(e3 instanceof InboxError && e3.status === 400, 'brief: from がまとめの行でなければ 400');
+
+    // 行への FB（briefLine）: まとめを出した CoS への指示。本文の頭に行の text と段。出来事にも付く。行の片付け・まとめの状態は変えない
+    {
+      const before = JSON.stringify(getItem(dir, b.id));
+      const f = api('POST', '/api/messages', { to: hub, text: 'この種類は要らない\n次から外して', briefLine: { item: b.id, line: 'read-1' } });
+      assert(f.status === 200 && f.json.kind === 'message' && f.json.status === 'open' && JSON.stringify(f.json.briefLine) === JSON.stringify({ item: b.id, line: 'read-1', section: 'read', text: '障害の振り返り', slack: 'https://x.slack.com/archives/C2/p2' }), `brief fb: 指示に briefLine ${JSON.stringify(f.json)}`);
+      assert(f.json.body === '今朝のまとめ「障害の振り返り」（読んでおくとよいこと）について: この種類は要らない\n次から外して' && f.json.title.startsWith('今朝のまとめ「障害の振り返り」'), `brief fb: 本文の頭 ${f.json.body}`);
+      const ev = messageEvent(f.json);
+      assert(ev.briefLine.item === b.id && ev.briefLine.line === 'read-1' && ev.briefLine.section === 'read', 'brief fb: 見張りの出来事に briefLine');
+      assert(JSON.stringify(getItem(dir, b.id)) === before, 'brief fb: まとめ（行の片付け・状態）は変えない');
+      const t2 = api('POST', '/api/messages', { to: hub, text: 'x', briefLine: { item: b.id, line: 'todo-1' } }).json;
+      assert(t2.briefLine.slack === 'https://x.slack.com/archives/C1/p1' && t2.briefLine.section === 'todo', 'brief fb: 片付けた行にも送れる');
+      const other = join(root, 'other');
+      mkdirSync(other, { recursive: true });
+      const api2 = (body) => handleApi(dir, 'POST', '/api/messages', { body, chiefs: () => [H, { name: 'other', dir: other }], today: D, commit: false });
+      assert(api('POST', '/api/messages', { to: hub, text: 'x', briefLine: { item: b.id, line: 'nope-9' } }).status === 400
+        && api('POST', '/api/messages', { to: hub, text: 'x', briefLine: { item: b.id } }).status === 400
+        && api('POST', '/api/messages', { to: hub, text: 'x', briefLine: 'read-1' }).status === 400
+        && api('POST', '/api/messages', { to: hub, text: 'x', briefLine: { item: m.id, line: 'read-1' } }).status === 400
+        && api('POST', '/api/messages', { to: hub, text: 'x', briefLine: { item: 'zzz-none', line: 'read-1' } }).status === 404
+        && api2({ to: other, text: 'x', briefLine: { item: b.id, line: 'read-1' } }).status === 400
+        && api('POST', '/api/messages', { to: hub, text: ' ', briefLine: { item: b.id, line: 'read-1' } }).status === 400, 'brief fb: 無い行・形の違い・まとめでない・別の CoS 宛て・空は断る（無いまとめは 404）');
+      for (const x of [f.json, t2]) ackItem(dir, x.id);
+    }
 
     // 行の無いまとめは、出した時点で片付いている
     const empty = createItem(dir, { kind: 'brief', chief: cH, title: '今朝のまとめ 空', body: '', brief: {} });
