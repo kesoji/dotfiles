@@ -11,6 +11,9 @@
 'use strict';
 
 const webNotify = (() => {
+  // app.js の load/save は、このファイルより後に読み込まれるので、起動時（sync）には使えない。ここで自前に持つ
+  const load = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
+  const save = (key, v) => { try { localStorage.setItem(key, v); } catch { /* 覚えられなくても動く */ } };
   const supported = typeof window.Notification === 'function';
   const PREF = 'cos-inbox-notify'; // 'off' のときだけ切っている（許可したら入）
   const SEEN = 'cos-inbox-notified'; // { key: 出した時刻 } 。タブ・窓をまたいで二重に出さないため
