@@ -4504,7 +4504,8 @@ function answerText(x) {
 
 function answeredLine(ev) {
   const what = [ev.choice ? `${ev.choice}${ev.label ? `（${ev.label}）` : ''}` : null, ev.text ? `「${ev.text}」` : null].filter(Boolean).join(' ');
-  return `受け箱 ${ev.id}（${KIND_LABEL[ev.kind] ?? ev.kind}${ev.worker ? `・${ev.worker}` : ''}）「${ev.title}」にユーザーが答えた: ${what}`;
+  const imgs = ev.images?.length ? `。答えに画像 ${ev.images.length} 枚が付いている（Read ツールで読む: ${ev.images.join(' ')}）` : '';
+  return `受け箱 ${ev.id}（${KIND_LABEL[ev.kind] ?? ev.kind}${ev.worker ? `・${ev.worker}` : ''}）「${ev.title}」にユーザーが答えた: ${what || '（画像だけ）'}${imgs}`;
 }
 
 // 続きの指示（スレッドへの返事）の案内: どの指示の続きか・相手の項目（1行）と、元の指示の本文の引用（CoS が前の文脈を探さなくて済むように）
@@ -4605,6 +4606,7 @@ function cmdInbox(argv) {
       const x = getItem(dir, rest[0]);
       console.log(JSON.stringify(x, null, 2));
       if (x.images?.length) console.error(`画像 ${x.images.length} 枚（Read ツールで読む）:\n${x.images.map((i) => `  ${i.path}`).join('\n')}`);
+      if (x.answer?.images?.length) console.error(`答えに添えた画像 ${x.answer.images.length} 枚（Read ツールで読む）:\n${x.answer.images.map((i) => `  ${i.path}`).join('\n')}`);
     });
   }
   if (sub === 'read') {
@@ -5905,6 +5907,11 @@ async function selfTest() {
   assert(watchStep({ events: [answeredEvent({ id: 'i1', kind: 'ask', title: 't', options: [], answer: { choice: null, text: 'はい', at: 'T' } })], retroNotify: false, timedOut: false }) === 'events', 'inbox: 答えが付いたら見張りが終わる');
   assert(watchStep({ events: [answeredEvent({ id: 'i2', kind: 'todo', title: 't', options: null, answer: { choice: 'cannot', text: '権限が無い', at: 'T' } })], retroNotify: false, timedOut: false }) === 'events' && answeredLine(answeredEvent({ id: 'i2', kind: 'todo', title: 't', options: null, answer: { choice: 'done', text: null, at: 'T' } })).includes('（やること）「t」にユーザーが答えた: done（やった）'), 'inbox: やることに答えが付いたら見張りが終わる');
   assert(alertFor(answeredEvent({ id: 'i1', kind: 'ask', title: 't', options: [], answer: { choice: null, text: 'はい', at: 'T' } })) === null, 'inbox: answered は鳴らさない（ユーザーが自分で答えた）');
+  {
+    const aev = answeredEvent({ id: 'i3', kind: 'todo', title: 't', options: null, answer: { choice: 'done', text: '合ってる？', at: 'T', images: [{ path: '/x/files/i3/answer-1.png', type: 'image/png', size: 3 }] } });
+    const only = answeredLine(answeredEvent({ id: 'i4', kind: 'ask', title: 't', options: [], answer: { choice: null, text: null, at: 'T', images: [{ path: '/x/files/i4/answer-1.png' }] } }));
+    assert(aev.images.join() === '/x/files/i3/answer-1.png' && answeredLine(aev).includes('答えに画像 1 枚') && answeredLine(aev).includes('/x/files/i3/answer-1.png') && only.includes('（画像だけ）') && !answeredLine(answeredEvent({ id: 'i5', kind: 'todo', title: 't', options: null, answer: { choice: 'done', text: null, at: 'T' } })).includes('画像'), 'inbox: 画像付きの答えは、出来事と案内に絶対パスを出す');
+  }
   {
     const mev = messageEvent({ id: 'm1', title: '題', body: '題\n本文', createdAt: 'T' });
     assert(watchStep({ events: [mev], retroNotify: false, timedOut: false }) === 'events' && alertFor(mev) === null, 'inbox: 指示が届いたら見張りが終わる・鳴らさない');

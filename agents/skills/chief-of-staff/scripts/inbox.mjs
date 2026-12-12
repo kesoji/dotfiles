@@ -549,7 +549,8 @@ export function applyAck(item, nowIso = new Date().toISOString()) {
 }
 
 // 返事を付ける（ask・review・todo）。choice は ask なら選択肢の key（自由記述だけなら null）、review なら approve / reject、todo なら done / cannot。
-export function applyAnswer(item, { choice = null, text = null, via = 'cli' } = {}, nowIso = new Date().toISOString()) {
+// imageCount は答えに添えた画像の枚数（ファイルは answerItem が書く）。自由記述の要返事は、文が無くても画像があれば返せる。差し戻し・できないには、画像があっても文が要る。
+export function applyAnswer(item, { choice = null, text = null, via = 'cli', imageCount = 0 } = {}, nowIso = new Date().toISOString()) {
   if (item.kind === 'message') throw new InboxError(400, `${item.id} はユーザーからの指示です（CoS は cos inbox ack で既読にし、返事は cos ask / tell --reply-to で出す）`);
   if (item.kind === 'tell') throw new InboxError(400, `${item.id} は読むだけの項目です（返事はできません。既読にします）`);
   if (item.status !== 'open') throw new InboxError(409, `${item.id} はもう「${STATUS_LABEL[item.status] ?? item.status}」です`);
@@ -565,7 +566,7 @@ export function applyAnswer(item, { choice = null, text = null, via = 'cli' } = 
     if (c === 'cannot' && !t) throw new InboxError(400, '「できない」にはコメント（理由・どこで止まったか）が要ります');
   } else if (c === null) {
     if (!item.freeText) throw new InboxError(400, `${item.id} は選択肢から選びます（${item.options.map((o) => o.key).join(', ')}）`);
-    if (!t) throw new InboxError(400, '選択肢を選ぶか、文章で返してください');
+    if (!t && !imageCount) throw new InboxError(400, '選択肢を選ぶか、文章で返してください');
   } else if (!item.options.some((o) => o.key === c)) {
     throw new InboxError(400, `選択肢に ${c} はありません（${item.options.map((o) => o.key).join(', ') || 'なし＝文章で返す'}）`);
   }
@@ -690,7 +691,10 @@ export function tellMisuse(title, body) {
 export function answeredEvent(item) {
   const c = item.answer?.choice ?? null;
   const label = answerLabel(item);
-  return { event: 'answered', id: item.id, kind: item.kind, worker: item.worker ?? undefined, title: item.title, choice: c, label: label ?? undefined, text: item.answer?.text ?? undefined, at: item.answer?.at };
+  const ev = { event: 'answered', id: item.id, kind: item.kind, worker: item.worker ?? undefined, title: item.title, choice: c, label: label ?? undefined, text: item.answer?.text ?? undefined, at: item.answer?.at };
+  // 答えに添えた画像は、指示（messageEvent）と同じく絶対パスを並べる（CoS は Read ツールで読む）
+  if (item.answer?.images?.length) ev.images = item.answer.images.map((x) => x.path);
+  return ev;
 }
 
 // ───── スレッド（1つの指示から続く項目のつながり） ─────
@@ -1093,8 +1097,22 @@ function mutate(dir, id, fn) {
   });
 }
 
-export function answerItem(dir, id, ans) {
-  return mutate(dir, id, (x) => applyAnswer(x, ans));
+// ans.images は画面から届いた画像（decodeImages の入力の形）。答えが通ったら <受け箱>/files/<項目の id>/answer-<n>.<拡張子> に書き、
+// answer.images に { path, type, size, name } を持たせる（指示の images と同じ形）。答えが断られたら書かない。
+export function answerItem(dir, id, { images = null, ...ans } = {}) {
+  const imgs = decodeImages(images);
+  return mutate(dir, id, (x) => {
+    const next = applyAnswer(x, { ...ans, imageCount: imgs.length });
+    if (!imgs.length) return next;
+    const fdir = join(resolve(dir), 'files', x.id);
+    mkdirSync(fdir, { recursive: true });
+    const saved = imgs.map((m, n) => {
+      const path = join(fdir, `answer-${n + 1}.${IMAGE_EXT[m.type]}`);
+      writeFileSync(path, m.buf);
+      return { path, type: m.type, size: m.buf.length, name: m.name };
+    });
+    return { ...next, answer: { ...next.answer, images: saved } };
+  });
 }
 
 export function readItem(dir, id) {
@@ -1237,6 +1255,7 @@ export function publicItem(item) {
     links: (item.links ?? []).map((l, i) => ({ ...l, url: l.href.startsWith('file:') ? `/api/items/${item.id}/links/${i}` : l.href })),
   };
   if (item.images?.length) out.images = item.images.map((x, i) => ({ ...x, url: `/api/items/${item.id}/images/${i}` }));
+  if (item.answer?.images?.length) out.answer = { ...item.answer, images: item.answer.images.map((x, i) => ({ ...x, url: `/api/items/${item.id}/answer-images/${i}` })) };
   return out;
 }
 
@@ -1248,12 +1267,13 @@ function closedAt(x) {
 //   GET  /api/items[?status=open]         全部（未対応を並び順で先に、済んだものは新しい順）
 //   GET  /api/items/:id
 //   GET  /api/items/:id/links/:n          項目のリンクが指す手元のファイルの中身（項目に書かれたファイルだけ。.html は sandbox 付きの HTML、写真は画像、ほかはテキスト）
-//   POST /api/items/:id/answer  { choice, text }   ask は選択肢の key、review は approve / reject、todo は done / cannot
+//   POST /api/items/:id/answer  { choice, text, images? }   ask は選択肢の key、review は approve / reject、todo は done / cannot。images は POST /api/messages と同じ形
 //   POST /api/items/:id/read
 //   POST /api/items/:id/lines/:lineId  { choice }   今朝のまとめの行を片付ける（done・later・drop）・戻す（undo）。TODO の行に紐づけば、その行も済にする／戻す
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示・課題リストとタスクリストのリンクとサマリ＝lists）
 //   GET  /api/lists/file?to=<dir>&list=<kind>:<id>   課題リスト・タスクリストの local-md の中身（その CoS の cos.json にあるファイルだけ）
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
+//   GET  /api/items/:id/answer-images/:n  答えに添えた画像（同じく <受け箱>/files/ の中のものだけ）
 //   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
@@ -1359,8 +1379,9 @@ export function handleApi(dir, method, pathname, {
     if (seg.length === 5 && seg[3] === 'lines' && method === 'POST') {
       return { status: 200, json: publicItem(resolveBriefLine(dir, id, seg[4], body?.choice ?? null, { today, commit })) };
     }
-    if (seg.length === 5 && seg[3] === 'images' && method === 'GET') {
-      const img = getItem(dir, id).images?.[Number(seg[4])];
+    if (seg.length === 5 && (seg[3] === 'images' || seg[3] === 'answer-images') && method === 'GET') {
+      const it = getItem(dir, id);
+      const img = (seg[3] === 'images' ? it.images : it.answer?.images)?.[Number(seg[4])];
       const root = join(resolve(dir), 'files') + sep;
       if (!img || !String(img.path).startsWith(root) || !IMAGE_EXT[img.type]) throw new InboxError(404, 'その画像はありません');
       try {
@@ -1389,7 +1410,7 @@ export function handleApi(dir, method, pathname, {
       return { status: 200, text: readFileSync(file, 'utf8'), type: 'text/plain; charset=utf-8' };
     }
     if (seg.length === 4 && method === 'POST' && seg[3] === 'answer') {
-      const done = answerItem(dir, id, { choice: body?.choice ?? null, text: body?.text ?? null, via: 'ui' });
+      const done = answerItem(dir, id, { choice: body?.choice ?? null, text: body?.text ?? null, via: 'ui', images: body?.images ?? null });
       closeTodoLine(done, { today, commit });
       return { status: 200, json: publicItem(done) };
     }
@@ -1699,7 +1720,7 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
       if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) return sendJson(res, 415, { error: 'Content-Type: application/json で送ってください' });
       const chunks = [];
       let size = 0;
-      const limit = url.pathname === '/api/messages' ? MAX_MESSAGE_BODY : MAX_BODY; // 指示は画像を載せられる
+      const limit = url.pathname === '/api/messages' || /^\/api\/items\/[^/]+\/answer$/.test(url.pathname) ? MAX_MESSAGE_BODY : MAX_BODY; // 指示と答えは画像を載せられる
       req.on('data', (c) => {
         size += c.length;
         if (size <= limit) chunks.push(c);
@@ -2155,6 +2176,20 @@ export function selfTestInbox(assert) {
       // 置き場所の外を指す images は出さない（項目を手で書き換えられても）
       writeItem(dir, { ...getItem(dir, im.json.id), images: [{ path: join(dir, '..', 'secret.png'), type: 'image/png' }] });
       assert(api('GET', `/api/items/${im.json.id}/images/0`).status === 404, 'inbox 画像: files の外のパスは出さない');
+      // 答えに添えた画像: <受け箱>/files/<項目の id>/answer-<n>.<拡張子>。answer.images と answered の出来事に絶対パス
+      const at1 = createItem(dir, { kind: 'todo', chief: { name: 'cos-a', dir: dA }, title: '設定を変える' });
+      const aa = api('POST', `/api/items/${at1.id}/answer`, { body: { choice: 'done', text: 'これで合ってる？', images: [{ name: 'shot.png', data: `data:image/png;base64,${png.toString('base64')}` }] } });
+      const ai = aa.json.answer?.images || [];
+      assert(aa.status === 200 && ai.length === 1 && ai[0].path === join(resolve(dir), 'files', at1.id, 'answer-1.png') && readFileSync(ai[0].path).equals(png) && ai[0].name === 'shot.png' && ai[0].url === `/api/items/${at1.id}/answer-images/0` && !getItem(dir, at1.id).answer.images[0].url, `inbox 答えの画像: 保存して answer.images に持たせる ${JSON.stringify(ai)}`);
+      assert(answeredEvent(getItem(dir, at1.id)).images.join() === ai[0].path && !answeredEvent(getItem(dir, q2.id)).images, 'inbox 答えの画像: answered の出来事に絶対パス（画像の無い答えには付けない）');
+      const ag = api('GET', `/api/items/${at1.id}/answer-images/0`);
+      assert(ag.status === 200 && ag.type === 'image/png' && Buffer.from(ag.text).equals(png) && api('GET', `/api/items/${at1.id}/answer-images/1`).status === 404 && api('GET', `/api/items/${at1.id}/images/0`).status === 404, 'inbox 答えの画像: API で出す（指示の画像とは別の道）');
+      // 自由記述の要返事は画像だけでも返せる。断られた答え（差し戻しに文なし・種類違い）は画像を書かない
+      const af = createItem(dir, { kind: 'ask', chief: { name: 'cos-a', dir: dA }, title: 'どう見える？', freeText: true });
+      const afa = api('POST', `/api/items/${af.id}/answer`, { body: { text: ' ', images: [{ data: webp.toString('base64') }] } });
+      assert(afa.status === 200 && afa.json.answer.text === null && afa.json.answer.images[0].path.endsWith(`/${af.id}/answer-1.webp`), 'inbox 答えの画像: 自由記述の要返事は画像だけで返せる');
+      const ar = createItem(dir, { kind: 'review', chief: { name: 'cos-a', dir: dA }, title: '見て' });
+      assert(api('POST', `/api/items/${ar.id}/answer`, { body: { choice: 'reject', images: [{ data: png.toString('base64') }] } }).status === 400 && api('POST', `/api/items/${ar.id}/answer`, { body: { choice: 'approve', images: [{ data: Buffer.from('<svg></svg>xxxxxx').toString('base64') }] } }).status === 400 && getItem(dir, ar.id).status === 'open' && !existsSync(join(dir, 'files', ar.id)), 'inbox 答えの画像: 差し戻しは画像があっても文が要る・断られたら書かない');
     }
 
     // 作業セッションの質問のカード（inbox-ui/wq.js。画面と同じ関数を読んで試す）: 出る → 答えを送る → CoS が ask を出したら消える
@@ -2260,6 +2295,7 @@ export function selfTestInbox(assert) {
       assert(log4.map((x) => x.id).join() === [a4.id, w4.id, r4.id, d4.id].join(), `inbox thread: 時系列（古い順・取り下げも含む） ${log4.map((x) => x.title)}`);
       assert(log4.map(answerText).join('|') === '選んだ: 推しのとおり（チャンネルを作る）|取り下げ|✓ 承認|✓ やった: C0123', `inbox thread: 答えの文 ${log4.map(answerText).join('|')}`);
       assert(answerText({ kind: 'review', status: 'answered', answer: { choice: 'reject', text: '直す' } }) === '✗ 差し戻し: 直す' && answerText({ kind: 'todo', status: 'answered', answer: { choice: 'cannot', text: '権限なし' } }) === '✗ できない: 権限なし' && answerText({ kind: 'ask', status: 'answered', options: [], answer: { choice: null, text: '文章だけ' } }) === '答え: 文章だけ' && answerText({ kind: 'tell', status: 'read' }) === '' && answerText({ kind: 'ask', status: 'open' }) === '', 'inbox thread: 差し戻し・できない・文章だけ・答えの無いもの');
+      assert(answerText({ kind: 'ask', status: 'answered', options: [], answer: { choice: null, text: null, images: [{}] } }) === '答え: （画像 1 枚）' && answerText({ kind: 'todo', status: 'answered', answer: { choice: 'done', text: '見て', images: [{}, {}] } }) === '✓ やった: 見て （画像 2 枚）', 'inbox thread: 答えに画像が付いていれば枚数を出す');
       const s4 = threadState(m4, log4);
       assert(s4.turn === 'cos' && s4.why === 'answer' && s4.item.id === d4.id && s4.at === getItem(dir, d4.id).answer.at, `inbox thread: 最後がユーザーの答えなら「CoS の番」 ${JSON.stringify(s4)}`);
       const later = Date.parse(s4.at) + 31 * 60000;

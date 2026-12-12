@@ -57,7 +57,8 @@ function answerText(x) {
   if (x.status === 'withdrawn') return x.supersededBy ? '取り下げ（置き換え）' : '取り下げ';
   const a = x.answer;
   if (x.status !== 'answered' || !a) return '';
-  const t = a.text ? String(a.text) : '';
+  const n = a.images?.length || 0;
+  const t = [a.text ? String(a.text) : '', n ? `（画像 ${n} 枚）` : ''].filter(Boolean).join(' ');
   if (x.kind === 'review') return `${a.choice === 'approve' ? '✓ 承認' : '✗ 差し戻し'}${t ? `: ${t}` : ''}`;
   if (x.kind === 'todo') return `${a.choice === 'done' ? '✓ やった' : '✗ できない'}${t ? `: ${t}` : ''}`;
   if (x.kind === 'ask') {

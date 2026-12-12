@@ -1,4 +1,4 @@
-// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer・/api/items/:id/read・/api/items/:id/lines/:lineId・/api/chiefs・/api/lists/file・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
+// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer-images/:n・/api/items/:id/answer・/api/items/:id/read・/api/items/:id/lines/:lineId・/api/chiefs・/api/lists/file・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
 // 項目の形は ../inbox-schema.md。作り直すときは、このディレクトリを差し替える（cos inbox serve --ui-dir）。
 'use strict';
 
@@ -354,7 +354,7 @@ function metaBlock(item) {
 }
 
 function draftOf(id) {
-  if (!state.drafts.has(id)) state.drafts.set(id, { choice: null, text: '', rejecting: false });
+  if (!state.drafts.has(id)) state.drafts.set(id, { choice: null, text: '', rejecting: false, images: [] });
   return state.drafts.get(id);
 }
 
@@ -362,24 +362,41 @@ function draftOf(id) {
 // カードの一言の欄の文を、答えにせずに、その項目を出した CoS への指示として送る。項目は未対応のまま残る。
 // スレッドの中の項目なら、そのスレッドの続きの指示になる（replyTo＝頭・inReplyTo＝この項目）。スレッドに属さない項目なら、inReplyTo だけを持つ新しいスレッドの頭になる。
 // 欄の Enter では送らない（答えと質問のどちらか決められないため）。送るのはボタン。
-const ANSWER_KEY_HINT = 'Shift+Enter で改行・送るのはボタン';
+// 欄には画像も貼れる（cardPics。指示の欄と同じ）。答えなら POST /api/items/:id/answer の images に、質問なら POST /api/messages の images に載せる。
+const ANSWER_KEY_HINT = 'Shift+Enter で改行・送るのはボタン・画像は Cmd+V かドラッグ';
+const hasDraft = (d) => Boolean(d.text.trim() || d.images.length);
+const draftImages = (d) => (d.images.length ? d.images.map((x) => ({ name: x.name || null, data: x.data })) : undefined);
 function questionButton(item, d, after) {
-  const b = h('button', { class: 'btn', type: 'button', text: '質問する', title: '答えずに、書いた文を CoS に送る（この項目は残る）', disabled: !d.text.trim() });
+  const b = h('button', { class: 'btn', type: 'button', text: '質問する', title: '答えずに、書いた文（と画像）を CoS に送る（この項目は残る）', disabled: !hasDraft(d) });
   b.onclick = async () => {
     const text = d.text.trim();
-    if (!text || d.sending) return;
+    if (!hasDraft(d) || d.sending) return;
     d.sending = true; b.disabled = true;
     try {
-      await api('POST', '/api/messages', { to: item.chief.dir, text, replyTo: item.id });
+      await api('POST', '/api/messages', { to: item.chief.dir, text, images: draftImages(d), replyTo: item.id });
       d.text = '';
+      d.images.length = 0;
       after();
     } catch (err) {
       showError(err.message);
     } finally {
-      d.sending = false; b.disabled = !d.text.trim(); refresh();
+      d.sending = false; b.disabled = !hasDraft(d); refresh();
     }
   };
   return b;
+}
+// カードの一言の欄の画像（paste.js の imagePicker）。描き直すたびに作り直す（書きかけの画像は d.images に残る）。
+// 返す { pics, box(row) }: box は見本の並びと一言の段を包む要素（落とす場所）。欄（row の textarea）に貼り付けを登録する。
+function cardPics(d, onchange) {
+  const pics = imagePicker({ list: d.images, onchange, onerror: showError });
+  return {
+    pics,
+    box(row) {
+      const el = h('div', { class: 'reply-box' }, pics.strip, row);
+      pics.attach(row.querySelector('textarea'), el);
+      return el;
+    },
+  };
 }
 // この項目への返事（あなたが送った指示）。カードと1行の中に、送った順に「送った（CoS は未読）→ CoS が読んだ」で並べる。押すとその指示へ
 const sentAbout = (id) => state.items.filter((m) => m.kind === 'message' && m.inReplyTo === id && m.status !== 'withdrawn').sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
@@ -402,21 +419,22 @@ function askCard(item, inPop = false) {
     label: '一言',
     oninput: (v) => { d.text = v; sync(); },
   });
-  const ask = questionButton(item, d, () => { text.value = ''; grow(text); sync(); });
-  const sync = () => { send.disabled = !(d.choice || (item.freeText && d.text.trim())); ask.disabled = d.sending || !d.text.trim(); };
+  const cp = cardPics(d, () => sync());
+  const ask = questionButton(item, d, () => { text.value = ''; grow(text); cp.pics.clear(); });
+  const sync = () => { send.disabled = !(d.choice || (item.freeText && hasDraft(d))); ask.disabled = d.sending || !hasDraft(d); };
   const form = h('form', {
     onsubmit: (e) => {
       e.preventDefault();
       if (send.disabled) return;
       send.disabled = true;
-      act(item.id, 'answer', { choice: d.choice, text: d.text.trim() || null });
+      act(item.id, 'answer', { choice: d.choice, text: d.text.trim() || null, images: draftImages(d) });
     },
   },
   opts.length ? h('fieldset', { class: 'options' }, h('legend', { hidden: true, text: '選択肢' }), opts.map((o) => h('label', { class: 'opt' },
     h('input', { type: 'radio', name: `opt-${item.id}`, value: o.key, checked: d.choice === o.key, onchange: () => { d.choice = o.key; sync(); } }),
     h('span', {}, h('span', { class: 'label', text: o.label }), o.key === item.recommend ? h('span', { class: 'rec', text: '★ おすすめ' }) : null),
     o.detail ? h('span', { class: 'detail', text: o.detail }) : null))) : null,
-  h('div', { class: 'reply' }, text, send, ask, h('span', { class: 'key-hint', text: ANSWER_KEY_HINT })));
+  cp.box(h('div', { class: 'reply' }, text, cp.pics.button, send, ask, h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }))));
   sync();
   return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), h('ul', { class: 'wq-answers q-sent' }), form));
 }
@@ -424,13 +442,14 @@ function askCard(item, inPop = false) {
 function reviewCard(item, inPop = false) {
   // 一言は承認でも差し戻しでも書ける（承認は任意・差し戻しは必須）。Enter は承認・差し戻し・質問のどれか決められないので送らない。
   const d = draftOf(item.id);
-  const reply = h('div', { class: 'reply' });
+  const reply = h('div');
   const draw = () => {
-    const approve = h('button', { class: 'btn primary', type: 'button', text: '承認', onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'approve', text: d.text.trim() || null }); } });
-    const reject = h('button', { class: 'btn danger', type: 'button', text: '差し戻す', title: '差し戻すには一言が要ります', disabled: !d.text.trim(), onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'reject', text: d.text.trim() }); } });
+    const approve = h('button', { class: 'btn primary', type: 'button', text: '承認', onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'approve', text: d.text.trim() || null, images: draftImages(d) }); } });
+    const reject = h('button', { class: 'btn danger', type: 'button', text: '差し戻す', title: '差し戻すには一言が要ります', disabled: !d.text.trim(), onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'reject', text: d.text.trim(), images: draftImages(d) }); } });
     const ask = questionButton(item, d, draw);
-    const ta = autoText({ value: d.text, placeholder: '一言（承認は任意・差し戻すときは理由や直してほしい点）', label: '一言', oninput: (v) => { d.text = v; reject.disabled = !d.text.trim(); ask.disabled = d.sending || !d.text.trim(); } });
-    reply.replaceChildren(ta, approve, reject, ask, h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }));
+    const cp = cardPics(d, () => { ask.disabled = d.sending || !hasDraft(d); });
+    const ta = autoText({ value: d.text, placeholder: '一言（承認は任意・差し戻すときは理由や直してほしい点）', label: '一言', oninput: (v) => { d.text = v; reject.disabled = !d.text.trim(); ask.disabled = d.sending || !hasDraft(d); } });
+    reply.replaceChildren(cp.box(h('div', { class: 'reply' }, ta, cp.pics.button, approve, reject, ask, h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }))));
   };
   draw();
   return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), h('ul', { class: 'wq-answers q-sent' }), reply));
@@ -440,22 +459,24 @@ function reviewCard(item, inPop = false) {
 // 一言の欄の Enter では送らない（書いた文が結果なのか質問なのか決められないため。前は Enter で「やった」になっていた）。
 function todoCard(item, inPop = false) {
   const d = draftOf(item.id);
-  const reply = h('div', { class: 'reply' });
+  const reply = h('div');
   const draw = () => {
     if (!d.rejecting) {
-      const done = h('button', { class: 'btn primary', type: 'button', text: 'やった', onclick: () => { done.disabled = true; act(item.id, 'answer', { choice: 'done', text: d.text.trim() || null }); } });
+      const done = h('button', { class: 'btn primary', type: 'button', text: 'やった', onclick: () => { done.disabled = true; act(item.id, 'answer', { choice: 'done', text: d.text.trim() || null, images: draftImages(d) }); } });
       const ask = questionButton(item, d, draw);
-      const ta = autoText({ value: d.text, placeholder: '一言（任意・結果など）', label: '一言', oninput: (v) => { d.text = v; ask.disabled = d.sending || !d.text.trim(); } });
-      reply.replaceChildren(ta, done,
+      const cp = cardPics(d, () => { ask.disabled = d.sending || !hasDraft(d); });
+      const ta = autoText({ value: d.text, placeholder: '一言（任意・結果など）', label: '一言', oninput: (v) => { d.text = v; ask.disabled = d.sending || !hasDraft(d); } });
+      reply.replaceChildren(cp.box(h('div', { class: 'reply' }, ta, cp.pics.button, done,
         h('button', { class: 'btn danger', type: 'button', text: 'できない…', onclick: () => { d.rejecting = true; draw(); reply.querySelector('textarea').focus(); } }),
         ask,
-        h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }));
+        h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }))));
       return;
     }
-    const send = h('button', { class: 'btn danger', type: 'button', text: 'できないと返す', title: `Enter か ${MOD_ENTER} でも送れる`, disabled: !d.text.trim(), onclick: () => { send.disabled = true; act(item.id, 'answer', { choice: 'cannot', text: d.text.trim() }); } });
+    const send = h('button', { class: 'btn danger', type: 'button', text: 'できないと返す', title: `Enter か ${MOD_ENTER} でも送れる`, disabled: !d.text.trim(), onclick: () => { send.disabled = true; act(item.id, 'answer', { choice: 'cannot', text: d.text.trim(), images: draftImages(d) }); } });
+    const cp = cardPics(d, () => {});
     const ta = autoText({ value: d.text, placeholder: 'できない理由・どこで止まったか（必須）', label: 'できない理由', oninput: (v) => { d.text = v; send.disabled = !d.text.trim(); }, onsubmit: () => send.click() });
-    reply.replaceChildren(ta, send, h('button', { class: 'btn', type: 'button', text: 'やめる', onclick: () => { d.rejecting = false; draw(); } }),
-      h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' }));
+    reply.replaceChildren(cp.box(h('div', { class: 'reply' }, ta, cp.pics.button, send, h('button', { class: 'btn', type: 'button', text: 'やめる', onclick: () => { d.rejecting = false; draw(); } }),
+      h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ' }))));
   };
   draw();
   return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), h('ul', { class: 'wq-answers q-sent' }), reply));
@@ -475,7 +496,7 @@ function row(item, compact = false) {
       h('span', { class: 't' }, refLinks(item.title, item.repo)),
       h('span', { class: 'state' }),
       h('span', { class: 'age' })),
-    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), h('ul', { class: 'wq-answers q-sent' }), canReply(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
+    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), h('div', { class: 'answer-imgs' }), h('ul', { class: 'wq-answers q-sent' }), canReply(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
   el.addEventListener('toggle', () => {
     if (el.open) state.openRows.add(item.id); else state.openRows.delete(item.id);
     const cur = state.items.find((x) => x.id === item.id);
@@ -1036,6 +1057,10 @@ function touch(el, item) {
     const closedKind = item.kind !== 'tell' && item.status === 'answered';
     ans.hidden = !closedKind;
     if (closedKind) ans.textContent = `返事: ${answerSummary(item)}`;
+    // 答えに添えた画像の見本（枚数が変わったときだけ描き直す＝毎回読み込み直さない）
+    const ai = el.querySelector('.answer-imgs');
+    const imgs = closedKind ? item.answer?.images || [] : [];
+    if (ai && ai.dataset.n !== String(imgs.length)) { ai.dataset.n = String(imgs.length); ai.replaceChildren(...(imgs.length ? [sentThumbs({ images: imgs })] : [])); }
   }
 }
 

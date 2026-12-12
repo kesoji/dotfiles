@@ -1,5 +1,5 @@
-// 画像の貼り付け（指示の入力欄・作業セッションの質問への答え）。Cmd+V（Ctrl+V）・ドラッグ＆ドロップ・「画像」ボタンで足し、小さな見本を並べる。
-// 送るときは images()（[{ name, data }]。data は data: URL）を POST /api/messages の images に載せる。サーバーが中身で種類と大きさを確かめ直す。
+// 画像の貼り付け（指示の入力欄・作業セッションの質問への答え・返事のモーダル・カードの一言の欄）。Cmd+V（Ctrl+V）・ドラッグ＆ドロップ・「画像」ボタンで足し、小さな見本を並べる。
+// 送るときは images()（[{ name, data }]。data は data: URL）を POST /api/messages（カードの答えなら POST /api/items/:id/answer）の images に載せる。サーバーが中身で種類と大きさを確かめ直す。
 // 上限はサーバー（scripts/inbox.mjs の MAX_IMAGES・MAX_IMAGE_BYTES・IMAGE_EXT）と同じ。ここで先に断るのは、送ってから断られるのを避けるため。
 'use strict';
 
