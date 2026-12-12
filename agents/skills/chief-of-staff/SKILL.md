@@ -110,6 +110,11 @@ cos.json の `issueLists`（課題リスト）と `taskLists`（タスクリス�
 - **リストの構造は、設定を入れるときにユーザーと話して決める。** どの DB に、どの絞り込みで、どの項目を必須にするか、を決める。
   - 入れたら、変えたら `cos issue check` を打つ。DB の実物の列・型・選択肢と `fields` のずれが出る。
 - タスクリストは `cos task …`（同じ形）。TODO ファイルの行を済にするのは今までどおり `cos todo-file done`。
+- **受け箱の画面に出る。** 構成図の下に、CoS ごとの課題リスト・タスクリストが並ぶ（リンクとサマリだけ。項目の1件ずつは出さない）。
+  - 1つのリストに出るもの: 種類（Notion／GitHub／Markdown）・id・課題かタスクか・未完了の件数・description・置き場所。押すと開く。
+  - 開く先: notion は DB（`url` を書けばそこ。絞り込みのビューを指すとよい）、github はラベルで絞った issues、local-md は画面がファイルの中身を出す。
+  - 件数は画面のサーバーがリストごとに 10 分に1回、裏で数える。notion は絞り込みと `closed` を除いた件数で 1000 まで。数えられなければ出さない（リンクだけ）。
+  - リストの無い CoS には何も出ない。トークンは画面にも API にも出ない。
 
 ## 見張りと対応
 
@@ -461,6 +466,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
     "notes": "判断に要らない補足だけ" }
   ```
   - 共通: `id`（英小文字・数字・`. _ -`）・`type`・`description`（**何を載せるか・載せないか**。リストを選ぶ手がかり）・`fields`・`notes`（補足だけ。判断に要るものは `fields` に寄せる）。
+  - 受け箱の画面用: `url`（「開く」の行き先。無ければ type ごとに作る）・`count`（`false` で件数を数えない。重い DB や、`op` がパスワードを聞くトークンのとき）。
   - `fields` の1つ: `name`（`--field` で使う名前）・`type`（`title` `text` `select` `multi_select` `status` `date` `number` `checkbox` `url` `email` `people` `relation`）・`required`・`options`・`default`・`description`。notion は `property`（列の名前。既定は `name`）、local-md と github は `as`（下）。
   - `local-md`: `file`（`~` 可・相対ならその cos.json のあるディレクトリから）。書式は TODO ファイルと同じ（`cos todo-file` の関数で読み書きする）。`fields` を書かなければ `due`（期日）だけ。`as: "due"` の項目が期日、ほかの項目と `--body` は補足（`名: 値`）に入る。
   - `notion`: `database` か `dataSource`。トークンは `tokenCommand`（標準出力にトークンを出すコマンド）か `tokenEnv`（環境変数の名前）。トークンの値は cos.json に書かない（`token` があれば止まる）。cos はトークンを変数に持つだけで、出力・エラーに出さない。インテグレーションにその DB を共有しておく。

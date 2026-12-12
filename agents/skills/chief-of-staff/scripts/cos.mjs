@@ -85,7 +85,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   INBOX_DEFAULT_PORT, InboxError, KIND_LABEL, SERVICE_LABEL, STALE_ASK_DAYS,
-  ackItem, answerItem, answerLabel, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
+  ackItem, answerItem, answerLabel, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
   messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
   briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
@@ -96,7 +96,7 @@ import {
 } from './todofile.mjs';
 import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
 import {
-  ListError, addItem, checkList, fieldsText, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
+  ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, publicLists, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
 } from './issuelist.mjs';
 export { resolveTodoPath };
 
@@ -4255,9 +4255,18 @@ function registerChief(ctx, via, patch = {}) {
   noteChief(chiefsDir(), chiefOf(ctx), typeof patch === 'function' ? (r) => patch({ ...r, ...base }) : { ...base, ...patch });
 }
 
+// 画面に出す課題リスト・タスクリストの件数の覚え（cos inbox serve のプロセスに1つ）。
+const listCounts = makeCountCache();
+
+// 記録されている CoS 1件の課題リスト・タスクリスト（画面の GET /api/chiefs の lists）。リンクとサマリだけ。設定が無ければ出さない。
+function chiefListsFor(c) {
+  const r = publicLists(c.dir, { home: homedir(), cache: listCounts });
+  return { ...(r.lists.length ? { lists: r.lists } : {}), ...(r.error ? { listsError: r.error } : {}) };
+}
+
 // 記録されている CoS 1件の今の状況（画面の GET /api/chiefs 用）。その CoS の台帳・報告書・振り返りの期限を読むだけ（書かない）。
 function chiefStatusFor(c) {
-  if (!c.stateDir) return { error: '状態の置き場所が記録されていません（その CoS で cos watch を張ると記録されます）' };
+  if (!c.stateDir) return { error: '状態の置き場所が記録されていません（その CoS で cos watch を張ると記録されます）', ...chiefListsFor(c) };
   const mini = { ledgerFile: join(c.stateDir, 'ledger.json'), retroFile: join(c.stateDir, 'retro.json'), eventsFile: join(c.stateDir, 'events.jsonl') };
   const led = readLedger(mini);
   const events = readEventsSoft(mini);
@@ -4284,7 +4293,7 @@ function chiefStatusFor(c) {
   const days = Number(c.retroIntervalDays) > 0 ? Number(c.retroIntervalDays) : DEFAULT_CFG.retroIntervalDays;
   const r = peekRetro(mini);
   const { dueAt, due } = retroDue(r, days, nowMs);
-  return { workers, retro: { dueAt: new Date(dueAt).toISOString(), due, intervalDays: days } };
+  return { workers, retro: { dueAt: new Date(dueAt).toISOString(), due, intervalDays: days }, ...chiefListsFor(c) };
 }
 
 // 受け箱の項目に持たせる GitHub のリポジトリ（owner/name）。作業セッションの件ならその対象のリポジトリ（--repo で立てたなら対象側）、
@@ -4663,7 +4672,7 @@ function cmdInboxServe(argv) {
   if (!existsSync(join(uiDir, 'index.html'))) die(`画面のディレクトリに index.html がありません: ${uiDir}`);
   const dir = inboxDir();
   mkdirSync(dir, { recursive: true });
-  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor });
+  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }) });
   server.on('error', (e) => {
     if (e.code === 'EADDRINUSE') {
       const sv = serverInfo(dir);
@@ -5851,6 +5860,24 @@ async function selfTest() {
   selfTestTodoApi(assert);
   selfTestBrief(assert);
   await selfTestIssueLists(assert);
+  {
+    // 受け箱の画面の GET /api/lists/file: その CoS の local-md のファイルだけを出す
+    const d = mkdtempSync(join(tmpdir(), 'cos-lf-'));
+    try {
+      writeFileSync(join(d, 'a.md'), '- [ ] **いつでも: x**\n');
+      const chiefs = () => [{ name: 'a', dir: d }];
+      const listFile = (c, key) => (key === 'issue:mine' ? join(c.dir, 'a.md') : null);
+      const q = (s) => ({ chiefs, listFile, query: new URLSearchParams(s) });
+      const ok = handleApi(d, 'GET', '/api/lists/file', q(`to=${encodeURIComponent(d)}&list=issue:mine`));
+      assert(ok.status === 200 && ok.text.includes('いつでも: x') && ok.type.startsWith('text/plain'), 'lists api: local-md の中身を出す');
+      assert(handleApi(d, 'GET', '/api/lists/file', q(`to=${encodeURIComponent(d)}&list=issue:other`)).status === 404
+        && handleApi(d, 'GET', '/api/lists/file', q('to=/nowhere&list=issue:mine')).status === 404
+        && handleApi(d, 'GET', '/api/lists/file', { chiefs, query: new URLSearchParams(`to=${encodeURIComponent(d)}&list=issue:mine`) }).status === 404
+        && handleApi(d, 'POST', '/api/lists/file', q('')).status === 405, 'lists api: 設定に無いもの・知らない CoS は出さない');
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
   {
     // 「おはよう」の指示の案内（cos watch・mod）と、cos brief が自動でつなぐ指示・題
     const at = new Date(2026, 11, 14, 8, 0).toISOString(); // 月曜

@@ -1240,7 +1240,8 @@ function closedAt(x) {
 //   POST /api/items/:id/answer  { choice, text }   ask は選択肢の key、review は approve / reject、todo は done / cannot
 //   POST /api/items/:id/read
 //   POST /api/items/:id/lines/:lineId  { choice }   今朝のまとめの行を片付ける（done・later・drop）・戻す（undo）。TODO の行に紐づけば、その行も済にする／戻す
-//   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示）
+//   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示・課題リストとタスクリストのリンクとサマリ＝lists）
+//   GET  /api/lists/file?to=<dir>&list=<kind>:<id>   課題リスト・タスクリストの local-md の中身（その CoS の cos.json にあるファイルだけ）
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
 //   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。to は元の指示と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
@@ -1254,10 +1255,24 @@ function closedAt(x) {
 // todoFiles は CoS 1件 → TODO ファイルの絶対パス（既定はその CoS の .claude/cos.json の todoFiles）。today はローカルの今日（YYYY-MM-DD）。
 export function handleApi(dir, method, pathname, {
   query = new URLSearchParams(), body = null, chiefs = () => listChiefs(chiefsDir()), chiefStatus = null,
-  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true, addedAt = todoAddedAtFor(dir),
+  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true, addedAt = todoAddedAtFor(dir), listFile = null,
 } = {}) {
   try {
     const seg = pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    if (seg[0] === 'api' && seg[1] === 'lists' && seg[2] === 'file' && seg.length === 3) {
+      // 課題リスト・タスクリストの local-md の中身（画面の「開く」）。その CoS の cos.json にあるファイルだけ（listFile が決める）。
+      if (method !== 'GET') throw new InboxError(405, 'そういう API はありません');
+      const chief = chiefs().find((c) => sameDir(c.dir, query.get('to')));
+      const file = chief && listFile ? listFile(chief, query.get('list')) : null;
+      if (!file) throw new InboxError(404, 'そのリストのファイルはありません');
+      let text;
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch {
+        throw new InboxError(404, `ファイルが読めません: ${basename(file)}`);
+      }
+      return { status: 200, text, type: 'text/plain; charset=utf-8' };
+    }
     if (seg[0] === 'api' && seg[1] === 'todos') {
       if (seg.length === 2 && method === 'GET') {
         const { items } = listItems(dir);
@@ -1602,7 +1617,7 @@ export function watchInbox(dir, onChange, { debounceMs = 40, pollMs = 2000 } = {
 
 // 画面と API を出す。127.0.0.1 にだけ bind する（認証は無い）。ほかのサイトのページから叩かれないように、
 // Host が自分でない要求と、JSON でない POST・よその Origin の POST は断る。
-export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null }) {
+export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null }) {
   const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`]);
   const send = (res, status, body, type, headers = {}) => {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
@@ -1653,7 +1668,7 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
         return undefined;
       }
       if (req.method === 'GET') {
-        const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus });
+        const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus, listFile });
         return r.json ? sendJson(res, r.status, r.json) : send(res, r.status, r.text, r.type, r.headers);
       }
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'GET か POST だけです' });

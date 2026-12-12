@@ -17,7 +17,7 @@
 // 標準出力・ログ・エラー文に出さない（このファイルの関数はトークンを返さず、エラーにも含めない）。
 //
 // 外との通信（fetch・gh・トークンのコマンド）は io を通す。self-test は io を差し替える。
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -31,6 +31,7 @@ const MULTI = new Set(['multi_select', 'people', 'relation']);
 const CHOICE = new Set(['select', 'multi_select', 'status']);
 const AS_BY_TYPE = { 'local-md': ['due', 'note'], github: ['body', 'label', 'assignee'], notion: [] };
 const NOTION_VERSION = '2025-09-03';
+const COUNT_CAP = 1000; // 画面の件数を数える上限（notion は 100 件ずつ引くので 10 回まで）。超えたら「1000+」
 const KIND_WORD = { issue: '課題', task: 'タスク' };
 const CFG_KEY = { issue: 'issueLists', task: 'taskLists' };
 
@@ -79,6 +80,11 @@ function parseList(raw, kind, { base, home }) {
   if (typeof raw.description !== 'string' || !raw.description.trim()) throw new Error(`${where}: description（何を載せるリストか・載せないものは何か）が要ります。リストを選ぶ手がかりになります`);
   if (raw.fields != null && !Array.isArray(raw.fields)) throw new Error(`${where}: fields は配列`);
   const list = { id: raw.id, kind, type: raw.type, description: raw.description.trim(), notes: typeof raw.notes === 'string' ? raw.notes : '' };
+  // url: 受け箱の画面で「開く」の行き先（Notion の絞り込みのビューなど）。無ければ type ごとに作る。count: false で画面に件数を出さない。
+  if (raw.url != null && (typeof raw.url !== 'string' || !/^https?:\/\/\S+$/.test(raw.url))) throw new Error(`${where}: url は http:// か https:// の URL（画面の「開く」の行き先）`);
+  if (raw.count != null && typeof raw.count !== 'boolean') throw new Error(`${where}: count は true か false（画面に件数を出すか）`);
+  list.url = raw.url ?? null;
+  list.count = raw.count !== false;
   if (raw.type === 'local-md') {
     if (typeof raw.file !== 'string' || !raw.file) throw new Error(`${where}: local-md には file（Markdown のファイル）が要ります`);
     list.file = resolveTodoPath(raw.file, base, home);
@@ -353,6 +359,12 @@ export function defaultIo() {
       if (r.error) return { status: 127, stdout: '', stderr: r.error.code === 'ENOENT' ? `${cmd} が見つかりません` : r.error.message };
       return { status: r.status, stdout: r.stdout, stderr: r.stderr };
     },
+    // 受け箱の画面のサーバーが使う（サーバーを止めないため非同期）
+    runAsync: (cmd, args) => new Promise((done) => {
+      execFile(cmd, args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
+        done({ status: err ? (typeof err.code === 'number' ? err.code : 127) : 0, stdout: stdout ?? '', stderr: stderr || (err && typeof err.code !== 'number' ? err.message : '') });
+      });
+    }),
     sh: (command) => {
       const r = spawnSync('/bin/sh', ['-c', command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
       return { status: r.error ? 127 : r.status, stdout: r.stdout ?? '', stderr: r.error ? r.error.message : r.stderr ?? '' };
@@ -735,6 +747,123 @@ export async function checkList(list, io = defaultIo()) {
   return { errors, warnings, info };
 }
 
+// ───────── 受け箱の画面に出すリンクとサマリ ─────────
+// 画面は CoS ごとのリストを「リンクとサマリ」として出す（項目の1件ずつは出さない）。
+// 件数は外の API を画面のたびに叩かないよう、サーバーの中でリストごとに COUNT_TTL_MS だけ覚え、古くなったら裏で数え直す
+// （数え直しのあいだは前の数を出す・失敗したら数を出さずにリンクだけ）。トークン・tokenCommand は出さない。
+
+const COUNT_TTL_MS = 10 * 60_000;
+
+// 「開く」の行き先（純関数）。local-md は画面の API（/api/lists/file）で中身を出すので、ここでは null。
+export function listLink(list) {
+  if (list.url) return list.url;
+  if (list.type === 'github') {
+    const q = ['is:issue', 'is:open', ...list.labels.map((l) => `label:"${l}"`)].join(' ');
+    return `https://github.com/${list.repo}/issues?q=${encodeURIComponent(q)}`;
+  }
+  if (list.type === 'notion' && list.database) return `https://www.notion.so/${list.database.replaceAll('-', '')}`;
+  return null;
+}
+
+async function countOpen(list, io) {
+  if (list.type === 'local-md') {
+    return { n: readTodoFile(list.file, todayOf(io)).filter((t) => !t.done).length, open: true };
+  }
+  if (list.type === 'github') {
+    const q = [`repo:${list.repo}`, 'is:issue', 'is:open', ...list.labels.map((l) => `label:"${l}"`)].join(' ');
+    const r = await io.runAsync('gh', ['api', '-X', 'GET', 'search/issues', '-f', `q=${q}`, '-f', 'per_page=1', '--jq', '.total_count']);
+    const n = Number(String(r.stdout).trim());
+    if (r.status !== 0 || !Number.isInteger(n)) throw new ListError(`gh で数えられません: ${String(r.stderr || r.stdout).trim().split('\n')[0].slice(0, 200)}`);
+    return { n, open: true };
+  }
+  const ds = await dataSourceOf(list, io);
+  let n = 0;
+  let cursor;
+  do {
+    const j = await notionApi(list, io, 'POST', `data_sources/${ds}/query`, { page_size: 100, filter: notionQueryFilter(list, { open: true }), start_cursor: cursor });
+    n += (j.results ?? []).length;
+    cursor = j.has_more ? j.next_cursor : null;
+  } while (cursor && n < COUNT_CAP);
+  return { n, more: Boolean(cursor), open: Boolean(list.closed) };
+}
+
+// 件数の覚え（キーはリストの中身ごと＝設定を変えたら数え直す）。
+export function makeCountCache({ ttlMs = COUNT_TTL_MS } = {}) {
+  const m = new Map();
+  return {
+    // いま出せる数（無ければ null）を返し、古ければ裏で数え直しを始める。onDone は数え直しが終わったとき（試験用）。
+    get(list, io, nowMs = Date.now(), onDone = null) {
+      const key = JSON.stringify([list.kind, list.id, list.type, list.file, list.database, list.dataSource, list.repo, list.labels, list.filter, list.closed, list.tokenCommand, list.tokenEnv]);
+      let e = m.get(key);
+      if (!e) m.set(key, (e = { at: 0, value: null, error: null, pending: null }));
+      if (!e.pending && nowMs - e.at >= ttlMs) {
+        e.pending = countOpen(list, io)
+          .then((v) => Object.assign(e, { value: v, error: null }))
+          .catch((err) => Object.assign(e, { value: null, error: err instanceof ListError ? err.message : `数えられません: ${err.message}` }))
+          .finally(() => {
+            e.at = Date.now();
+            e.pending = null;
+            onDone?.(e);
+          });
+      }
+      return { value: e.value, error: e.error, at: e.at ? new Date(e.at).toISOString() : null, counting: Boolean(e.pending) };
+    },
+  };
+}
+
+const TYPE_MARK = { notion: 'Notion', github: 'GitHub', 'local-md': 'Markdown' };
+
+// その CoS の課題リスト・タスクリストを、画面に出す形で（GET /api/chiefs の lists）。
+// 設定が無ければ空・読めなければ { error }。local-md はファイルの名前だけ（中身は /api/lists/file）。
+export function publicLists(chiefDir, { home, io = defaultIo(), cache = null, nowMs = Date.now(), read = (f) => readFileSync(f, 'utf8') } = {}) {
+  let cfg;
+  try {
+    cfg = JSON.parse(read(join(chiefDir, '.claude', 'cos.json')));
+  } catch {
+    return { lists: [] };
+  }
+  let lists;
+  try {
+    lists = [
+      ...parseItemLists(cfg.issueLists, 'issue', { base: chiefDir, home }),
+      ...parseItemLists(cfg.taskLists, 'task', { base: chiefDir, home, todoFiles: cfg.todoFiles }),
+    ];
+  } catch (e) {
+    return { lists: [], error: `cos.json の ${e.message}` };
+  }
+  return {
+    lists: lists.map((l) => {
+      const out = {
+        kind: l.kind, id: l.id, type: l.type, typeLabel: TYPE_MARK[l.type], description: l.description, url: listLink(l),
+        filter: Object.keys(l.filter ?? {}).map((k) => l.fields.find((f) => f.name === k)?.property ?? k),
+      };
+      if (l.type === 'local-md') out.file = basename(l.file);
+      if (l.type === 'github') out.where = `${l.repo}${l.labels.length ? ` ・ ${l.labels.join(', ')}` : ''}`;
+      if (l.fromTodoFiles) out.fromTodoFiles = true;
+      if (l.count && cache) {
+        const c = cache.get(l, io, nowMs);
+        if (c.value) Object.assign(out, { count: c.value.n, countMore: c.value.more || undefined, countOpen: c.value.open, countAt: c.at });
+        else if (c.error) out.countError = c.error;
+      }
+      return out;
+    }),
+  };
+}
+
+// 画面の「開く」で中身を出してよい local-md のファイル（その CoS の設定にあるものだけ）。listKey は "<kind>:<id>"。
+export function listFileFor(chiefDir, listKey, { home, read = (f) => readFileSync(f, 'utf8') } = {}) {
+  try {
+    const cfg = JSON.parse(read(join(chiefDir, '.claude', 'cos.json')));
+    const [kind, id] = String(listKey ?? '').split(':');
+    if (!['issue', 'task'].includes(kind)) return null;
+    const lists = parseItemLists(kind === 'issue' ? cfg.issueLists : cfg.taskLists, kind, { base: chiefDir, home, todoFiles: cfg.todoFiles });
+    const l = lists.find((x) => x.id === id && x.type === 'local-md');
+    return l ? l.file : null;
+  } catch {
+    return null;
+  }
+}
+
 // local-md の行があるか（cos spawn の関所用・通信なし）。無ければ文・あれば null。
 export function localRefMissing(list, ref, today) {
   try {
@@ -942,6 +1071,51 @@ export async function selfTestIssueLists(assert) {
     const lck = await checkList(loc, lio);
     assert(!lck.errors.length && !lck.warnings.length, `local-md: check ${JSON.stringify(lck)}`);
     assert(fieldsText(loc).includes('--field area=…  select・必須・家/仕事'), 'fields: 一覧');
+
+    // 受け箱の画面に出すリンクとサマリ
+    const cfgText = JSON.stringify({
+      todoFiles: ['TODO.md'],
+      issueLists: [
+        { ...notionRaw(), tokenCommand: 'op read op://v/i/credential', tokenEnv: undefined },
+        { ...notionRaw({ id: 'view', description: 'ビューで開く', url: 'https://www.notion.so/v/abc?v=1', count: false }) },
+        { id: 'gh', type: 'github', repo: 'own/repo', labels: ['triage', 'app a'], description: 'アプリ' },
+        { id: 'mine', type: 'local-md', file, description: '細かい課題' },
+      ],
+    });
+    writeFileSync(join(dir, 'TODO.md'), '- [ ] **いつでも: a**\n- [x] **いつでも: b**（済 2026-12-01）\n');
+    const read = (f) => (f.endsWith('cos.json') ? cfgText : readFileSync(f, 'utf8'));
+    assert(listLink(ghl) === `https://github.com/Own/Repo/issues?q=${encodeURIComponent('is:issue is:open label:"triage"')}` && listLink(corp) === 'https://www.notion.so/0123456789abcdef0123456789abcdef' && listLink(loc) === null, 'ui: 開く行き先');
+    const cache = makeCountCache({ ttlMs: 60_000 });
+    let doneN = 0;
+    const done = () => new Promise((ok) => { const t = setInterval(() => { if (doneN >= 4) { clearInterval(t); ok(); } }, 5); });
+    const countIo = {
+      ...io, today: '2026-12-12',
+      sh: () => ({ status: 0, stdout: 'secret_TOKENVALUE\n', stderr: '' }),
+      runAsync: async (cmd, args) => ({ status: 0, stdout: args.join(' ').includes('label:"app a"') ? '7\n' : 'x', stderr: '' }),
+    };
+    const wrap = { get: (l, i, n) => cache.get(l, i, n, () => doneN++) };
+    const p1 = publicLists(dir, { home, io: countIo, cache: wrap, read });
+    assert(p1.lists.length === 5 && p1.lists.every((l) => l.count == null), `ui: 初めは数を出さず、裏で数える ${JSON.stringify(p1)}`);
+    await done();
+    const p2 = publicLists(dir, { home, io: countIo, cache: wrap, read });
+    const by = Object.fromEntries(p2.lists.map((l) => [`${l.kind}:${l.id}`, l]));
+    assert(by['issue:corp'].count === 1 && by['issue:corp'].countOpen === true && by['issue:corp'].filter.join() === 'チーム', `ui: notion は絞り込みでの未完了の件数 ${JSON.stringify(by['issue:corp'])}`);
+    assert(by['issue:view'].url === 'https://www.notion.so/v/abc?v=1' && by['issue:view'].count == null && by['issue:view'].countError == null, 'ui: url を書けばそこを開く・count: false なら数えない');
+    assert(by['issue:gh'].count === 7 && by['issue:gh'].where === 'own/repo ・ triage, app a', `ui: github は検索の件数 ${JSON.stringify(by['issue:gh'])}`);
+    assert(by['issue:mine'].count === 2 && by['issue:mine'].file === 'issues.md' && by['task:todo'].count === 1 && by['task:todo'].fromTodoFiles, `ui: local-md は未完了の行の数・todoFiles も並ぶ ${JSON.stringify(by['task:todo'])}`);
+    const pub = JSON.stringify(p2);
+    assert(!pub.includes('TOKENVALUE') && !pub.includes('op read') && !pub.includes('tokenCommand') && !pub.includes(dir), 'ui: トークン・コマンド・手元のパスを出さない');
+    // 数えられなければ数を出さずに理由だけ（リンクは残る）
+    const badCache = makeCountCache();
+    let bd = 0;
+    publicLists(dir, { home, io: { ...countIo, runAsync: async () => ({ status: 1, stdout: '', stderr: 'HTTP 403' }) }, cache: { get: (l, i, n) => badCache.get(l, i, n, () => bd++) }, read });
+    await new Promise((ok) => { const t = setInterval(() => { if (bd >= 4) { clearInterval(t); ok(); } }, 5); });
+    const p3 = publicLists(dir, { home, io: countIo, cache: badCache, read });
+    const g3 = p3.lists.find((l) => l.id === 'gh');
+    assert(g3.count == null && /HTTP 403/.test(g3.countError) && g3.url, `ui: 数えられなければリンクだけ ${JSON.stringify(g3)}`);
+    assert(publicLists('/nonexistent/x', { home }).lists.length === 0, 'ui: 設定の無い CoS は何も出さない');
+    assert(/token は書けません/.test(publicLists(dir, { home, read: () => JSON.stringify({ issueLists: [{ ...notionRaw(), token: 'x' }] }) }).error), 'ui: 設定が読めなければ error だけ');
+    assert(listFileFor(dir, 'issue:mine', { home, read }) === file && listFileFor(dir, 'task:todo', { home, read }) === join(dir, 'TODO.md') && listFileFor(dir, 'issue:corp', { home, read }) === null && listFileFor(dir, 'issue:../x', { home, read }) === null, 'ui: 中身を出してよいのはその CoS の local-md のファイルだけ');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

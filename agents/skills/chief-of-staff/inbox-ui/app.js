@@ -1,4 +1,4 @@
-// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer・/api/items/:id/read・/api/items/:id/lines/:lineId・/api/chiefs・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
+// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer・/api/items/:id/read・/api/items/:id/lines/:lineId・/api/chiefs・/api/lists/file・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
 // 項目の形は ../inbox-schema.md。作り直すときは、このディレクトリを差し替える（cos inbox serve --ui-dir）。
 'use strict';
 
@@ -1085,6 +1085,7 @@ function render() {
   const cards = state.chiefs.filter((c) => !state.filter || c.name === state.filter);
   const waitOf = (name) => open.filter((x) => WAIT_KINDS.includes(x.kind) && x.chief.name === name).length + wqN(name);
   paintChiefMap($('chief-map'), cards, waitOf);
+  paintChiefLists($('chief-lists'), cards); // 課題リスト・タスクリスト（lists.js）
   if (!$('compose-slot').firstChild) $('compose-slot').append(compose.form, ...compose.extra);
   compose.update();
   // 送った指示の並び: あなたの番（手が要るカードがある）を頭に、待っているものの古い順。次に、それ以外の新しい順。
