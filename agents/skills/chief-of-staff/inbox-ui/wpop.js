@@ -11,10 +11,12 @@ const wpopKey = (c, w) => `${normDir(c.dir)}#${w.id}`; // 行の data-wkey（CoS
 
 const wpop = (() => {
   const head = h('div', { class: 'wp-head' });
+  const sum = h('div', { class: 'wp-sum' }); // 報告書の要約（CoS の報告を待たずに結果を読む）と CoS の報告待ち
+  let sumSig = '';
   const notice = h('p', { class: 'wp-sent', role: 'status', hidden: true });
   const list = h('div', { class: 'wp-list', id: 'wpop-list' });
   const foot = h('div', { class: 'wp-foot' });
-  const el = h('div', { class: 'wpop', id: 'wpop', popover: 'auto', role: 'dialog', 'aria-labelledby': 'wpop-title' }, head, notice, list, foot);
+  const el = h('div', { class: 'wpop', id: 'wpop', popover: 'auto', role: 'dialog', 'aria-labelledby': 'wpop-title' }, head, sum, notice, list, foot);
   document.body.append(el);
   let cur = null; // { key, shown: Set<項目の id>, sent: [文] }
   let src = null; // 開いた行（ボタン）
@@ -29,6 +31,7 @@ const wpop = (() => {
   el.addEventListener('beforetoggle', (e) => {
     if (e.newState !== 'closed') return;
     cur = null;
+    sumSig = '';
     if (src) { src.classList.remove('wp-src'); src.setAttribute('aria-expanded', 'false'); }
   });
   el.addEventListener('toggle', (e) => { if (e.newState === 'closed' && !cur) reconcile(list, [], () => null, () => ''); });
@@ -55,8 +58,9 @@ const wpop = (() => {
       h('div', { class: 'wp-titles' },
         h('p', { class: 'wp-who' }, chiefTag(c.name), h('b', { text: ` / ${w.id}` }), w.label && w.label !== w.id ? `「${w.label}」` : null),
         h('h3', { id: 'wpop-title', class: 'wp-title', text: w.title || w.label || w.id }),
-        h('p', { class: `wp-state k-${k}` }, h('i', { class: 'led', 'aria-hidden': 'true' }), `${KIND_STATUS_JA[k]}・${workerStateText(w)}`)),
+        h('p', { class: `wp-state k-${k}` }, h('i', { class: 'led', 'aria-hidden': 'true' }), `${KIND_STATUS_JA[k]}・${workerStateText(w, { pending: false })}`)),
       h('button', { class: 'wp-x', type: 'button', 'aria-label': '閉じる', title: '閉じる（Esc）', text: '×', onclick: () => el.hidePopover() }));
+    paintSummary(c, w);
     // 前に出していて、いま無くなった項目＝答えた（か取り下げられた）
     const ids = new Set([...items.map((x) => x.id), ...wq.map((q) => q.id)]);
     for (const id of cur.shown) if (!ids.has(id)) {
@@ -73,10 +77,26 @@ const wpop = (() => {
       (node, e) => (e.wq ? wqTouch(node, e.wq) : touch(node, e.item)));
     list.hidden = !entries.length;
     foot.replaceChildren(...[
-      entries.length ? null : h('p', { class: 'wp-none', text: '手の要る件はありません。' }),
+      // CoS の報告待ちのあいだは「手の要る件はありません」を出さない（放っておいてよいと読めるので）
+      entries.length || w.reportPending != null ? null : h('p', { class: 'wp-none', text: '手の要る件はありません。' }),
       tells.length ? h('div', { class: 'wp-tells' }, h('span', { class: 'wp-l', text: '読むだけ:' }),
         tells.map((x) => h('button', { class: 'jump', type: 'button', text: `${x.title} ↓`, title: '下の列で開く（開くと既読）', onclick: () => jumpFromPop(x.id) }))) : null,
-      entries.length || tells.length ? null : h('p', { class: 'wp-l', text: '下の列にも、この作業セッションの項目はありません。' })].filter(Boolean));
+      entries.length || tells.length || w.reportPending != null ? null : h('p', { class: 'wp-l', text: '下の列にも、この作業セッションの項目はありません。' })].filter(Boolean));
+  }
+
+  // 報告書の要約（完了・中断・質問は「## 要約」、進行中は「## 進捗」の最後の数行）・CoS の報告待ち・報告書の全文へのリンク。
+  // 中身が変わったときだけ作り直す（開いた要約が自動更新で閉じないように）
+  function paintSummary(c, w) {
+    const pend = pendingText(w);
+    const sig = JSON.stringify([cur.key, w.summary || '', pend, Boolean(w.reportPath)]);
+    if (sig === sumSig) return;
+    sumSig = sig;
+    sum.replaceChildren(...[
+      pend ? h('p', { class: 'wp-pending', role: 'status', text: `${pend}。報告書は「完了」ですが、CoS はまだ受け箱にこの結果を出していません。` }) : null,
+      w.summary ? bodyBlock({ id: `wsum:${cur.key}`, body: w.summary, repo: null }) : null,
+      w.reportPath ? h('a', { class: 'wp-full', href: reportHref(c, w), target: '_blank', rel: 'noopener noreferrer', text: '報告書の全文を開く' }) : null,
+    ].filter(Boolean));
+    sum.hidden = !sum.childElementCount;
   }
 
   // カードの頭に「列で見る」（下の列のそのカードへ飛んで開く）

@@ -15,10 +15,11 @@ function workerNode(w) {
   const k = workerKind(w) || 'idle';
   const name = String(w.label || w.id);
   const days = staleDays(w);
-  return h('span', { class: `lb-node lb-server k-${k}`, title: `${KIND_STATUS_JA[k]}\n${workerTitle(w)}` },
+  const pending = w.reportPending != null;
+  return h('span', { class: `lb-node lb-server k-${k}${pending ? ' pending' : ''}`, title: `${KIND_STATUS_JA[k]}\n${workerTitle(w)}` },
     h('i', { class: 'led', 'aria-hidden': 'true' }),
     h('span', { class: 'sv-name', text: name }),
-    h('span', { class: 'sv-state', text: k === 'stale' && days ? `放置 ${days}日` : KIND_SHORT[k] }));
+    h('span', { class: 'sv-state', text: pending ? '報告待ち' : k === 'stale' && days ? `放置 ${days}日` : KIND_SHORT[k] }));
 }
 // ───── 詳細の記号: エージェントの状態（1つ）・報告書の段階（3つの点）・更新からの日数 ─────
 // 文（workerStateText）は消さず、記号のまとまりの title と aria-label に残す。記号は SVG（文字のかわりに形で違いが分かる。絵文字は使わない）。
@@ -68,6 +69,7 @@ function workerDetail(w) {
     h('span', { class: 'dt-marks', role: 'img', title: text, 'aria-label': text },
       agentGlyph(agentKey(w)), reportSteps(w.report || 'なし'),
       h('span', { class: 'dt-age', 'data-age': age ? age.age : null, 'aria-hidden': 'true', text: age ? age.text : '' })), // 日数が無くても幅は取る（題の頭を揃える）
+    w.reportPending != null ? h('span', { class: 'dt-pending', title: '報告書は「完了」ですが、CoS が受け箱にこの作業セッションの項目をまだ出していません。押すと報告書の要約', text: pendingText(w) }) : null,
     w.direct ? h('span', { class: 'dt-direct', title: 'ユーザーが直接やり取り中（cos direct。ターンの終わりで CoS を起こさない）', text: '直接' }) : null,
     w.label && w.label !== w.id ? h('b', { class: 'dt-id', text: w.id }) : null,
     w.title ? h('span', { class: 'dt-title', text: w.title }) : null);

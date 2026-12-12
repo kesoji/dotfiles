@@ -1279,6 +1279,7 @@ function closedAt(x) {
 //   POST /api/items/:id/read
 //   POST /api/items/:id/lines/:lineId  { choice }   今朝のまとめの行を片付ける（done・later・drop）・戻す（undo）。TODO の行に紐づけば、その行も済にする／戻す
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示・課題リストとタスクリストのリンクとサマリ＝lists）
+//   GET  /api/chiefs/report?to=<dir>&worker=<ID>   作業セッションの報告書の中身（その CoS の台帳にある、片付いていない作業セッションの報告書だけ＝reportFile が決める）
 //   GET  /api/lists/file?to=<dir>&list=<kind>:<id>   課題リスト・タスクリストの local-md の中身（その CoS の cos.json にあるファイルだけ）
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
 //   GET  /api/items/:id/answer-images/:n  答えに添えた画像（同じく <受け箱>/files/ の中のものだけ）
@@ -1291,13 +1292,28 @@ function closedAt(x) {
 //   POST /api/todos/done  { to, file, id, done, note? }    行を済にする（done: true）・未完了に戻す（false）
 //   GET  /api/events                      （serveInbox が出す）押し出し。SSE で、受け箱か TODO ファイルが変わるたびに `change` が届く
 // chiefs は記録されている CoS を返す関数（既定は listChiefs）。chiefStatus は CoS 1件 → 状況（cos.mjs が台帳を読んで作る。無ければ状況なし）。
+// chiefStatus は (CoS 1件, { items }) で呼ぶ（items＝受け箱の項目。CoS の報告待ちを決めるのに使う）。reportFile は (CoS 1件, 作業セッションの ID) → 報告書のパスか null。
 // todoFiles は CoS 1件 → TODO ファイルの絶対パス（既定はその CoS の .claude/cos.json の todoFiles）。today はローカルの今日（YYYY-MM-DD）。
 export function handleApi(dir, method, pathname, {
   query = new URLSearchParams(), body = null, chiefs = () => listChiefs(chiefsDir()), chiefStatus = null,
-  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true, addedAt = todoAddedAtFor(dir), listFile = null,
+  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true, addedAt = todoAddedAtFor(dir), listFile = null, reportFile = null,
 } = {}) {
   try {
     const seg = pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    if (seg[0] === 'api' && seg[1] === 'chiefs' && seg[2] === 'report' && seg.length === 3) {
+      // 作業セッションの報告書の全文（構成図のポップアップの「報告書の全文」）。その CoS の台帳にある報告書だけ（reportFile が決める）。
+      if (method !== 'GET') throw new InboxError(405, 'そういう API はありません');
+      const chief = chiefs().find((c) => sameDir(c.dir, query.get('to')));
+      const file = chief && reportFile ? reportFile(chief, query.get('worker')) : null;
+      if (!file) throw new InboxError(404, 'その作業セッションの報告書はありません');
+      let text;
+      try {
+        text = readFileSync(file, 'utf8');
+      } catch {
+        throw new InboxError(404, `報告書が読めません: ${basename(file)}`);
+      }
+      return { status: 200, text, type: 'text/plain; charset=utf-8' };
+    }
     if (seg[0] === 'api' && seg[1] === 'lists' && seg[2] === 'file' && seg.length === 3) {
       // 課題リスト・タスクリストの local-md の中身（画面の「開く」）。その CoS の cos.json にあるファイルだけ（listFile が決める）。
       if (method !== 'GET') throw new InboxError(405, 'そういう API はありません');
@@ -1341,7 +1357,7 @@ export function handleApi(dir, method, pathname, {
           chiefs: chiefs().map((c) => {
             let st = {};
             try {
-              st = chiefStatus ? chiefStatus(c) : {};
+              st = chiefStatus ? chiefStatus(c, { items }) : {};
             } catch (e) {
               st = { error: String(e.message ?? e) };
             }
@@ -1669,7 +1685,7 @@ export function readAllowedHosts(dir) {
   }
 }
 
-export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null }) {
+export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null }) {
   const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`, ...readAllowedHosts(dir)]);
   const send = (res, status, body, type, headers = {}) => {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
@@ -1720,7 +1736,7 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
         return undefined;
       }
       if (req.method === 'GET') {
-        const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus, listFile });
+        const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus, listFile, reportFile });
         return r.json ? sendJson(res, r.status, r.json) : send(res, r.status, r.text, r.type, r.headers);
       }
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'GET か POST だけです' });
@@ -2152,6 +2168,22 @@ export function selfTestInbox(assert) {
     const ch = capi('GET', '/api/chiefs').json;
     assert(ch.chiefs.length === 2 && ch.chiefs[0].unread === 1 && ch.chiefs[1].unread === 0 && ch.chiefs[0].workers[0].id === 'w1' && ch.chiefs[0].error === null && ch.chiefs[1].error === '台帳が壊れている' && ch.chiefs[1].workers.length === 0 && !('stateDir' in ch.chiefs[0]), `inbox API: CoS の状況 ${JSON.stringify(ch)}`);
     assert(handleApi(dir, 'GET', '/api/chiefs', { chiefs: () => listChiefs(cdir) }).json.chiefs[0].retro === null, 'inbox API: 状況を作る関数が無ければ名前と見張りだけ');
+    {
+      // 状況を作る関数には受け箱の項目を渡す（CoS の報告待ちを決めるため）
+      let got = null;
+      handleApi(dir, 'GET', '/api/chiefs', { chiefs: () => listChiefs(cdir), chiefStatus: (c, o) => { got = o; return {}; } });
+      assert(Array.isArray(got?.items) && got.items.length === listItems(dir).items.length, 'inbox API: 状況を作る関数に受け箱の項目を渡す');
+      // 報告書の全文: reportFile が返すファイルだけ
+      const rf = join(dir, 'report-w1.md');
+      writeFileSync(rf, '# 報告書 w1\n\n状態: 完了\n');
+      const ropt = { chiefs: () => listChiefs(cdir), reportFile: (c, id) => (sameDir(c.dir, dA) && id === 'w1' ? rf : null) };
+      const rget = (q) => handleApi(dir, 'GET', '/api/chiefs/report', { ...ropt, query: new URLSearchParams(q) });
+      const ok = rget({ to: dA, worker: 'w1' });
+      assert(ok.status === 200 && ok.text.includes('状態: 完了') && ok.type.startsWith('text/plain'), 'inbox API: 作業セッションの報告書の全文');
+      assert(rget({ to: dA, worker: 'w2' }).status === 404 && rget({ to: dB, worker: 'w1' }).status === 404 && rget({ to: '/nope', worker: 'w1' }).status === 404
+        && handleApi(dir, 'GET', '/api/chiefs/report', { chiefs: () => listChiefs(cdir), query: new URLSearchParams({ to: dA, worker: 'w1' }) }).status === 404
+        && handleApi(dir, 'POST', '/api/chiefs/report', { ...ropt, query: new URLSearchParams({ to: dA, worker: 'w1' }) }).status === 405, 'inbox API: 台帳に無い報告書・知らない CoS・reportFile なしは 404、POST は 405');
+    }
     assert(api('GET', '/api/items').json.unreadMessages === 1 && JSON.stringify(api('GET', '/api/items').json.counts) === JSON.stringify(openCounts(listItems(dir).items)), 'inbox API: 未読の指示の件数');
     markDelivered(dir, [mid]);
     assert(messagesFor(listItems(dir).items, dA).length === 0 && getItem(dir, mid).status === 'open', 'inbox: 渡した指示は二度出ない（既読は ack まで付かない）');

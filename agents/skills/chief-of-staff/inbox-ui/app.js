@@ -771,10 +771,22 @@ function workerKind(w) {
   if (w.state === 'running' && w.status === 'working') return 'work';
   return '';
 }
-// 状態の文（例「ターン終了・報告「完了」（27日前）・取り込み待ち 27日」）
-function workerStateText(w) {
+// CoS の報告待ち（報告書が「完了」になってから reportPendingMin 分、CoS がこの作業セッションの項目を受け箱に出していない）の文。でなければ ''
+function pendingText(w) {
+  if (w.reportPending == null) return '';
+  const m = Math.floor(w.reportPending / 60000);
+  return `CoS の報告待ち（${m < 60 ? `${m} 分` : m < 2880 ? `${Math.floor(m / 60)} 時間` : `${Math.floor(m / 1440)} 日`}）`;
+}
+// 状態の文（例「ターン終了・報告「完了」（27日前）・取り込み待ち 27日」）。pending: false で CoS の報告待ちを付けない（ポップアップは別の行で出す）
+function workerStateText(w, { pending = true } = {}) {
   const days = staleDays(w);
-  return `${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}${w.direct ? '・ユーザーが直接やり取り中' : ''}`;
+  const p = pending ? pendingText(w) : '';
+  return `${workerStatusText(w)}・報告「${w.report || 'なし'}」${w.reportUpdated ? `（${ago(w.reportUpdated)}）` : ''}${days != null ? `・取り込み待ち${days ? ` ${days}日` : ''}` : ''}${p ? `・${p}` : ''}${w.direct ? '・ユーザーが直接やり取り中' : ''}`;
+}
+// 作業セッションの報告書の全文を view.html（Markdown）で開く URL（GET /api/chiefs/report）
+function reportHref(c, w) {
+  const src = `/api/chiefs/report?to=${encodeURIComponent(c.dir)}&worker=${encodeURIComponent(w.id)}`;
+  return `${ALT_ORIGIN}/view.html?src=${encodeURIComponent(src)}&name=${encodeURIComponent(`${w.id} の報告書`)}`;
 }
 function workerTitle(w) {
   return [`${w.id}${w.label && w.label !== w.id ? `「${w.label}」` : ''}`, workerStateText(w), w.title || null].filter(Boolean).join('\n');

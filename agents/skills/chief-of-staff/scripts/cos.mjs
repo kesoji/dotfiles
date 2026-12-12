@@ -147,6 +147,9 @@ const DEFAULT_CFG = {
   keepAwake: true,
   // cos status・cos spawn: 報告書が「完了」になってからこの時間（h）たっても片付いていない作業セッションを「取り込み待ち」として目立たせる。
   staleDoneHours: 24,
+  // cos watch・受け箱の画面: 報告書が「完了」になってからこの分数たっても、CoS がその作業セッションの項目（--worker）を受け箱に出していなければ
+  // 「CoS の報告待ち」として、画面の構成図とポップアップに出し、cos watch が report-pending を1回出す（0 で見ない）。
+  reportPendingMin: 15,
   // 受け箱: この CoS の返事待ち（open な ask＋review＋todo）がこの件数を超えたら cos spawn が警告する（0 で見ない）。
   // 全 CoS の件数は cos status に参考として出すだけ（ほかのリポジトリの件数で注意を出さない）。
   inboxMaxOpen: 10,
@@ -253,6 +256,56 @@ export function reportQuestion(text, { max = 2000, headLines = 12 } = {}) {
   }
   if (!out) return null;
   return [...out].length > max ? `${[...out].slice(0, max).join('').trimEnd()}…` : out;
+}
+
+// 報告書の要約（画面の構成図のポップアップ用。GET /api/chiefs の workers[].summary）。
+// 「完了」「中断」「質問」は「## 要約」の節（空なら題と「状態:」の行を除いた頭の数行）。「進行中」は「## 進捗」の最後の数行。ほかは null。
+// HTML のコメントは除く。max 字を超えたら切って「…」を付ける。
+export function reportSummary(text, state, { max = 3000, headLines = 12, progressLines = 4 } = {}) {
+  if (!text) return null;
+  let out = '';
+  if (state === '進行中') {
+    const p = recordSection(text, '進捗');
+    out = p ? p.split('\n').filter((l) => l.trim()).slice(-progressLines).join('\n') : '';
+  } else if (state === '完了' || state === '中断' || state === '質問') {
+    out = recordSection(text, '要約') || '';
+    if (!out) {
+      out = text.replace(/<!--[\s\S]*?-->/g, '').split('\n').filter((l) => !/^#\s/.test(l) && !/^状態:/.test(l)).join('\n').trim()
+        .split('\n').slice(0, headLines).join('\n').trim();
+    }
+  }
+  if (!out) return null;
+  return [...out].length > max ? `${[...out].slice(0, max).join('').trimEnd()}…` : out;
+}
+
+// CoS の報告待ち＝報告書が「完了」になってから min 分以上たち、その CoS が受け箱にこの作業セッションの項目（--worker）を
+// 完了の後（1分の余裕を見る）に出していない。たっていれば経過（ms）、でなければ null。取り下げた項目は数えない。
+export function reportPendingMs({ report, doneMs, nowMs, min, items, chiefDir, worker }) {
+  if (report !== '完了' || doneMs === null || doneMs === undefined || !(min > 0)) return null;
+  const ms = nowMs - doneMs;
+  if (ms < min * 60_000) return null;
+  const norm = (d) => String(d || '').replace(/\/+$/, '');
+  const posted = (items ?? []).some((x) => x.chief && norm(x.chief.dir) === norm(chiefDir) && x.worker === worker
+    && x.status !== 'withdrawn' && Date.parse(x.createdAt) >= doneMs - 60_000);
+  return posted ? null : ms;
+}
+
+// cos watch: CoS の報告待ちになった作業セッション（reportPendingMs）を、完了1回につき一度だけ出来事にする。
+// direct（ユーザーが直接やり取り中）は除く。同じ完了で出し済み（台帳の reportPendingNotified が完了の時刻）なら出さない。
+export function detectReportPending(workers, { nowMs, min, items, chiefDir, reportOf, doneMsOf }) {
+  const out = [];
+  if (!(min > 0)) return out;
+  for (const w of workers) {
+    if (w.direct) continue;
+    const rep = reportOf(w);
+    if (rep.state !== '完了') continue;
+    const doneMs = doneMsOf(w, rep);
+    if (doneMs == null || w.reportPendingNotified === new Date(doneMs).toISOString()) continue;
+    const ms = reportPendingMs({ report: rep.state, doneMs, nowMs, min, items, chiefDir, worker: w.id });
+    if (ms == null) continue;
+    out.push({ event: 'report-pending', id: w.id, agent: w.agent, title: w.title ?? w.id, doneAt: new Date(doneMs).toISOString(), min: Math.floor(ms / 60_000) });
+  }
+  return out;
 }
 
 // 台帳の作業セッションと herdr のエージェント一覧から「CoS が対応すべき出来事」を拾う。
@@ -1408,6 +1461,11 @@ function pollDeploys(ctx, { pollMs, missingMs }) {
   });
 }
 
+// cos watch の report-pending の1行（CoS への指示）。
+export function reportPendingLine(ev) {
+  return `${ev.id}（${ev.title}）: 報告書が「完了」になって ${ev.min} 分、受け箱にこの作業セッションの項目がありません（画面の構成図に「CoS の報告待ち」と出ています）。報告書を読み、取り込むか判断して、結果を cos tell --worker ${ev.id}（判断が要れば cos ask・cos review --worker ${ev.id}）で受け箱に出す`;
+}
+
 function deployLine(ev) {
   const name = `デプロイ ${ev.id}${ev.label ? `「${ev.label}」` : ''}（${ev.repo} ${ev.sha.slice(0, 7)}）`;
   if (ev.event === 'deploy-done') return `${name}: 成功（${ev.runs.map((r) => r.workflow).join('・')}）`;
@@ -2212,7 +2270,7 @@ async function cmdWatch(argv) {
   };
   let awake = null;
   // autoCloseTried: 確認依頼を出し済みの作業セッションの自動の片付けを最後に試した時刻（id → ms）。毎周 fetch しないため
-  const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0, autoClosed: [], autoCloseTried: new Map() };
+  const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0, pendingCheckedAt: 0, autoClosed: [], autoCloseTried: new Map() };
   // 受け箱の画面に「見張りが動いている」と出すための印（~/.cos/chiefs/）。30 秒ごとに打ち直し、終わるときに外す。
   const startedAt = now();
   let beatAt = 0;
@@ -2303,11 +2361,27 @@ async function cmdWatch(argv) {
       if (!inbox.warned) console.error(`cos watch: 受け箱（${inbox.dir}）を読めません: ${e.message}`);
       inbox.warned = true;
     }
+    // 完了したのに CoS が受け箱に何も出していない作業セッション（reportPendingMin 分。1分に1回見る・完了1回につき一度だけ）
+    let pendingEvents = [];
+    try {
+      if (Date.now() - inbox.pendingCheckedAt > 60_000) {
+        inbox.pendingCheckedAt = Date.now();
+        const evs = readEventsSoft(ctx);
+        pendingEvents = detectReportPending(ws, {
+          nowMs: Date.now(), min: Number(ctx.cfg.reportPendingMin), items: listItems(inbox.dir).items, chiefDir: chiefOf(ctx).dir,
+          reportOf: readReport,
+          doneMsOf: (w, rep) => doneSinceMs({ id: w.id, createdAt: w.createdAt, events: evs, reportMtimeMs: rep.mtime ? Date.parse(rep.mtime) : null }),
+        });
+      }
+    } catch (e) {
+      if (!inbox.pendingWarned) console.error(`cos watch: CoS の報告待ちを確かめられません: ${e.message}`);
+      inbox.pendingWarned = true;
+    }
     // answered（この CoS の項目への答え）と message（この CoS 宛ての指示）。どちらも他の CoS の分では起きない。
     const answeredEvents = [...inbox.answered.map(answeredEvent), ...inbox.messages.map((m) => messageEvent(m, inbox.items))];
     // 見張りが聞かずに片付けた件（autoStaleReviews）。鳴らさず、CoS が会話で一言伝える。
     const autoClosedEvents = inbox.autoClosed;
-    const others = events.length + deployEvents.length + answeredEvents.length + autoClosedEvents.length;
+    const others = events.length + deployEvents.length + pendingEvents.length + answeredEvents.length + autoClosedEvents.length;
     // 定期の見回り（ほかの出来事が無い周だけ。拾ったら出した時刻を記録する＝出さずに終わる周では記録しない）
     let periodicEvents = [];
     if (others === 0) {
@@ -2327,7 +2401,7 @@ async function cmdWatch(argv) {
         return true;
       });
     }
-    const step = watchStep({ events: [...events, ...deployEvents, ...answeredEvents, ...autoClosedEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
+    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
     if (step === 'periodic') {
       // 音は鳴らさない（alertOn の対象外。決まった時刻の仕事で、ユーザーの手は要らない）
       for (const ev of periodicEvents) {
@@ -2382,6 +2456,16 @@ async function cmdWatch(argv) {
         logEvent(ctx, { kind: ev.event, id: ev.id, repo: ev.repo, sha: ev.sha });
         say(JSON.stringify(ev));
       }
+      // 出した印（完了の時刻）を台帳に付ける＝同じ完了では二度出さない
+      if (pendingEvents.length) {
+        updateLedger(ctx, (l) => {
+          for (const ev of pendingEvents) if (l.workers[ev.id]) l.workers[ev.id].reportPendingNotified = ev.doneAt;
+        });
+      }
+      for (const ev of pendingEvents) {
+        logEvent(ctx, { kind: 'report-pending', id: ev.id, doneAt: ev.doneAt, min: ev.min });
+        say(JSON.stringify(ev));
+      }
       for (const ev of answeredEvents) {
         logEvent(ctx, ev.event === 'message' ? { kind: 'message', item: ev.id } : { kind: 'answered', item: ev.id, itemKind: ev.kind, worker: ev.worker, choice: ev.choice });
         say(JSON.stringify(ev));
@@ -2414,6 +2498,7 @@ async function cmdWatch(argv) {
         say(`${ev.id}（${ev.agent}）: ${what}・報告書の状態「${ev.report ?? '読めない'}」${ev.startBlocked ? '・まだ依頼書を渡していない（片付いたら cos send --first）' : ''}${ev.startFailed ? '・最初の指示が止まっていたが、そのあと動き出した（running に戻しました）' : ''}${ev.apiError ? `・画面に API のエラー（応答の途中で切れて止まった。cos send ${ev.id} --seen で続きを促す）` : ''}`);
       }
       for (const ev of deployEvents) say(deployLine(ev));
+      for (const ev of pendingEvents) say(reportPendingLine(ev));
       for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev) : messageLine(ev)) : answeredLine(ev));
       for (const ev of autoClosedEvents) say(autoClosedLine(ev));
       // 急ぐ種類は音と通知で知らせる（ユーザーが CoS の画面を見ていなくても気づけるように）
@@ -2430,7 +2515,7 @@ async function cmdWatch(argv) {
       if (rang.length) say(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
       say(`\n${again}`);
       if (!stream) return;
-      if (!(await emit('events', [...events, ...deployEvents, ...answeredEvents, ...autoClosedEvents]))) process.exit(1);
+      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents]))) process.exit(1);
       // 印を付けられなかった答えは次の周でもう一度出る。5 秒ごとに起こし続けないよう、少し待ってから回る
       if (!deliver()) await new Promise((r) => setTimeout(r, 60_000));
       rearm();
@@ -4265,7 +4350,8 @@ function chiefListsFor(c) {
 }
 
 // 記録されている CoS 1件の今の状況（画面の GET /api/chiefs 用）。その CoS の台帳・報告書・振り返りの期限を読むだけ（書かない）。
-function chiefStatusFor(c) {
+// items（受け箱の項目）があれば、CoS の報告待ち（reportPending＝完了からの経過 ms）も出す。
+function chiefStatusFor(c, { items = [] } = {}) {
   if (!c.stateDir) return { error: '状態の置き場所が記録されていません（その CoS で cos watch を張ると記録されます）', ...chiefListsFor(c) };
   const mini = { ledgerFile: join(c.stateDir, 'ledger.json'), retroFile: join(c.stateDir, 'retro.json'), eventsFile: join(c.stateDir, 'events.jsonl') };
   const led = readLedger(mini);
@@ -4283,10 +4369,17 @@ function chiefStatusFor(c) {
         direct: w.direct || undefined, // ユーザーが直接やり取り中（cos direct）
       };
       if (rep.state === '質問') row.question = reportQuestion(rep.text); // 画面が、CoS が受け箱に出していない質問をカードで出す
+      // 画面のポップアップが、CoS の報告を待たずに結果を読めるように（全文は GET /api/chiefs/report）
+      const summary = reportSummary(rep.text, rep.state);
+      if (summary) row.summary = summary;
+      if (rep.text != null) row.reportPath = w.report;
       if (rep.state === '完了') {
         const doneMs = doneSinceMs({ id: w.id, createdAt: w.createdAt, events, reportMtimeMs: rep.mtime ? Date.parse(rep.mtime) : null });
+        if (doneMs != null) row.doneAt = new Date(doneMs).toISOString();
         const ms = staleDoneMs({ report: rep.state, doneMs, nowMs, hours: DEFAULT_CFG.staleDoneHours });
         if (ms != null) row.staleDone = ms;
+        const pend = w.direct ? null : reportPendingMs({ report: rep.state, doneMs, nowMs, min: DEFAULT_CFG.reportPendingMin, items, chiefDir: c.dir, worker: w.id });
+        if (pend != null) row.reportPending = pend;
       }
       return row;
     });
@@ -4294,6 +4387,13 @@ function chiefStatusFor(c) {
   const r = peekRetro(mini);
   const { dueAt, due } = retroDue(r, days, nowMs);
   return { workers, retro: { dueAt: new Date(dueAt).toISOString(), due, intervalDays: days }, ...chiefListsFor(c) };
+}
+
+// 記録されている CoS 1件の、片付いていない作業セッション id の報告書のパス（画面の GET /api/chiefs/report）。台帳に無ければ null。
+function reportFileFor(c, id) {
+  if (!c.stateDir || !id) return null;
+  const w = readLedger({ ledgerFile: join(c.stateDir, 'ledger.json') }).workers[id];
+  return w && w.state !== 'closed' && w.report ? w.report : null;
 }
 
 // 受け箱の項目に持たせる GitHub のリポジトリ（owner/name）。作業セッションの件ならその対象のリポジトリ（--repo で立てたなら対象側）、
@@ -4682,7 +4782,7 @@ function cmdInboxServe(argv) {
   if (!existsSync(join(uiDir, 'index.html'))) die(`画面のディレクトリに index.html がありません: ${uiDir}`);
   const dir = inboxDir();
   mkdirSync(dir, { recursive: true });
-  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }) });
+  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), reportFile: reportFileFor });
   server.on('error', (e) => {
     if (e.code === 'EADDRINUSE') {
       const sv = serverInfo(dir);
@@ -5948,6 +6048,32 @@ async function selfTest() {
     assert(reportQuestion('# 報告書\n状態: 質問\n\n## 質問\n\n## 要約\n色を決めたい\n') === '## 質問\n\n## 要約\n色を決めたい', 'reportQuestion: 節が空なら頭の数行（題と状態の行を除く）');
     assert(reportQuestion(`## 質問\n${'あ'.repeat(30)}`, { max: 10 }) === `${'あ'.repeat(10)}…`, 'reportQuestion: 長ければ切る');
     assert(reportQuestion('') === null && reportQuestion('# 報告書\n状態: 質問\n') === null, 'reportQuestion: 何も無ければ null');
+  }
+  {
+    const rpt = (st) => `# 報告書 w1\n\n状態: ${st}\n<!-- 説明 -->\n\n## 要約\n\n- 直した\n- 試した\n\n## 進捗\n\n- 1\n- 2\n- 3\n- 4\n- 5\n\n## 検証\n\nok\n`;
+    for (const st of ['完了', '中断', '質問']) assert(reportSummary(rpt(st), st) === '- 直した\n- 試した', `reportSummary: ${st}は「## 要約」の節`);
+    assert(reportSummary(rpt('進行中'), '進行中') === '- 2\n- 3\n- 4\n- 5', 'reportSummary: 進行中は「## 進捗」の最後の4行');
+    assert(reportSummary('# 報告書\n状態: 完了\n\n## 要約\n\n## 検証\nok\n', '完了') === '## 要約\n\n## 検証\nok', 'reportSummary: 要約が空なら頭の数行');
+    assert(reportSummary(rpt('着手前'), '着手前') === null && reportSummary(null, '完了') === null && reportSummary('# x\n状態: 進行中\n', '進行中') === null, 'reportSummary: 着手前・読めない・進捗なしは null');
+    assert(reportSummary(`## 要約\n${'あ'.repeat(30)}`, '完了', { max: 10 }) === `${'あ'.repeat(10)}…`, 'reportSummary: 長ければ切る');
+    const T = Date.parse('2026-12-12T10:00:00Z');
+    const done = T - 20 * 60_000;
+    const it = (o) => ({ chief: { dir: '/c/' }, worker: 'w1', status: 'open', createdAt: new Date(done + 60_000).toISOString(), ...o });
+    const P = (o) => reportPendingMs({ report: '完了', doneMs: done, nowMs: T, min: 15, items: [], chiefDir: '/c', worker: 'w1', ...o });
+    assert(P({}) === 20 * 60_000, 'reportPending: 完了から 15 分を過ぎて項目が無ければ経過');
+    assert(P({ nowMs: done + 14 * 60_000 }) === null && P({ report: '進行中' }) === null && P({ doneMs: null }) === null && P({ min: 0 }) === null, 'reportPending: 15 分前・完了でない・時刻なし・0 分は null');
+    assert(P({ items: [it({})] }) === null && P({ items: [it({ kind: 'tell', status: 'read' })] }) === null, 'reportPending: 完了の後にその作業セッションの項目（済んだものも）があれば null');
+    assert(P({ items: [it({ worker: 'w2' })] }) === 20 * 60_000 && P({ items: [it({ chief: { dir: '/other' } })] }) === 20 * 60_000
+      && P({ items: [it({ status: 'withdrawn' })] }) === 20 * 60_000 && P({ items: [it({ createdAt: new Date(done - 2 * 3_600_000).toISOString() })] }) === 20 * 60_000,
+    'reportPending: 別の作業セッション・別の CoS・取り下げ・完了より前の項目は数えない');
+    const ws = [{ id: 'w1', agent: 'a1', title: '色決め' }, { id: 'w2', direct: true }, { id: 'w3' }, { id: 'w4', reportPendingNotified: new Date(done).toISOString() }];
+    const D = (o = {}) => detectReportPending(ws, { nowMs: T, min: 15, items: [], chiefDir: '/c', reportOf: (w) => ({ state: w.id === 'w3' ? '進行中' : '完了' }), doneMsOf: () => done, ...o });
+    const d = D();
+    assert(d.length === 1 && d[0].event === 'report-pending' && d[0].id === 'w1' && d[0].min === 20 && d[0].doneAt === new Date(done).toISOString() && d[0].title === '色決め', `detectReportPending: direct・進行中・同じ完了で出し済みは除く ${JSON.stringify(d)}`);
+    assert(D({ min: 0 }).length === 0 && D({ items: [it({})] }).length === 0, 'detectReportPending: 0 分なら見ない・項目があれば出さない');
+    assert(D({ doneMsOf: () => done - 60_000 }).some((e) => e.id === 'w4'), 'detectReportPending: 新しい完了ならもう一度出す');
+    assert(reportPendingLine(d[0]).includes('cos tell --worker w1') && reportPendingLine(d[0]).includes('20 分'), 'reportPendingLine');
+    assert(alertFor(d[0]) === null && watchStep({ events: d, timedOut: false }) === 'events', 'report-pending: 音は鳴らさず、出来事として CoS を起こす');
   }
   let threw = false;
   try {

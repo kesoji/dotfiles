@@ -535,6 +535,7 @@ main > .chiefs[hidden] { display: none; }
 .lb-detail { min-width: 0; color: var(--sub); font-size: 12px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lb-detail > * + * { margin-left: .7em; }
 .lb-detail .dt-id { color: var(--ink); font-weight: 600; }
+.lb-detail .dt-pending { flex: none; font-size: .85em; font-weight: 600; padding: 0 .4em; border-radius: 3px; color: var(--st-wait); background: color-mix(in srgb, var(--st-wait) 14%, transparent); white-space: nowrap; }
 .lb-detail .dt-direct { font-size: .85em; padding: 0 .35em; border: 1px solid currentColor; border-radius: 3px; color: var(--sub); }
 .lb-detail .dt-title { color: var(--ink); }
 .lb-detail .dt-marks { display: inline-flex; align-items: center; gap: 5px; vertical-align: -0.15em; cursor: default; }
@@ -571,6 +572,7 @@ main > .chiefs[hidden] { display: none; }
 .lb-server.k-stale { --k: var(--st-stale); border-color: color-mix(in srgb, var(--st-stale) 50%, var(--line)); }
 .lb-server.k-idle { color: var(--sub); }
 .lb-server.k-idle .led { background: transparent; border: 1.5px solid var(--k); }
+.lb-server.pending .sv-state { color: var(--st-wait); }
 .lb-server.empty { border-style: dashed; color: var(--sub); background: none; }
 .lb-server.empty .sv-name { font-weight: 400; }
 
@@ -743,6 +745,12 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
 .wp-state.k-idle .led { background: transparent; border: 1.5px solid var(--k); }
 .wp-x { flex: none; width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 50%; background: var(--card); color: var(--sub); font-size: 16px; line-height: 1; cursor: pointer; }
 .wp-x:hover { color: var(--ink); border-color: var(--ink); }
+.wp-sum { display: grid; gap: 6px; padding: 10px 14px 0; font-size: 13px; }
+.wp-sum[hidden] { display: none; }
+.wp-sum > .body, .wp-sum > .fold { padding-left: 10px; border-left: 3px solid var(--line); }
+.wp-pending { margin: 0; padding: 6px 10px; border-radius: 6px; font-weight: 600; color: var(--st-wait); background: color-mix(in srgb, var(--st-wait) 12%, transparent); }
+.wp-full { justify-self: start; font-size: 12.5px; }
+.wpop:has(.wp-list[hidden]):has(.wp-foot:empty) .wp-sum { padding-bottom: 12px; } /* 下に何も無いときに、リンクが枠に付かないように */
 .wp-sent { margin: 10px 12px 0; padding: 6px 10px; border-radius: 6px; font-size: 13px; color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); display: grid; gap: 2px; }
 .wp-sent[hidden] { display: none; }
 .wp-list { display: grid; gap: 10px; padding: 10px 12px; }
