@@ -1041,7 +1041,7 @@ export async function selfTestIssueLists(assert) {
   const ca = ghCalls.at(-1);
   assert(gmade.ref === 'https://github.com/Own/Repo/issues/9' && ca.join(' ').includes('--label triage --label app-a --assignee someone') && ca[ca.indexOf('--body') + 1] === 'B\n\n- env: prod', `github: add ${ca.join(' ')}`);
   const gck = await checkList(ghl, ghIo);
-  assert(gck.errors.length === 1 && /選択肢がラベルにありません: app-a/.test(gck.errors[0]), `github: check がラベルの欠けを出す ${gck.errors}`);
+  assert(gck.errors.length === 1 && /選択肢がラベルにありません: 「app-a」/.test(gck.errors[0]), `github: check がラベルの欠けを出す ${gck.errors}`);
 
   // local-md（本物のファイル）
   const dir = mkdtempSync(join(tmpdir(), 'cos-issue-'));
