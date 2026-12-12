@@ -1,10 +1,11 @@
 // 構成図の右の「あなたの番」の面（#yt）。3つの段:
 //   1. 今日やること   期日が今日か過ぎた TODO の行と、受け箱の要返事・やること（カードへ飛ぶ）
-//   2. Slack の返事待ち 補足に Slack のリンクがある未完了の TODO の行。依頼してきた人ごとにまとめ、待たせている日数の長い人から
+//   2. 返事待ち     経路（GET /api/todos の channel: slack・mail）がある未完了の TODO の行。依頼してきた人ごとにまとめ、待たせている日数の長い人から。
+//                   人ごとに経路のラベル（Slack・メール）を出し、開くボタンは経路で文言を変える（CH_JA）
 //   3. ほかの TODO     期日の近い順。畳める（開閉は localStorage に覚える）。済んだものはその中にさらに畳む
-// 1つの TODO の行は、上の段に入ったら下の段には出さない（今日 → Slack → ほか の順で先に入る）。
+// 1つの TODO の行は、上の段に入ったら下の段には出さない（今日 → 返事待ち → ほか の順で先に入る）。
 // 済のチェックは todoAct、「話す」は compose.talkAbout、吹き出しは jumpToTalk（下の TODO の欄と同じ関数）。
-// 待たせている日数は、Slack の投稿の時刻（リンクの p の数字）が先、読めなければ TODO に足した時刻（GET /api/todos の addedAt）。
+// 待たせている日数は、リンクから読めた投稿の時刻（Slack の p の数字）が先、読めなければ TODO に足した時刻（GET /api/todos の addedAt）。
 // 色・幅は style.css の --yt-* で差し替える。広い幅では構成図の右、狭い幅では図の下（style.css の @container chiefs）。
 // app.js の関数（h・todoRows・todoAct・dueNote・jumpToItem・jumpToTalk・chiefTag・inline・ago・load・save・state・compose）を使う。
 'use strict';
@@ -12,10 +13,16 @@
 const YT_FOLD_KEY = 'cos-inbox-yt-other'; // ほかの TODO の開閉
 const YT_DONE_KEY = 'cos-inbox-yt-done';
 const DAY = 86400000;
+// 経路の表示名と開くボタンの文言（経路を足すときは、ここと todofile.mjs の CHANNELS に足す）
+const CH_JA = { slack: { label: 'Slack', open: 'Slack で開く' }, mail: { label: 'メール', open: 'メールで開く' } };
+const chJa = (c) => CH_JA[c] || { label: c, open: '開く' };
+// 行の経路とリンク。channel・links の無い古いサーバーなら、Slack のリンクから読む
+const rowChannel = (t) => t.channel !== undefined ? t.channel : (t.slack || []).length ? 'slack' : null;
+const rowLinks = (t) => t.links || (t.slack || []).map((s) => ({ ...s, channel: 'slack' }));
 
 // 待たせている時刻と、その出どころ
 function waitSince(t) {
-  const sl = (t.slack || []).map((s) => s.at).filter(Boolean).sort()[0];
+  const sl = rowLinks(t).map((s) => s.at).filter(Boolean).sort()[0];
   if (sl) return { at: sl, from: 'slack' };
   return t.addedAt ? { at: t.addedAt, from: t.addedBy === 'git' ? 'git' : 'seen' } : null;
 }
@@ -31,16 +38,17 @@ function waitChip(t) {
   return h('span', { class: 'yt-wait', 'data-age': level, title: `待たせている日数: ${src} ${mdShort(w.at)} から${also}` },
     h('i', { 'aria-hidden': 'true' }), d ? `${d}日` : '今日');
 }
-// 補足から、表に出したもの（Slack のリンク・「〇〇さんから」）を外した残り
+// 補足から、表に出したもの（リンク・経路の印・「〇〇さんから」）を外した残り
 function noteRest(t) {
   let s = String(t.note || '');
-  for (const r of t.slack || []) s = s.split(r.url).join('');
+  for (const r of [...rowLinks(t), ...(t.slack || [])]) s = s.split(r.url).join('');
+  s = s.replace(/経路\s*[:：]\s*[^\s、。・,，（(）)「」『』]+/g, '');
   if (t.from) s = s.replace(`${t.from}から`, '');
   s = s.replace(/[（(]\s*[）)]/g, '').replace(/^[\s（(）)・、]+|[\s（(）)・、]+$/g, '').replace(/\s{2,}/g, ' ');
   return s;
 }
 
-// TODO の行1つのカード。opt.from: 依頼者を出す（Slack の段では人の見出しに出すので出さない）
+// TODO の行1つのカード。opt.from: 依頼者を出す（返事待ちの段では人の見出しに出すので出さない）
 function ytTodo(r, opt = {}) {
   const t = r.t;
   const box = h('input', { type: 'checkbox', checked: t.done, 'aria-label': t.done ? `未完了に戻す: ${t.title}` : `済にする: ${t.title}`, title: t.done ? '未完了に戻す' : '済にする', onchange: () => todoAct(r, box.checked, box) });
@@ -50,7 +58,8 @@ function ytTodo(r, opt = {}) {
       : null;
   const rest = noteRest(t);
   const talks = (t.talks || []).filter((id) => state.items.some((x) => x.id === id));
-  const slack = (t.slack || [])[0];
+  const ch = rowChannel(t);
+  const link = rowLinks(t)[0];
   const linked = (t.items || []).filter((id) => state.items.some((x) => x.id === id && x.status === 'open'));
   return h('div', { class: 'yt-card yt-todo', 'data-state': t.state },
     h('label', { class: 'yt-box' }, box),
@@ -59,11 +68,11 @@ function ytTodo(r, opt = {}) {
       h('div', { class: 'yt-meta' },
         due,
         opt.from && t.from ? h('span', { class: 'yt-chip yt-from', text: t.from }) : null,
-        slack ? waitChip(t) : null,
+        ch ? waitChip(t) : null,
         state.todos.length > 1 && !state.filter ? chiefTag(r.chief) : null,
         rest ? h('span', { class: 'yt-note', title: t.note }, inline(rest, null)) : null)),
     h('div', { class: 'yt-acts' },
-      slack ? h('a', { class: 'yt-btn yt-slack', href: slack.url, target: '_blank', rel: 'noopener', title: `Slack で開く（${slack.url}）`, 'aria-label': `Slack で開く: ${t.title}` }, h('i', { class: 'yt-slack-mark', 'aria-hidden': 'true' }), 'Slack で開く') : null,
+      link ? h('a', { class: 'yt-btn yt-slack', 'data-ch': link.channel, href: link.url, target: '_blank', rel: 'noopener', title: `${chJa(link.channel).open}（${link.url}）`, 'aria-label': `${chJa(link.channel).open}: ${t.title}` }, h('i', { class: 'yt-slack-mark', 'aria-hidden': 'true' }), chJa(link.channel).open) : null,
       linked.length ? h('button', { class: 'yt-btn', type: 'button', text: '↓', title: 'この行から CoS が出した「やること」へ移る', 'aria-label': 'やることへ移る', onclick: () => jumpToItem(linked[0]) }) : null,
       talks.length ? h('button', { class: 'talks', type: 'button', title: `この行について話した指示 ${talks.length} 件（押すと最新へ）`, 'aria-label': `この行について話した指示 ${talks.length} 件。最新へ移る`, onclick: () => jumpToTalk(talks[talks.length - 1]) }, h('i', { class: 'bubble', 'aria-hidden': 'true' }), String(talks.length)) : null,
       t.done ? null : h('button', { class: 'yt-btn talk', type: 'button', text: '話す', title: 'この TODO について CoS と話す（指示の入力欄に、この行が入る）', onclick: () => compose.talkAbout(r) })));
@@ -113,8 +122,8 @@ function paintYourTurn(slot, { boards, items: allItems }) {
   // 今日の TODO の行から CoS が出した「やること」は、その行（↓ で移れる）に任せて、受け箱の項目としては数えない（同じ用事を2つに数えない）
   const viaToday = new Set(today.flatMap((r) => r.t.items || []));
   items = items.filter((x) => !viaToday.has(x.id));
-  const slack = open.filter((r) => !isToday(r) && (r.t.slack || []).length);
-  const other = open.filter((r) => !isToday(r) && !(r.t.slack || []).length);
+  const slack = open.filter((r) => !isToday(r) && rowChannel(r.t)); // 返事待ち（経路のある行）
+  const other = open.filter((r) => !isToday(r) && !rowChannel(r.t));
   const show = Boolean(boards.length || items.length);
   slot.hidden = !show;
   if (!show) { slot.replaceChildren(); slot.ytSig = ''; return false; }
@@ -129,7 +138,7 @@ function paintYourTurn(slot, { boards, items: allItems }) {
     h('h2', { class: 'yt-title-h' }, 'あなたの番'),
     h('span', { class: 'yt-sum' },
       h('span', { class: 'yt-sum-i s-today', title: '期日が今日か過ぎた TODO と、要返事・やること' }, '今日 ', h('b', { text: String(sTodayN) })),
-      h('span', { class: 'yt-sum-i s-slack', title: 'Slack の返事待ち（補足に Slack のリンクがある TODO）' }, 'Slack ', h('b', { text: String(slack.length) })),
+      h('span', { class: 'yt-sum-i s-slack', title: '返事待ち（経路の印か Slack のリンクがある TODO）' }, '返事 ', h('b', { text: String(slack.length) })),
       h('span', { class: 'yt-sum-i s-other', title: 'ほかの未完了の TODO' }, 'ほか ', h('b', { text: String(other.length) }))));
 
   const secToday = h('section', { class: 'yt-sec yt-today' },
@@ -138,7 +147,7 @@ function paintYourTurn(slot, { boards, items: allItems }) {
       : h('p', { class: 'yt-none', text: '今日の分はありません' }));
 
   const secSlack = slack.length || boards.length ? h('section', { class: 'yt-sec yt-slack-sec' },
-    ytHead('h-slack', 'Slack の返事待ち', slack.length, groups.length > 1 ? `${groups.length} 人` : ''),
+    ytHead('h-slack', '返事待ち', slack.length, groups.length > 1 ? `${groups.length} 人` : ''),
     slack.length ? h('div', { class: 'yt-people' }, groups.map((g) => {
       const d = waitDays(g.oldest === '9999' ? new Date().toISOString() : g.oldest);
       return h('div', { class: 'yt-person' },
@@ -146,9 +155,10 @@ function paintYourTurn(slot, { boards, items: allItems }) {
           h('span', { class: 'yt-av', 'aria-hidden': 'true', text: g.who ? g.who.slice(0, 1) : '?' }),
           h('b', { class: 'yt-who', text: g.who || '誰からか書いていない' }),
           h('span', { class: 'yt-n', text: `${g.list.length}件` }),
+          ...[...new Set(g.list.map((r) => rowChannel(r.t)))].map((c) => h('span', { class: 'yt-ch', 'data-ch': c, text: chJa(c).label })),
           g.oldest !== '9999' ? h('span', { class: 'yt-wait', 'data-age': d >= (state.staleAskDays || 3) ? 'late' : d >= 1 ? 'days' : 'new', title: 'いちばん長く待たせている日数' }, h('i', { 'aria-hidden': 'true' }), d ? `最長 ${d}日` : '今日') : null),
         h('div', { class: 'yt-list' }, g.list.map((r) => ytTodo(r))));
-    })) : h('p', { class: 'yt-none', text: 'Slack の返事待ちはありません' })) : null;
+    })) : h('p', { class: 'yt-none', text: '返事待ちはありません' })) : null;
 
   const secOther = other.length || done.length ? h('section', { class: 'yt-sec yt-other' },
     foldBox(YT_FOLD_KEY, 'yt-other-fold', [ytHead('h-other', 'ほかの TODO', other.length, '期日の近い順')],

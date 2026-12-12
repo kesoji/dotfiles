@@ -256,7 +256,7 @@ macOS では、動いている作業セッションがいるあいだ `cos watch
 - `cos watch` の `message` の出来事に `intent: "morning"` が付き、案内に「朝のまとめの依頼: CLAUDE.md の「朝の「おはよう」」の手順で見回り、cos brief --reply-to <id> --file <JSON> で返す」と出る（月曜は「範囲は金曜の夜から（週末のぶん）」も）。手順そのもの（どこを見るか・何を拾うか）は、その CoS の CLAUDE.md に書く。
 - 返事は `cos tell` ではなく **`cos brief --reply-to <おはようの指示の id> --file <JSON>`**。`--reply-to` を書かなければ、今日のこの CoS 宛ての「おはよう」でまだまとめを返していないものにつなぐ。題は「今朝のまとめ 12/11(金)」（`--title` で変えられる）。同じ日に出し直すと、同じ題の未対応のまとめを置き換える。おはようの指示は既読になり、スレッドは「完了」になる（`--closes` は要らない）。
 - JSON は3つの段（`todo`＝今日やること・`read`＝読んでおくとよいこと・`reply`＝返事が来た／まだ来ない）に行を並べたもの。行の形は inbox-schema.md の「今朝のまとめ」。要点:
-  - `text`（1行の要点）・`note`（補足）・`slack`（スレッドの permalink。画面の「Slack で開く」）・`draft`（`true` なら Slack のスレッドに下書きあり＝画面の「下書きを開く」が slack のリンクを開く。URL も書ける）・`draftText`（下書きの文。画面で見てコピーできる）。
+  - `text`（1行の要点）・`note`（補足）・`channel`（返事の経路: `slack`・`mail`）と `link`（その経路で開くリンク。メールは Gmail のスレッドの URL。画面は経路で「Slack で開く」「メールで開く」）・`draft`（`true` ならそのスレッドに下書きあり＝画面の「下書きを開く」が link を開く。URL も書ける）・`draftText`（下書きの文。画面で見てコピーできる）。前からの `slack`（permalink）だけの行も読める（`channel: slack` とみなす）。
   - 返事の段は `person`（相手）と `waitDays`（待っている日数）か `waitSince`（送った時刻）。3日を過ぎると画面が名前の横に赤い点を付ける。
   - **TODO に足した行は `todo` に TODO の行の id を書く**（先に `cos todo-file add` で足し、`cos todo-file list` の id）。画面の「✓ 済」でその行も済、「✕ 要らない」で補足「要らない」付きで済になる（CoS が `done` を打たなくてよい）。
   - `since`（範囲の始まり）・`summary`（頭の一言）は任意。月曜に出すと「週末のぶん」になる（`weekend` で上書きできる）。
@@ -275,7 +275,8 @@ macOS では、動いている作業セッションがいるあいだ `cos watch
 - **CoS は手で書き換えず、`cos todo-file add` / `done` / `undo` を使う**（画面と同じ関数を通る。同時の書き換えで行を失わない）。見るのは `cos todo-file list`（`--due` で期日の来たものだけ）。
 - 書き換えると、そのファイルが git に追われていれば、そのファイルだけをコミットする（`TODO: 足す: …`・`TODO: 済にする: …`・`TODO: 戻す: …`。push はしない。コミットできなくても書き換えは残り、理由が出る）。
 - 受け箱の画面に「TODO」の欄が出る（締切を過ぎたもの（赤）→ 今日の分（地色）→ 着手日の来たもの（控えめな地色）→ 先のもの → 起きた日だけ → `いつでも` の順・済んだものは畳む）。ユーザーは画面のチェックで済にする・戻すだけ（画面からは足さない。足すときはユーザーが CoS に「TODO: 〜」と指示し、CoS が期日と言い回しを整えて `cos todo-file add` で足す）。CoS のコマンドでの変更もユーザーの手の変更も、画面にすぐ出る。
-- 画面の構成図の右（狭い幅では図の下）に「あなたの番」の面が出る: 今日やること（期日が今日か過ぎた行と、受け箱の要返事・やること）・Slack の返事待ち（補足に Slack の permalink がある行を「〇〇さんから」の人ごとに、待たせている日数つき）・ほかの TODO（畳める）。この面が出ている間、下の「TODO」の欄は隠れる（TODO だけの絞り込みのときは出る）。**Slack の依頼を TODO に足すときは、補足に「〇〇さんから」と permalink を書く**（人ごとのまとまりと日数は、ここから読む）。
+- 画面の構成図の右（狭い幅では図の下）に「あなたの番」の面が出る: 今日やること（期日が今日か過ぎた行と、受け箱の要返事・やること）・返事待ち（経路のある行を「〇〇さんから」の人ごとに、経路のラベル（Slack・メール）と待たせている日数つき。開くボタンは「Slack で開く」「メールで開く」）・ほかの TODO（畳める）。この面が出ている間、下の「TODO」の欄は隠れる（TODO だけの絞り込みのときは出る）。
+- **返事の要る依頼（Slack・メール）を TODO に足すときは、`cos todo-file add "<やること>" --channel slack|mail --from 〇〇さん --link <URL>`** で足す。補足に `（山田さんから、<補足>、経路: mail https://mail.google.com/mail/u/0/#all/<スレッド id>）` の形で書かれる（印を手で組み立てない）。経路は印（`経路: slack`・`経路: mail`）で持ち、URL から推し量らない。印の無い前からの行は、Slack の permalink があれば Slack として読む。メールのリンクは Gmail のスレッドの URL。本文や相手のアドレスは TODO にも受け箱にも書かない（相手は「〇〇さんから」の名前だけ）。どの経路で返事待ちを拾うかは、その CoS の CLAUDE.md に書く。
 - 期日の来た行をユーザーに動いてもらうときは、`cos todo --todo-line <行の id> --title … --body …` で受け箱の「やること」に出す。画面で行と項目がつながり、ユーザーが「やった」を押すと TODO の行も済になる（`cos answer <id> done` でも同じ）。「できない」のときは行は残る。
 - ユーザーが会話で「〜を TODO に入れて」「〜は終わった」と言ったら、`cos todo-file add` / `done` を打つ（ファイルを Edit で直さない）。
 
@@ -381,7 +382,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 | `cos inbox serve [--port 7788] [--ui-dir DIR]` | 受け箱の画面と API を 127.0.0.1 に出す（認証なし・全 CoS で1つ。ふだんは launchd が起動する＝`cos inbox service install`。手で打つのは試すとき）。画面は受け箱と TODO ファイルの変更を押し出し（SSE）で即座に映す。画面のファイルは `inbox-ui/`、`--ui-dir` で別の画面を指せる。動いている画面は `<受け箱>/.server.json` に記録される |
 | `cos inbox service install [--port 7788]` / `uninstall` / `status` / `plist` | 画面を macOS の launchd で常に動かす。`install` は `~/Library/LaunchAgents/local.cos-inbox.plist` を書いて `launchctl bootstrap gui/<uid>` で読み込む（RunAtLoad・KeepAlive。ログは `~/Library/Logs/cos-inbox.log`）。入っていれば入れ直す。ポートが使われていれば、使っているプロセスを出して終了コード 1（入れない）。起動して画面が応えるまで確かめ、応えなければログの最後を出して終了コード 1。plist の node は PATH の node、cos.mjs は `~/.claude/skills/chief-of-staff/scripts/cos.mjs`（どちらも symlink のまま）。`status` は plist・launchd・画面の状態（どれか欠けていれば終了コード 1）。`plist` は書く中身を標準出力に出すだけ |
 | `cos todo-file list [--due] [--all] [--json] [--file F]` | この CoS の TODO ファイル（cos.json の `todoFiles`）の行を出す。既定は未完了（期日の近い順 → いつでも → 読めない行）。`--due` は締切が今日か過ぎたもの・着手日の来たものだけ、`--all` は済んだものも。各行に番号（`#n`）と id（8 桁）が付く。`cos todo`（受け箱の「やること」）とは別物 |
-| `cos todo-file add "<やること>" [--due 11/28\|2026-12-01\|いつでも] [--note 補足] [--file F] [--no-commit]` | TODO に1行足す（標準出力に行の id）。`--due` が無ければ、やることの文頭の期日（`11/28 …`・`2026-12-01: …`・`今日`・`明日`）を拾い、無ければ `いつでも`。TODO ファイルが複数あるときは `--file` |
+| `cos todo-file add "<やること>" [--due 11/28\|2026-12-01\|いつでも] [--note 補足] [--channel slack\|mail] [--from 〇〇さん] [--link URL] [--file F] [--no-commit]` | TODO に1行足す（標準出力に行の id）。`--due` が無ければ、やることの文頭の期日（`11/28 …`・`2026-12-01: …`・`今日`・`明日`）を拾い、無ければ `いつでも`。返事待ちの行は `--channel`（補足に経路の印 `経路: mail`）・`--from`（`〇〇さんから`。`さん` が無ければ足す）・`--link`（その経路で開く http(s) の URL。`--channel` が要る）。知らない経路は断る。TODO ファイルが複数あるときは `--file` |
 | `cos todo-file done <id か番号> [--note 一言]` / `cos todo-file undo <id か番号>` `[--file F] [--no-commit]` | 行を済にする（`- [x]` にして行末に `（済 YYYY-MM-DD: 一言）`）／未完了に戻す。id は頭の4桁以上でもよい。番号は行を足す・消すとずれるので、直前の `list` のものを使う |
 | `cos answer <id> <choice> [テキスト]` | 受け箱の項目に CLI で返す。要返事は選択肢の key（文章だけなら `-`）、確認依頼は `approve`／`reject`（`reject` はテキストが必須）、やることは `done`／`cannot`（`cannot` はテキストが必須） |
 | `cos withdraw <id> [--force]` | 受け箱に出した未対応の項目を取り下げる。この CoS の項目だけ（他の CoS の項目は `--force`） |

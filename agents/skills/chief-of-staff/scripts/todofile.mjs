@@ -210,7 +210,7 @@ export function splitDue(input, today) {
 const oneLine = (s) => String(s ?? '').replace(/\s*\r?\n\s*/g, ' ').trim();
 
 // 足す行を作る。due は「11/28」「2026-12-01」「いつでも」（無ければ、やることの文頭から拾う。拾えなければ いつでも）。
-export function todoLine({ title, due = null, note = null }, today) {
+export function todoLine({ title, due = null, note = null, channel = null, from = null, link = null }, today) {
   let t = oneLine(title);
   let d = oneLine(due);
   if (!d) ({ due: d, title: t } = splitDue(t, today));
@@ -219,8 +219,24 @@ export function todoLine({ title, due = null, note = null }, today) {
   d = d.replaceAll('**', '');
   t = t.replaceAll('**', '');
   if (!t) throw new TodoError(400, 'やることが空です');
-  const n = oneLine(note).replace(/^[（(]\s*/, '').replace(/\s*[）)]$/, '');
+  let n = oneLine(note).replace(/^[（(]\s*/, '').replace(/\s*[）)]$/, '');
+  n = replyNote(n, { channel, from, link });
   return `- [ ] **${d}: ${t}**${n ? `（${n}）` : ''}`;
+}
+
+// 補足に「〇〇さんから」と経路の印（`経路: mail <リンク>`）を足す。並びは 〇〇さんから、補足、経路: … <リンク>（区切りは「、」。URL がそこで切れる）。
+function replyNote(note, { channel, from, link }) {
+  const ch = oneLine(channel);
+  const who = oneLine(from).replace(/から$/, '');
+  const url = oneLine(link);
+  if (!ch && !who && !url) return note;
+  if (ch && !CHANNELS.includes(ch)) throw new TodoError(400, `経路が違います: ${ch}（${CHANNELS.join('・')} のどれか）`);
+  if (url && !ch) throw new TodoError(400, 'リンクを足すときは経路も書きます（--channel slack|mail）');
+  if (url && !/^https?:\/\/[^\s）)」』、。]+$/.test(url)) throw new TodoError(400, `リンクは http(s) の URL です（空白・、。）を含まない）: ${url}`);
+  if (ch && channelMark(note).marked) throw new TodoError(400, `補足に経路の印がもうあります: ${note}`);
+  if (/[\s（(）)、。・「」:：,]/.test(who)) throw new TodoError(400, `依頼者は名前だけ書きます（〇〇さん）: ${from}`);
+  const person = who ? `${/さん$/.test(who) ? who : `${who}さん`}から` : null;
+  return [person, note || null, ch ? `経路: ${ch}${url ? ` ${url}` : ''}` : null].filter(Boolean).join('、');
 }
 
 const isHeading = (l, word) => new RegExp(`^#{1,6}\\s*${word}`).test(l);
@@ -473,6 +489,35 @@ export function slackRefs(text) {
   return out;
 }
 
+// 返事の経路（どこで返すか）。値は文字列の列挙で、足すときはここに足す（画面のラベル・開くボタンの文言は inbox-ui/side.js の CH_JA）。
+// 経路はデータで持つ: 行の補足に `経路: mail` の印を書く（cos todo-file add --channel が書く）。URL から推し量らない。
+// 印の無い古い行だけは、Slack の permalink があれば slack とみなす（互換）。
+export const CHANNELS = ['slack', 'mail'];
+const CHANNEL_ALIAS = { slack: 'slack', mail: 'mail', email: 'mail', メール: 'mail' };
+const CHANNEL_MARK_RE = /経路\s*[:：]\s*([^\s、。・,，（(）)「」『』]+)/;
+// 補足と題の中の経路の印を読む。{ channel, marked }。marked は印があったか（知らない値の印なら channel は null）。
+export function channelMark(text) {
+  const m = String(text ?? '').match(CHANNEL_MARK_RE);
+  if (!m) return { channel: null, marked: false };
+  return { channel: CHANNEL_ALIAS[m[1].toLowerCase()] ?? null, marked: true };
+}
+
+// 行の経路と開くリンク。{ channel, links: [{ url, at, channel }] }。
+//   印があれば、その経路。links は補足と題の中の http(s) の URL ぜんぶ（書いた順。先頭が開くリンク）。at は Slack の permalink なら投稿の時刻
+//   印が無く Slack の permalink があれば slack（互換）。links は Slack の permalink だけ
+//   どちらでもなければ { channel: null, links: [] }
+const URL_RE = /https?:\/\/[^\s）)」』、。]+/g;
+export function replyChannel(text) {
+  const s = String(text ?? '');
+  const { channel, marked } = channelMark(s);
+  if (marked) {
+    if (!channel) return { channel: null, links: [] };
+    return { channel, links: [...s.matchAll(URL_RE)].map((m) => ({ url: m[0], at: slackRefs(m[0])[0]?.at ?? null, channel })) };
+  }
+  const sl = slackRefs(s);
+  return sl.length ? { channel: 'slack', links: sl.map((r) => ({ ...r, channel: 'slack' })) } : { channel: null, links: [] };
+}
+
 // 依頼してきた人。「〇〇さんから」の〇〇さん（補足が先・無ければ題）。無ければ null。
 export function requesterOf(...texts) {
   for (const s of texts) {
@@ -692,6 +737,23 @@ export function selfTestTodoFile(assert) {
     // 補足の Slack のリンクと依頼者
     const sl = slackRefs('（山田さんから https://x.enterprise.slack.com/archives/C0ABC/p1796372731883119?thread_ts=1796300000.000100）と https://x.slack.com/archives/C1 ほか');
     assert(sl.length === 2 && sl[0].url === 'https://x.enterprise.slack.com/archives/C0ABC/p1796372731883119?thread_ts=1796300000.000100' && sl[0].at === new Date(1796372731000).toISOString() && sl[1].url === 'https://x.slack.com/archives/C1' && sl[1].at === null, `todofile: slackRefs ${JSON.stringify(sl)}`);
+    // 返事の経路: 印を読む・互換の Slack の行・印を書く
+    const G = 'https://mail.google.com/mail/u/1/#all/18f0abc';
+    const rm = replyChannel(`山田さんから、見積もり、経路: mail ${G}`);
+    assert(rm.channel === 'mail' && rm.links.length === 1 && rm.links[0].url === G && rm.links[0].at === null && rm.links[0].channel === 'mail', `todofile: 経路の印（mail） ${JSON.stringify(rm)}`);
+    const rs = replyChannel('経路：Slack https://x.slack.com/archives/C1/p1796372731883119');
+    assert(rs.channel === 'slack' && rs.links[0].at === new Date(1796372731000).toISOString(), `todofile: 経路の印（全角の：・大文字）と Slack の時刻 ${JSON.stringify(rs)}`);
+    const rl = replyChannel('山田さんから https://x.slack.com/archives/C1/p1796372731883119 と https://example.com/doc');
+    assert(rl.channel === 'slack' && rl.links.length === 1 && rl.links[0].channel === 'slack', `todofile: 印の無い古い行は Slack の permalink があれば slack ${JSON.stringify(rl)}`);
+    assert(replyChannel('https://example.com/doc').channel === null && replyChannel('経路: fax').channel === null && replyChannel('経路: fax https://x.slack.com/archives/C1').links.length === 0 && replyChannel('経路: メール').channel === 'mail', 'todofile: 印もリンクも無い・知らない経路は null（URL から推し量らない）・メール は mail');
+    const ml = todoLine({ title: '見積もりの返事', due: 'いつでも', note: '急ぎではない', channel: 'mail', from: '山田', link: G }, D);
+    assert(ml === `- [ ] **いつでも: 見積もりの返事**（山田さんから、急ぎではない、経路: mail ${G}）`, `todofile: 経路の印を書く ${ml}`);
+    const back = parseTodos(ml, D).todos[0];
+    assert(requesterOf(back.note) === '山田さん' && replyChannel(back.note).links[0].url === G && slackRefs(back.note).length === 0, `todofile: 書いた印を読み戻す ${JSON.stringify(back)}`);
+    assert(todoLine({ title: 'x', channel: 'slack' }, D) === '- [ ] **いつでも: x**（経路: slack）' && todoLine({ title: 'x', from: '佐藤さん' }, D) === '- [ ] **いつでも: x**（佐藤さんから）', 'todofile: 経路だけ・依頼者だけ');
+    for (const [bad, why] of [[{ channel: 'fax' }, '知らない経路'], [{ link: G }, 'リンクだけで経路が無い'], [{ channel: 'mail', link: 'javascript:x' }, 'http(s) でない'], [{ channel: 'mail', link: `${G}、x` }, 'URL に、'], [{ channel: 'mail', note: '経路: slack' }, '印が二重'], [{ channel: 'mail', from: '山田（営業）' }, '依頼者に括弧']]) {
+      assert(throws(() => todoLine({ title: 'x', ...bad }, D), 400), `todofile: 断る（${why}）`);
+    }
     assert(slackRefs('https://x.slack.com/archives/C1?thread_ts=1796300000.000100）')[0].at === new Date(1796300000000).toISOString() && slackRefs('リンクなし').length === 0, 'todofile: slackRefs は thread_ts からも時刻を読む');
     assert(requesterOf('（近藤さんから（中島さんと連名） https://…）') === '近藤さん' && requesterOf('催促 https://…', '伊藤さんから: 確認') === '伊藤さん' && requesterOf('自分で担当', '題') === null, 'todofile: requesterOf');
     // 変更の見張り: 見るファイルの一覧と、止める関数

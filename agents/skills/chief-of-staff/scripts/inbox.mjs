@@ -15,7 +15,7 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { TodoError, addTodoToFile, blameLineTimes, dueState, findTodo, parseTodos, requesterOf, setTodoDoneInFile, slackRefs, sortTodos, todoFilesOf, watchTodoFiles } from './todofile.mjs';
+import { CHANNELS, TodoError, addTodoToFile, blameLineTimes, dueState, findTodo, parseTodos, replyChannel, requesterOf, setTodoDoneInFile, slackRefs, sortTodos, todoFilesOf, watchTodoFiles } from './todofile.mjs';
 
 export const INBOX_V = 1;
 export const INBOX_DEFAULT_PORT = 7788;
@@ -270,10 +270,18 @@ function briefLine(l, id) {
   if (l.note) out.note = String(l.note);
   const slack = briefUrl(l.slack, 'slack');
   if (slack) out.slack = slack;
-  // draft: 下書きを開く URL。true なら「slack のスレッドに下書きがある」（slack のリンクで開く）
+  // channel: 返事の経路（slack・mail）。link: その経路で開くリンク。slack だけの行は channel=slack・link=slack とみなす（互換）
+  if (l.channel !== undefined && l.channel !== null && l.channel !== '' && !CHANNELS.includes(String(l.channel))) throw new InboxError(400, `channel は ${CHANNELS.join('・')} のどれかです: ${l.channel}`);
+  const channel = l.channel ? String(l.channel) : slack ? 'slack' : null;
+  const link = briefUrl(l.link, 'link') ?? (channel === 'slack' ? slack : null);
+  if (link && !channel) throw new InboxError(400, `link には channel（${CHANNELS.join('・')}）が要ります: ${text}`);
+  if (channel) out.channel = channel;
+  if (link) out.link = link;
+  if (channel === 'slack' && link && !slack) out.slack = link; // 古い画面のために
+  // draft: 下書きを開く URL。true なら「その経路のスレッドに下書きがある」（link で開く）
   if (l.draft === true) {
-    if (!slack) throw new InboxError(400, `draft: true（Slack に下書きあり）には slack のリンクが要ります: ${text}`);
-    out.draft = slack;
+    if (!link) throw new InboxError(400, `draft: true（下書きあり）には link か slack のリンクが要ります: ${text}`);
+    out.draft = link;
   } else {
     const d = briefUrl(l.draft, 'draft');
     if (d) out.draft = d;
@@ -340,7 +348,7 @@ export function briefBody(b) {
     out.push(`### ${s.title}`);
     for (const l of s.lines) {
       const who = l.person ? `${l.person}: ` : '';
-      const links = [l.slack ? `[Slack](${l.slack})` : null, l.draft ? `[下書き](${l.draft})` : null].filter(Boolean).join(' ');
+      const links = [l.link ? `[${l.channel === 'mail' ? 'メール' : 'Slack'}](${l.link})` : null, l.draft ? `[下書き](${l.draft})` : null].filter(Boolean).join(' ');
       out.push(`- ${who}${l.text}${l.note ? `（${l.note}）` : ''}${links ? ` ${links}` : ''}`);
     }
     out.push('');
@@ -523,7 +531,7 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
     ...(replyTo ? { replyTo: String(replyTo) } : {}),
     ...(inReplyTo && inReplyTo !== replyTo ? { inReplyTo: String(inReplyTo) } : {}),
     ...(intent ? { intent } : {}),
-    ...(briefLine ? { briefLine: { item: String(briefLine.item), line: String(briefLine.line), section: String(briefLine.section), text: String(briefLine.text), ...(briefLine.slack ? { slack: String(briefLine.slack) } : {}) } } : {}),
+    ...(briefLine ? { briefLine: { item: String(briefLine.item), line: String(briefLine.line), section: String(briefLine.section), text: String(briefLine.text), ...(briefLine.slack ? { slack: String(briefLine.slack) } : {}), ...(briefLine.channel ? { channel: String(briefLine.channel) } : {}), ...(briefLine.link ? { link: String(briefLine.link) } : {}) } } : {}),
   };
 }
 
@@ -537,7 +545,7 @@ export function briefLineRef(dir, ref, chiefDir = null) {
   const sec = b.brief.sections.find((x) => x.lines.some((l) => l.id === String(ref.line)));
   if (!sec) throw new InboxError(400, `${b.id} に行 ${ref.line} はありません`);
   const l = sec.lines.find((x) => x.id === String(ref.line));
-  return { item: b.id, line: l.id, section: sec.key, text: l.text, ...(l.slack ? { slack: l.slack } : {}) };
+  return { item: b.id, line: l.id, section: sec.key, text: l.text, ...(l.slack ? { slack: l.slack } : {}), ...(l.channel ? { channel: l.channel } : {}), ...(l.link ? { link: l.link } : {}) };
 }
 
 // CoS が指示を読んだ印（message）。もう読んでいれば何も変えない。
@@ -1437,6 +1445,7 @@ export function publicTodo(t, today) {
     id: t.id, n: t.n, done: t.done, state: t.done ? 'done' : dueState(t, today), due: t.due, dueKind: t.dueKind, dueText: t.dueText, title: t.title, note: t.note,
     doneOn: t.doneOn, doneNote: t.doneNote, items: [],
     slack: slackRefs(`${t.title} ${t.note}`), from: requesterOf(t.note, t.title),
+    ...replyChannel(`${t.title} ${t.note}`), // channel（slack・mail・null）と links（[{ url, at, channel }]）。返事待ちの欄はこちらを読む（slack は互換で残す）
   };
 }
 
@@ -1447,7 +1456,7 @@ function todoAddedAtFor(dir) {
   return addedAtByDir.get(dir);
 }
 
-// TODO の行を足した時刻（ISO）を返す関数を作る。画面の「Slack の返事待ち」の経過日数に使う（読むだけ。TODO ファイルは書き換えない）。
+// TODO の行を足した時刻（ISO）を返す関数を作る。画面の「返事待ち」の経過日数に使う（読むだけ。TODO ファイルは書き換えない）。
 //   1. git blame で、その行を最後に書き換えたコミットの時刻（cos todo-file add は足すたびにコミットする）
 //   2. コミットしていない行・git の外のファイルは、受け箱のサーバーがその行を初めて見た時刻（<受け箱>/.todo-seen.json に覚える。
 //      キーはファイルと行の id。id は行の中身から作るので、行を書き換えたら見た時刻もそこから数え直す。今のファイルに無い行は消す）
@@ -2440,11 +2449,18 @@ export function selfTestBrief(assert) {
     let threw = null;
     try { briefInput({ todo: [{ text: 'x', todo: 'zzzzzz' }] }, { files, today: D }); } catch (e) { threw = e; }
     assert(threw instanceof InboxError && threw.status === 400, 'brief: TODO に無い行は 400');
-    for (const [bad, why] of [[{ todo: [{ text: '' }] }, 'text が空'], [{ todo: 'x' }, '段が配列でない'], [{ todos: [] }, '知らない欄'], [{ todo: [{ text: 'x', slack: 'javascript:alert(1)' }] }, 'slack が http(s)・slack: でない'], [{ todo: [{ text: 'x', draft: true }] }, 'draft: true で slack が無い'], [{ todo: [{ text: 'x', waitDays: -1 }] }, 'waitDays が負'], [[], '配列']]) {
+    for (const [bad, why] of [[{ todo: [{ text: '' }] }, 'text が空'], [{ todo: 'x' }, '段が配列でない'], [{ todos: [] }, '知らない欄'], [{ todo: [{ text: 'x', slack: 'javascript:alert(1)' }] }, 'slack が http(s)・slack: でない'], [{ todo: [{ text: 'x', draft: true }] }, 'draft: true で slack が無い'], [{ todo: [{ text: 'x', waitDays: -1 }] }, 'waitDays が負'], [[], '配列'], [{ reply: [{ text: 'x', channel: 'fax', link: 'https://x' }] }, '知らない経路'], [{ reply: [{ text: 'x', link: 'https://mail.google.com/mail/u/0/#all/1' }] }, 'link に channel が無い'], [{ reply: [{ text: 'x', channel: 'mail', link: 'javascript:alert(1)' }] }, 'link が http(s) でない']]) {
       let e2 = null;
       try { buildBrief(bad); } catch (e) { e2 = e; }
       assert(e2 instanceof InboxError && e2.status === 400, `brief: 形の違うまとめは 400（${why}）`);
     }
+    // 返事の経路: reply の行に channel と link。slack だけの行は channel=slack・link=slack（互換）。mail の下書きは link を開く
+    const ML = 'https://mail.google.com/mail/u/0/#all/18f0abc';
+    const rb = buildBrief({ reply: [{ text: 'メールの返事', person: '佐藤さん', channel: 'mail', link: ML, draft: true }, { text: '古い形', slack: 'https://x.slack.com/archives/C3/p3' }, { text: '新しい形', channel: 'slack', link: 'https://x.slack.com/archives/C4/p4' }, { text: '経路だけ', channel: 'mail' }] });
+    const [rl1, rl2, rl3, rl4] = rb.sections[2].lines;
+    assert(rl1.channel === 'mail' && rl1.link === ML && rl1.draft === ML && !rl1.slack, `brief: mail の行は channel・link（slack は無い） ${JSON.stringify(rl1)}`);
+    assert(rl2.channel === 'slack' && rl2.link === rl2.slack && rl3.channel === 'slack' && rl3.slack === rl3.link && rl4.channel === 'mail' && !rl4.link, `brief: slack だけの行は channel=slack・link を足す。slack の link は slack にも入れる ${JSON.stringify([rl2, rl3, rl4])}`);
+    assert(briefBody(rb).includes(`[メール](${ML})`) && briefBody(rb).includes('[Slack](https://x.slack.com/archives/C3/p3)'), `brief: 本文のリンクの名前は経路で変える ${briefBody(rb)}`);
     assert(buildBrief({ sections: { todo: ['a'] }, since: '2026-12-11T18:00:00+09:00' }, { nowMs: monday }).sections[0].lines[0].text === 'a', 'brief: 段は sections の中でもよい');
 
     // まとめを出す: おはようの指示が既読になり、スレッドは「完了」。行に id が付き、月曜は週末のぶん。本文は段と行の Markdown
@@ -2494,7 +2510,7 @@ export function selfTestBrief(assert) {
     {
       const before = JSON.stringify(getItem(dir, b.id));
       const f = api('POST', '/api/messages', { to: hub, text: 'この種類は要らない\n次から外して', briefLine: { item: b.id, line: 'read-1' } });
-      assert(f.status === 200 && f.json.kind === 'message' && f.json.status === 'open' && JSON.stringify(f.json.briefLine) === JSON.stringify({ item: b.id, line: 'read-1', section: 'read', text: '障害の振り返り', slack: 'https://x.slack.com/archives/C2/p2' }), `brief fb: 指示に briefLine ${JSON.stringify(f.json)}`);
+      assert(f.status === 200 && f.json.kind === 'message' && f.json.status === 'open' && JSON.stringify(f.json.briefLine) === JSON.stringify({ item: b.id, line: 'read-1', section: 'read', text: '障害の振り返り', slack: 'https://x.slack.com/archives/C2/p2', channel: 'slack', link: 'https://x.slack.com/archives/C2/p2' }), `brief fb: 指示に briefLine ${JSON.stringify(f.json)}`);
       assert(f.json.body === '今朝のまとめ「障害の振り返り」（読んでおくとよいこと）について: この種類は要らない\n次から外して' && f.json.title.startsWith('今朝のまとめ「障害の振り返り」'), `brief fb: 本文の頭 ${f.json.body}`);
       const ev = messageEvent(f.json);
       assert(ev.briefLine.item === b.id && ev.briefLine.line === 'read-1' && ev.briefLine.section === 'read', 'brief fb: 見張りの出来事に briefLine');
@@ -2572,6 +2588,10 @@ export function selfTestTodoApi(assert) {
       assert([...gitAt.values()][0].addedBy === 'git' && [...gitAt.values()][0].addedAt === '2026-11-01T09:00:00.000Z', 'todo api: git の時刻があればそれを使う');
       const pt = publicTodo(parseTodos('- [ ] **いつでも: 返事**（山田さんから https://x.slack.com/archives/C1/p1796372731883119）\n', D).todos[0], D);
       assert(pt.from === '山田さん' && pt.slack.length === 1 && pt.slack[0].url === 'https://x.slack.com/archives/C1/p1796372731883119', `todo api: 行に Slack のリンクと依頼者 ${JSON.stringify(pt)}`);
+      assert(pt.channel === 'slack' && pt.links.length === 1 && pt.links[0].channel === 'slack' && pt.links[0].at === pt.slack[0].at, `todo api: 印の無い Slack の行は channel=slack（互換） ${JSON.stringify(pt)}`);
+      const pm = publicTodo(parseTodos('- [ ] **いつでも: 返事**（佐藤さんから、経路: mail https://mail.google.com/mail/u/0/#all/18f0abc）\n', D).todos[0], D);
+      assert(pm.from === '佐藤さん' && pm.channel === 'mail' && pm.slack.length === 0 && JSON.stringify(pm.links) === JSON.stringify([{ url: 'https://mail.google.com/mail/u/0/#all/18f0abc', at: null, channel: 'mail' }]), `todo api: 経路の印のある行は channel と links ${JSON.stringify(pm)}`);
+      assert(f1.todos[0].channel === null && f1.todos[0].links.length === 0, 'todo api: 経路の無い行は channel: null・links: []');
     }
     writeFileSync(file2, '- [ ] **12/1: 二つ目**\n');
     // 足す

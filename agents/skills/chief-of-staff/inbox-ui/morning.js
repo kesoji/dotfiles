@@ -111,7 +111,7 @@ function briefLineEl(item, l) {
   const person = l.person ? h('span', { class: 'bl-person' + (late ? ' late' : ''), title: late ? `${BRIEF_LATE_DAYS}日を過ぎて返事を待っている` : '' },
     late ? h('i', { class: 'late-dot', 'aria-label': `${BRIEF_LATE_DAYS}日を過ぎている` }) : null, l.person, days !== null ? h('small', { text: days ? ` ${days}日` : ' 今日' }) : null) : null;
   const links = [
-    l.slack ? h('a', { class: 'bl-link', href: l.slack, target: '_blank', rel: 'noopener', text: 'Slack で開く' }) : null,
+    l.link || l.slack ? h('a', { class: 'bl-link', href: l.link || l.slack, target: '_blank', rel: 'noopener', text: l.channel === 'mail' ? 'メールで開く' : 'Slack で開く' }) : null, // link・channel の無い古いまとめは slack
     l.draft ? h('a', { class: 'bl-link draft', href: l.draft, target: '_blank', rel: 'noopener', text: '下書きを開く' }) : null,
     l.from ? h('span', { class: 'bl-carried', title: `前のまとめ（${l.from.split('/')[0]}）で「あとで」にした行`, text: '前回のあとで' }) : null,
     l.todo ? h('span', { class: 'bl-todo', title: `TODO の行「${l.todo.title || l.todo.id}」に紐づいている（済・要らないで、その行も済になる）`, text: '☑ TODO' }) : null,

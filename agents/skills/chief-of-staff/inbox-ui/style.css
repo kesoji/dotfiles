@@ -774,7 +774,7 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
 }
 @keyframes wp-up { from { transform: translateY(24px); opacity: .6; } }
 
-/* ───── 構成図の右の「あなたの番」（side.js の paintYourTurn）: 今日やること・Slack の返事待ち・ほかの TODO ─────
+/* ───── 構成図の右の「あなたの番」（side.js の paintYourTurn）: 今日やること・返事待ち・ほかの TODO ─────
    広い幅は図の右に並べ、図が残りを取る（図の箱は container なので中身の幅を測れない。右の面の幅を決め、図はその残り）。
    #sec-chiefs の幅が --yt-split-at（下の @container の数字と揃える）より狭いと、図の下に回す。色・幅はこの変数で差し替える */
 :root {
@@ -782,14 +782,15 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
   --yt-w-min: 380px;              /* これより細くしない */
   --yt-gap: 28px;                 /* 図 ↔ 右の面 */
   --yt-today: var(--ask);         /* 今日やること */
-  --yt-slack: #7a2e8c;            /* Slack の返事待ち */
+  --yt-slack: #7a2e8c;            /* 返事待ち（Slack の経路も） */
+  --yt-mail: #1f6f8b;             /* 返事待ちのメールの経路 */
   --yt-other: var(--tell);        /* ほかの TODO */
   --yt-age-new: var(--sub);       /* 待たせて1日未満 */
   --yt-age-days: var(--ask);      /* 1日以上 */
   --yt-age-late: var(--danger);   /* 要返事が赤くなる日数（staleAskDays）以上 */
   --yt-card-pad: 7px 10px;
 }
-@media (prefers-color-scheme: dark) { :root { --yt-slack: #c58bd6; } }
+@media (prefers-color-scheme: dark) { :root { --yt-slack: #c58bd6; --yt-mail: #7cc3dc; } }
 #sec-chiefs { container: chiefs / inline-size; }
 .split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px var(--yt-gap); align-items: start; }
 .split.has-side { grid-template-columns: minmax(0, 1fr) minmax(var(--yt-w-min), var(--yt-w)); }
@@ -844,6 +845,11 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
 .yt-btn:hover { border-color: currentColor; }
 .yt-slack { color: var(--yt-slack); font-weight: 600; }
 .yt-slack-mark { width: 9px; height: 9px; background: currentColor; clip-path: polygon(40% 0, 60% 0, 60% 40%, 100% 40%, 100% 60%, 60% 60%, 60% 100%, 40% 100%, 40% 60%, 0 60%, 0 40%, 40% 40%); } /* ＋の形（Slack の印の代わり） */
+.yt-slack[data-ch="mail"] { color: var(--yt-mail); }
+.yt-slack[data-ch="mail"] .yt-slack-mark { width: 10px; height: 7px; background: none; border: 1.5px solid currentColor; border-radius: 1px; clip-path: none; } /* 封筒の形 */
+/* 返事待ちの経路のラベル（人の見出し） */
+.yt-ch { padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 650; color: var(--yt-slack); border: 1px solid color-mix(in srgb, var(--yt-slack) 40%, var(--line)); }
+.yt-ch[data-ch="mail"] { color: var(--yt-mail); border-color: color-mix(in srgb, var(--yt-mail) 40%, var(--line)); }
 .yt-todo .talk { opacity: 0; }
 .yt-todo:hover .talk, .yt-todo:focus-within .talk, .yt-todo .talk:focus-visible { opacity: 1; }
 @media (hover: none) { .yt-todo .talk { opacity: 1; } }
@@ -860,7 +866,7 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
 .yt-item.stale { border-color: var(--danger); box-shadow: inset 3px 0 0 var(--danger); }
 .yt-go { color: var(--sub); }
 
-/* Slack の返事待ち: 依頼してきた人ごと */
+/* 返事待ち: 依頼してきた人ごと */
 .yt-people { display: grid; gap: 10px; }
 .yt-person { display: grid; gap: 5px; padding: 8px; border-radius: 10px; background: color-mix(in srgb, var(--yt-slack) 5%, transparent); border: 1px solid color-mix(in srgb, var(--yt-slack) 18%, var(--line)); }
 .yt-ph { display: flex; align-items: center; gap: 7px; padding: 0 2px; }
@@ -884,7 +890,7 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
 .yt-done-h::before { content: "▸ "; }
 .yt-done-fold[open] .yt-done-h::before { content: "▾ "; }
 .yt-done-fold > .yt-list { margin-top: 6px; }
-/* Slack の段: 人の中の行は詰める（1行目に題とボタン・2行目に日数と補足） */
+/* 返事待ちの段: 人の中の行は詰める（1行目に題とボタン・2行目に日数と補足） */
 .yt-person .yt-list { gap: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--card); }
 .yt-person .yt-card { border: 0; border-radius: 0; border-top: 1px solid var(--line); padding: 5px 10px; }
 .yt-person .yt-card:first-child { border-top: 0; }

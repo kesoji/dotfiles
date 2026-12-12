@@ -4456,7 +4456,7 @@ function cmdBrief(argv) {
       return;
     }
     const sec = Object.fromEntries(BRIEF_SECTIONS.map((x) => [x.key, x.title]));
-    for (const r of rows) console.log(`${r.from}  [${sec[r.section]}] ${r.person ? `${r.person}: ` : ''}${r.text}${r.slack ? `  ${r.slack}` : ''}（${r.briefDay} にあとで）`);
+    for (const r of rows) console.log(`${r.from}  [${sec[r.section]}] ${r.person ? `${r.person}: ` : ''}${r.text}${r.link || r.slack ? `  ${r.link || r.slack}` : ''}（${r.briefDay} にあとで）`);
     console.log('次のまとめに入れるなら、cos brief carry --json の配列を JSON の "carry" に入れる（入れた行は元のまとめで持ち越し済みになる）');
     return;
   }
@@ -4540,7 +4540,7 @@ export function briefLineHint(ev) {
   const b = ev.briefLine;
   if (!b) return '';
   const sec = BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section;
-  return `\n今朝のまとめ ${b.item} の行 ${b.line}（${sec}「${b.text}」${b.slack ? `・${b.slack}` : ''}）への FB。朝のまとめの選び方（何を拾う・拾わない・段・書き方）への FB なら、CoS の CLAUDE.md の「朝の「おはよう」」の節に反映する`;
+  return `\n今朝のまとめ ${b.item} の行 ${b.line}（${sec}「${b.text}」${b.link || b.slack ? `・${b.link || b.slack}` : ''}）への FB。朝のまとめの選び方（何を拾う・拾わない・段・書き方）への FB なら、CoS の CLAUDE.md の「朝の「おはよう」」の節に反映する`;
 }
 
 // 出し続ける型（mod が CoS を起こす文）の指示: 本文と画像のパスまで入れる（cos inbox show を打たなくてよい）。ack は今までどおり CoS が打つ。
@@ -4935,7 +4935,7 @@ function autoStaleReviews(ctx, led, { tried = new Map() } = {}) {
 // 受け箱の「やること」（cos todo）とは別物: こちらはユーザーの TODO の行で、足しても済にしても CoS も見張りも起こさない。
 
 const TODO_FILE_USAGE = `cos todo-file list [--due] [--all] [--json] [--file F]
-cos todo-file add "<やること>" [--due 11/28|2026-12-01|いつでも] [--note 補足] [--file F] [--no-commit]
+cos todo-file add "<やること>" [--due 11/28|2026-12-01|いつでも] [--note 補足] [--channel slack|mail] [--from 〇〇さん] [--link URL] [--file F] [--no-commit]
 cos todo-file done <id か番号> [--note 一言] [--file F] [--no-commit]
 cos todo-file undo <id か番号> [--file F] [--no-commit]`;
 
@@ -5008,7 +5008,8 @@ function cmdTodoFile(argv) {
     if (sub === 'add') {
       if (pos.length !== 1) throw new UsageError(TODO_FILE_USAGE);
       if (files.length > 1) die(`TODO ファイルが複数あります。--file で選んでください（${files.join('・')}）`);
-      const r = addTodoToFile(files[0], { title: pos[0], due: opt.due ?? null, note: opt.note ?? null }, { today, commit });
+      // 返事待ちの行: --channel（経路の印 `経路: mail`）・--from（〇〇さんから）・--link（その経路で開くリンク）を補足に書く
+      const r = addTodoToFile(files[0], { title: pos[0], due: opt.due ?? null, note: opt.note ?? null, channel: opt.channel ?? null, from: opt.from ?? null, link: opt.link ?? null }, { today, commit });
       console.log(r.todo.id);
       console.error(`TODO に足しました: ${r.todo.dueText}: ${r.todo.title}（${tail(r, files[0])}）`);
       return undefined;
@@ -6569,8 +6570,9 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos withdraw <id> [--force]               受け箱に出した項目を取り下げる（この CoS の未対応の項目だけ）
   cos todo-file list [--due] [--all] [--json] [--file F]
                                             この CoS の TODO ファイル（cos.json の todoFiles）の行。既定は未完了（期日の近い順）・--due は期日の来たもの（締切が今日か過ぎた・着手日が来た）だけ・--all は済も
-  cos todo-file add "<やること>" [--due 11/28|2026-12-01|いつでも] [--note 補足] [--file F] [--no-commit]
+  cos todo-file add "<やること>" [--due 11/28|2026-12-01|いつでも] [--note 補足] [--channel slack|mail] [--from 〇〇さん] [--link URL] [--file F] [--no-commit]
                                             TODO に1行足す（id を標準出力に出す）。--due が無ければ文頭の期日（「11/28 …」「明日 …」）を拾い、無ければ いつでも
+                                            返事待ちの行は --channel（補足に「経路: mail」の印）・--from（「〇〇さんから」）・--link（その経路で開く URL）
   cos todo-file done <id か番号> [--note 一言] | undo <id か番号>   [--file F] [--no-commit]
                                             済にする（- [x] と（済 日付））・未完了に戻す。書き換えたら、git が追っているファイルならそのファイルだけをコミットする（push はしない）
                                             受け箱の「やること」（cos todo）とは別物。CoS も見張りも起こさない。画面（受け箱の「TODO」の欄）にはすぐ出る
