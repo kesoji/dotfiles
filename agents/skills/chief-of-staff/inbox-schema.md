@@ -308,6 +308,25 @@ CoS が `cos brief --file <JSON>` で出す、朝のまとめ。画面は一番�
 - TODO ファイルの変更は、サーバーが親ディレクトリを見張り（`fs.watch`）、取りこぼしに備えて 1 秒ごとに更新時刻も見る。どこから変えても（コマンド・画面・エディタ）`change` が届く。見るファイルの一覧（CoS の増減・`todoFiles` の変更）は 5 秒ごとに取り直す。
 - CoS の状況（`GET /api/chiefs`）の変化は `GET /api/events` では知らされない（受け箱のファイルが変わらないため）。画面は 15 秒ごとに取り直している。
 
+### 別の Mac の受け箱（`remotes.json`・`scripts/remote.mjs`）
+
+`~/.cos/remotes.json`（`COS_REMOTES_FILE` で差し替え。`COS_INBOX_DIR` を差し替えているときは `<受け箱>/.remotes.json`）に並べた受け箱を、手元のサーバーが取り込む。項目のファイルの形は変えていない（API の応答に印を付けるだけ）ので `v` は 1 のまま。
+
+```json
+[{ "name": "banto", "url": "http://127.0.0.1:17788" }]
+```
+
+- `name` は `[A-Za-z0-9][A-Za-z0-9_-]{0,31}`・重ならないこと。`url` は `http(s)://<ホスト>:<ポート>` だけ（パス・クエリ・利用者名があれば設定ぜんぶを読まない）。読めない設定は取り込まず、サーバーの標準エラーに理由を出す。
+- **印**: 向こうの項目の `id` と CoS の `dir` に `@<name>:` を付ける（`@banto:20261212-0812-hub-1a2`・`@banto:/path/to/cos-hub`）。手元の `id` は英数字で始まり、`dir` は絶対パスなので重ならない。項目の `replyTo`・`inReplyTo`・`supersedes`・`supersededBy`・`briefLine.item`・まとめの行の `carriedTo`、作業セッションの `replyTo`、TODO の行の `items`・`talks` にも付ける。CoS の `name` は `<名前>@<name>`（手元の CoS と同じ名前でも、絞り込みと色が分かれる）。項目には `remote: "<name>"`、TODO の CoS には `remote` が足される。
+- `GET /api/items`: 手元と向こうの項目を混ぜ、未対応を種類・古い順、済んだものを新しい順に並べ直す。`counts`・`waiting`・`unreadMessages`・`skipped` は足し合わせ、`chiefs` は名前を合わせる。リンク・画像の `url` は `/api/items/<印つきの id>/…`（手元のサーバーが中継する）。
+- `GET /api/chiefs`: 向こうの CoS に `remote: { name, down, seenAt, error }` が足される。つながらないときは、最後に見えた CoS を `down: true`・`workers: []`・`unread: 0` で出す（一度も見えていなければ `name: "@<name>"` の1件）。`seenAt` は最後に向こうから返事があった時刻、`error` は理由。
+- `GET /api/todos`: 向こうの TODO を持つ CoS を後ろに足す（つながらなければ出さない）。
+- **中継**（手元のサーバーが、決まった形の要求だけを、設定の URL に組み直して送る）: `GET /api/items/:id`・`…/links/:n`・`…/images/:n`・`…/answer-images/:n`、`POST /api/items/:id/answer`・`read`・`lines/:lineId`（`:id` が印つき）、`GET /api/chiefs/report`・`/api/lists/file`（`to` が印つき。`to` と `worker`／`list` だけを渡す）、`POST /api/messages`・`/api/todos`・`/api/todos/done`（本文の `to` が印つき）。印は外して送り、返ってきた項目にはまた付ける。向こうの誤りは `<name>: <文>` にして同じ状態で返す。`/api/messages` の `replyTo`・`briefLine.item` は、宛先と同じ Mac の項目だけ（手元・別の Mac の項目なら 400）。設定に無い `name` は 404、つながらなければ 502。形の違う呼び出しは中継しない（404）。
+- 承認待ち（`/api/approvals`・`choose`）は取り込まない・中継しない。
+- **押し出し**: 手元のサーバーが向こうの `GET /api/events` につなぎっぱなしにし、`change` が来たら手元の画面に `change` を流す。つながった（初めて・戻った）・切れたときも `change` を流す（画面が「つながらない」を出し直す）。50 秒なにも届かなければつなぎ直す。切れたら 1 秒から 30 秒まで間をあけてつなぎ直す。向こうの `alert` は流さない。
+- **待たせない**: 一覧は 2.5 秒で諦める。取りに行けなかった後の 10 秒と、押し出しが切れている間は、取りに行かずに「つながらない」で返す。中継（画像つきの答え・ファイル）は 20 秒で諦める。
+- 認証は無い（手元の受け箱と同じ）。向こうへの道（Tailscale の Serve・SSH のトンネル）を自分だけのものにする。向こうのサーバーは `Host` を見るので、手元から使う名前を向こうの `.allowed-hosts` に足す。
+
 ### 承認待ち（`<受け箱>/.web/approvals/`・`scripts/approval.mjs`）
 
 Claude Code が権限の確認の画面で止まっているセッション。項目（`<id>.json`）とは別に置き、受け箱の変更（項目の一覧）には入らない。1セッション1ファイル。

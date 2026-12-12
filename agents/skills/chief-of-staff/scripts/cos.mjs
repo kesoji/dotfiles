@@ -95,6 +95,7 @@ import {
   TodoError, addTodoToFile, dueState, findTodo, parseTodos, readTodoFile, resolveTodoPath, setTodoDoneInFile, selfTestTodoFile, sortTodos, todoFilesOf,
 } from './todofile.mjs';
 import { runApprovalHook, selfTestApproval } from './approval.mjs';
+import { readRemotes, remotesFile, selfTestRemote } from './remote.mjs';
 import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
 import {
   ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, publicLists, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
@@ -4804,7 +4805,9 @@ function cmdInboxServe(argv) {
   // 承認待ちに画面から返事した・見回りで済んだと分かったら、terminal-notifier の通知も消す
   const tnBin = process.platform === 'darwin' ? binOnPath('terminal-notifier') ?? (existsSync('/opt/homebrew/bin/terminal-notifier') ? '/opt/homebrew/bin/terminal-notifier' : null) : null;
   const approvalDeps = tnBin ? { unnotify: (group) => execFileSync(tnBin, ['-remove', group], { stdio: 'ignore', timeout: 5000 }) } : {};
-  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), reportFile: reportFileFor, approvalDeps });
+  // 別の Mac の受け箱（~/.cos/remotes.json）。毎回読み直す＝書き換えればサーバーを再起動しなくても効く
+  const rfile = remotesFile();
+  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), reportFile: reportFileFor, approvalDeps, remotes: () => readRemotes(rfile) });
   server.on('error', (e) => {
     if (e.code === 'EADDRINUSE') {
       const sv = serverInfo(dir);
@@ -4821,6 +4824,9 @@ function cmdInboxServe(argv) {
     else writeServerInfo(dir, { pid: process.pid, port: server.address().port, url, uiDir, startedAt: now() });
     console.log(`CoS 受け箱: ${url}`);
     console.log(`受け箱 ${dir}・画面 ${uiDir}（止めるには Ctrl-C）`);
+    const rm = readRemotes(rfile);
+    if (rm.remotes.length) console.log(`別の Mac の受け箱も出します: ${rm.remotes.map((r) => `${r.name}（${r.url}）`).join('・')}（${rfile}）`);
+    if (rm.error) console.log(`別の Mac の設定を読めません: ${rm.error}`);
   });
   const stop = () => {
     clearServerInfo(dir, process.pid);
@@ -5994,6 +6000,7 @@ async function selfTest() {
   selfTestBrief(assert);
   await selfTestApproval(assert, { mkdtempSync, tmpdir });
   await selfTestIssueLists(assert);
+  await selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSync, tmpdir });
   {
     // 受け箱の画面の GET /api/lists/file: その CoS の local-md のファイルだけを出す
     const d = mkdtempSync(join(tmpdir(), 'cos-lf-'));

@@ -16,6 +16,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { approvalsStamp, chooseApproval, fromBrowser, listApprovals, sweepApprovals } from './approval.mjs';
+import { planForward, remoteHub } from './remote.mjs';
 import { CHANNELS, TodoError, addTodoToFile, blameLineTimes, dueState, findTodo, parseTodos, replyChannel, requesterOf, setTodoDoneInFile, slackRefs, sortTodos, todoFilesOf, watchTodoFiles } from './todofile.mjs';
 
 export const INBOX_V = 1;
@@ -1692,7 +1693,9 @@ export function readAllowedHosts(dir) {
 }
 
 // approvalDeps: 承認待ちに返事するときの herdr（{ herdrFor, unnotify }。自己テスト・試験で送る関数を差し替える）。sweepMs: 済んだ承認待ちを見回る間隔
-export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null, approvalDeps = {}, sweepMs = 5000 }) {
+// remotes: 別の Mac の受け箱（() => { remotes: [{ name, url }], error }。remote.mjs の readRemotes）。あれば、その項目・CoS・TODO を混ぜて返し、
+//   印（@<名前>:）の付いた項目・宛先への操作をその受け箱へ中継する（remote.mjs）。remoteOpts は remoteHub への差し替え（自己テスト）。
+export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null, approvalDeps = {}, sweepMs = 5000, remotes = null, remoteOpts = {} }) {
   const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`, ...readAllowedHosts(dir)]);
   const send = (res, status, body, type, headers = {}) => {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
@@ -1733,6 +1736,10 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
     for (const a of takeWebAlerts(dir)) for (const res of clients) push(res, 'alert', a);
   }, 1000);
   const stopWatch = watchInbox(dir, changed);
+  // 別の Mac の受け箱。向こうの押し出しの change・つながった・切れたも、手元の画面への change にする
+  const hub = remotes ? remoteHub({ list: remotes, onChange: changed, ...remoteOpts }) : null;
+  const sendForward = (res, r) => (r.json ? sendJson(res, r.status, r.json) : send(res, r.status, r.body, r.type, r.headers));
+  const forwardOr500 = (res, p) => p.then((r) => sendForward(res, r), (e) => sendJson(res, 500, { error: String(e?.message ?? e) }));
   // TODO ファイル（CoS がコマンドで・ユーザーが手で書き換える）の変更も同じ change で知らせる
   const stopTodoWatch = watchTodoFiles(() => (chiefs ?? (() => listChiefs(chiefsDir())))().flatMap((c) => todoFilesOf(c.dir, homedir())), changed);
   const beat = setInterval(() => {
@@ -1758,7 +1765,15 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
         return undefined;
       }
       if (req.method === 'GET') {
+        if (hub) {
+          const plan = planForward('GET', url.pathname, url.searchParams, null);
+          if (plan?.error) return sendJson(res, plan.status, { error: plan.error });
+          if (plan) return forwardOr500(res, hub.forward(plan));
+        }
         const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus, listFile, reportFile });
+        if (hub && r.status === 200 && r.json && ['/api/items', '/api/chiefs', '/api/todos'].includes(url.pathname) && hub.active()) {
+          return hub.merged(url.pathname, url.searchParams, r.json).then((j) => sendJson(res, 200, j), () => sendJson(res, 200, r.json));
+        }
         return r.json ? sendJson(res, r.status, r.json) : send(res, r.status, r.text, r.type, r.headers);
       }
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'GET か POST だけです' });
@@ -1794,6 +1809,11 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
             changed();
           }, (e) => sendJson(res, 500, { error: String(e?.message ?? e) }));
         }
+        if (hub) {
+          const plan = planForward('POST', url.pathname, url.searchParams, body);
+          if (plan?.error) return sendJson(res, plan.status, { error: plan.error });
+          if (plan) return forwardOr500(res, hub.forward(plan));
+        }
         const r = handleApi(dir, 'POST', url.pathname, { body, chiefs, chiefStatus });
         sendJson(res, r.status, r.json);
       });
@@ -1806,6 +1826,7 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
   });
   server.on('close', () => {
     stopWatch();
+    hub?.close();
     stopTodoWatch();
     clearInterval(beat);
     clearInterval(alertPoll);

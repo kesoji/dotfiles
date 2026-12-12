@@ -108,20 +108,28 @@ function retroBar(r) {
     h('span', { class: 'stat-v', text: label }));
 }
 
+// 別の Mac につながらないときの文（最後に見えた時刻と理由）
+function remoteDownText(r) {
+  return `${r.name} につながりません（${r.seenAt ? `最後に見えたのは${ago(r.seenAt)}` : 'まだ一度も見えていません'}${r.error ? `・${r.error}` : ''}）。答え・指示は送れません`;
+}
+
 // CoS 1人＝ロードバランサー。見張り（脈）・名前（押すと絞り込み）・未読の指示・返事待ち・稼働数・振り返り
 function chiefNode(c, wait) {
   const picked = state.filter === c.name;
   const ws = c.workers || [];
-  const alive = Boolean(c.watch && c.watch.alive);
+  const down = Boolean(c.remote && c.remote.down); // 別の Mac の CoS で、その Mac につながらない
+  const alive = !down && Boolean(c.watch && c.watch.alive);
   const n = (k) => ws.filter((w) => (workerKind(w) || 'idle') === k).length;
   const mix = ws.length ? `作業セッション ${ws.length} 本: ${W_KINDS.filter(n).map((k) => `${KIND_STATUS_JA[k]} ${n(k)}`).join('・')}` : '作業セッションはありません';
-  const watchText = alive ? `見張り中${c.watch.since ? `（${ago(c.watch.since)}から）` : ''}。指示はすぐ届きます` : `見張りなし${c.watch && c.watch.lastAt ? `（最後は${ago(c.watch.lastAt)}）` : ''}。指示は、この CoS が次に cos watch を張ったときに届きます`;
-  return h('div', { class: `lb-node lb-chief${picked ? ' picked' : ''}`, 'data-watch': alive ? 'on' : 'off', title: [`CoS ${c.name}`, watchText, mix, `あなたの返事待ち ${wait} 件`].join('\n') },
+  const watchText = down ? remoteDownText(c.remote)
+    : alive ? `見張り中${c.watch.since ? `（${ago(c.watch.since)}から）` : ''}。指示はすぐ届きます` : `見張りなし${c.watch && c.watch.lastAt ? `（最後は${ago(c.watch.lastAt)}）` : ''}。指示は、この CoS が次に cos watch を張ったときに届きます`;
+  return h('div', { class: `lb-node lb-chief${picked ? ' picked' : ''}${down ? ' remote-down' : ''}`, 'data-watch': down ? 'down' : alive ? 'on' : 'off', title: [`CoS ${c.name}${c.remote ? `（${c.remote.name} の Mac）` : ''}`, watchText, mix, `あなたの返事待ち ${wait} 件`].join('\n') },
     h('div', { class: 'ch-head' },
-      h('span', { class: `vital ${alive ? 'on' : 'off'}`, title: watchText }, h('i', { class: 'heart', 'aria-hidden': 'true' }), h('span', { class: 'vital-t', text: alive ? '見張り中' : '眠っている' })),
+      h('span', { class: `vital ${down ? 'down' : alive ? 'on' : 'off'}`, title: watchText }, h('i', { class: 'heart', 'aria-hidden': 'true' }), h('span', { class: 'vital-t', text: down ? 'つながらない' : alive ? '見張り中' : '眠っている' })),
       h('button', { class: 'ch-name', type: 'button', title: picked ? '絞り込みを外す' : 'この CoS に絞り込んで指示を書く', onclick: () => setFilter(picked ? '' : c.name) }, chiefTag(c.name)),
+      c.remote ? h('span', { class: 'remote-mac', title: `${c.remote.name} の Mac の受け箱から取り込んでいる CoS。答え・指示はその Mac へ送る`, text: c.remote.name }) : null,
       c.unread ? h('span', { class: 'mail', title: `未読の指示 ${c.unread} 件（CoS がまだ読んでいない）`, 'aria-label': `未読の指示 ${c.unread} 件` }, h('i', { 'aria-hidden': 'true' }), String(c.unread)) : null),
-    c.error ? h('p', { class: 'ch-error', text: `状況を読めません: ${c.error}` }) : null,
+    down ? h('p', { class: 'ch-error', text: remoteDownText(c.remote) }) : c.error ? h('p', { class: 'ch-error', text: `状況を読めません: ${c.error}` }) : null,
     h('div', { class: 'lb-stats' },
       h('span', { class: 'stat wait-stat', title: `あなたの返事待ち ${wait} 件（要返事・確認依頼・やること・作業セッションの質問）` },
         h('span', { class: 'stat-l', text: '返事待ち' }), pips(wait), h('b', { class: 'stat-v', text: String(wait) })),
@@ -138,7 +146,7 @@ function chiefMap(chiefs, waitOf) {
   const links = [];
   const branches = chiefs.map((c, i) => {
     const wait = waits[i];
-    const alive = Boolean(c.watch && c.watch.alive);
+    const alive = !(c.remote && c.remote.down) && Boolean(c.watch && c.watch.alive);
     const node = chiefNode(c, wait);
     links.push({ from: you, to: node, cls: `up ${alive ? 'up-on' : 'up-off'}`, z: 0,
       label: { text: String(wait), level: wait === 0 ? 'zero' : wait <= 3 ? 'low' : 'high', title: `${c.name}: あなたの番（返事待ち） ${wait} 件${alive ? '' : '・この CoS は見張りなし'}` } });

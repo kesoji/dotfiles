@@ -920,9 +920,10 @@ const compose = (() => {
     to.hidden = Boolean(state.filter);
     text.placeholder = state.filter ? `${state.filter} への指示（Enter で送る・Shift+Enter で改行・画像は Cmd+V）` : '指示を書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V）';
     const t = target();
-    $('compose-note').textContent = t && !(t.watch && t.watch.alive)
-      ? `${t.name} は見張り（cos watch）を張っていません。指示は、次に見張りを張ったときに届きます。`
-      : '';
+    $('compose-note').textContent = t && t.remote && t.remote.down ? `${remoteDownText(t.remote)}。`
+      : t && !(t.watch && t.watch.alive)
+        ? `${t.name} は見張り（cos watch）を張っていません。指示は、次に見張りを張ったときに届きます。`
+        : '';
     $('compose-note').hidden = !$('compose-note').textContent;
     sync();
   }

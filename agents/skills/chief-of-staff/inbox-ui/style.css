@@ -436,6 +436,11 @@ main > .chiefs[hidden] { display: none; }
 .vital.off .heart { background: transparent; border: 2px solid var(--st-sleep); }
 .vital.off { padding-right: 4px; }
 .vital.off .heart::after { content: "z"; position: absolute; left: 10px; top: -8px; font: italic 600 10px/1 ui-sans-serif, system-ui, sans-serif; color: var(--st-sleep); }
+.vital.down { color: var(--danger); font-weight: 600; }
+.vital.down .heart { background: transparent; border: 2px dashed var(--danger); }
+.remote-mac { font-size: 11px; font-weight: 600; color: var(--sub); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
+.remote-mac::before { content: "⇄ "; }
+.lb-chief.remote-down .lb-stats { opacity: .45; }
 .mail { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 10px; padding: 0 7px; }
 .mail i { width: 11px; height: 8px; border: 1.5px solid currentColor; border-radius: 1px; position: relative; overflow: hidden; }
 .mail i::after { content: ""; position: absolute; left: -1px; right: -1px; top: -5px; height: 8px; border: 1.5px solid currentColor; transform: scaleX(.75) rotate(45deg); transform-origin: center; border-radius: 1px; }
