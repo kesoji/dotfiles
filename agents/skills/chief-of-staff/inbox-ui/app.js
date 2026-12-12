@@ -672,7 +672,9 @@ function threadTimeline(id) {
   if (!log.length) return null;
   const t = state.threads.get(id);
   const below = new Set(t ? [...t.focus, ...t.unread].map((x) => x.id) : []);
-  return h('ol', { class: 'timeline' }, log.map((x) => {
+  const shown = log.filter((x) => !below.has(x.id)); // 下にカード・1行で出す項目は、時系列には並べない（同じ題を2回出さない）
+  if (!shown.length) return null;
+  return h('ol', { class: 'timeline' }, shown.map((x) => {
     if (x.kind === 'message') { // あなたの続きの指示
       const mine = [h('span', { class: 'tl-at', text: when(x.createdAt) }), h('span', { class: 'tl-kind', text: 'あなた' }), h('span', { class: 'tl-t', text: x.title }), h('span', { class: 'tl-ans', text: msgState(x) })];
       return h('li', { class: `you${x.status === 'withdrawn' ? ' withdrawn' : ''}` }, h('details', { class: 'tl-item', id: `item-${x.id}` },
@@ -719,7 +721,7 @@ function msgRow(item) {
       (item.body || '').trim() === (item.title || '').trim() ? null : h('p', { class: 'body plain', text: item.body }),
       sentThumbs(item),
       threadTimeline(item.id),
-      h('p', { class: 'reply-line' }, replyButton(item))));
+      t && (t.focus.length || t.unread.length) ? null : h('p', { class: 'reply-line' }, replyButton(item)))); // 下に項目が出ていれば、そちらの「返事する」1つにする
   det.addEventListener('toggle', () => {
     if (det.open === state.openCards.has(key)) return;
     if (det.open) state.openCards.add(key); else state.openCards.delete(key);
