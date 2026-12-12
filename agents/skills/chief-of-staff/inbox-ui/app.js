@@ -112,7 +112,7 @@ function refresh() { // 全件を取り直す。取り直している最中に�
       render();
       webNotify.scan(state.items, workerQuestions(state.chiefs, state.items)); // 新しく届いた手の要るものを通知する（notify.js）
       webNotify.openFromUrl(); // ?item=<id>（terminal-notifier の通知から開いた）
-      approvals.update(ap ? ap.approvals || [] : []); // 承認待ちのカードと、触るまで消えない通知
+      approvals.update(ap ? ap.approvals || [] : []); // 承認待ちのカード（通知はフックが terminal-notifier で出す）
     } catch (e) {
       showError(`受け箱を読めません: ${e.message}`);
     } finally {

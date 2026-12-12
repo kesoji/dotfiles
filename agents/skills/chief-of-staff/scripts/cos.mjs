@@ -2637,9 +2637,9 @@ function cmdApprovalHook() {
   }
   const idir = inboxDir();
   const tnBin = process.platform === 'darwin' ? binOnPath('terminal-notifier') ?? (existsSync('/opt/homebrew/bin/terminal-notifier') ? '/opt/homebrew/bin/terminal-notifier' : null) : null;
+  // 承認待ちの通知は、受け箱の画面が開いていてもいつも terminal-notifier で出す（画面の Web Notifications では出さない）
   runApprovalHook({
     inbox: idir, stdin, tnBin,
-    webActive: () => webNotifyActive(idir),
     baseUrl: serverInfo(idir)?.url ?? `http://127.0.0.1:${INBOX_DEFAULT_PORT}/`,
   });
 }
@@ -4801,7 +4801,7 @@ function cmdInboxServe(argv) {
   if (!existsSync(join(uiDir, 'index.html'))) die(`画面のディレクトリに index.html がありません: ${uiDir}`);
   const dir = inboxDir();
   mkdirSync(dir, { recursive: true });
-  // 承認待ちに画面から返事したら、予備の通知（terminal-notifier）も消す
+  // 承認待ちに画面から返事した・見回りで済んだと分かったら、terminal-notifier の通知も消す
   const tnBin = process.platform === 'darwin' ? binOnPath('terminal-notifier') ?? (existsSync('/opt/homebrew/bin/terminal-notifier') ? '/opt/homebrew/bin/terminal-notifier' : null) : null;
   const approvalDeps = tnBin ? { unnotify: (group) => execFileSync(tnBin, ['-remove', group], { stdio: 'ignore', timeout: 5000 }) } : {};
   const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), reportFile: reportFileFor, approvalDeps });

@@ -5,7 +5,8 @@
 //   ペインの承認の画面の本文と、そこに並んでいる選択肢をそのまま出す。
 // - 選択肢を押すと POST /api/approvals/<id>/choose。サーバーは、いまもそのペインが同じ承認の画面かを確かめてから、その番号のキーだけを送る。
 //   済んでいれば何も送らず「もう済んでいます」、画面が変わっていれば新しい選択肢に入れ替えて「選び直してください」と出す。
-// - 通知（触るまで消えない Web Notifications）は notify.js の webNotify.approvals が出す・閉じる。
+// - 通知は画面からは出さない。フック（cos approval-hook）がいつも terminal-notifier で出し、押すと ?approval=<id> でこの画面のカードが開く。
+//   済んだら、フック・サーバーの見回り・カードで選んだときに terminal-notifier の通知も消す（scripts/approval.mjs）。
 'use strict';
 
 const approvals = (() => {
@@ -97,7 +98,6 @@ const approvals = (() => {
   function update(next) {
     list = next || [];
     render();
-    webNotify.approvals(list);
     openFromUrl();
   }
 
@@ -127,16 +127,16 @@ const approvals = (() => {
     if (!open(id)) showError('その承認待ちは、もう済んでいます');
   }
 
-  // 通知のボタン・本文を押したとき（sw.js から）
-  try {
-    navigator.serviceWorker?.addEventListener('message', (e) => {
-      const d = e.data || {};
-      if (!d.openApproval) return;
-      if (d.error) showError(d.error);
-      refresh();
-      if (!open(d.openApproval) && !d.error) showError('その承認待ちは、もう済んでいます');
-    });
-  } catch { /* Service Worker の無いブラウザ */ }
+  // 前の版は承認待ちを Web Notifications（Service Worker の sw.js 経由・ボタン付き）で出していた。
+  // 残っている通知を閉じ、Service Worker を外す（今は Service Worker を使わない）。
+  (async () => {
+    try {
+      for (const reg of (await navigator.serviceWorker?.getRegistrations?.()) || []) {
+        for (const n of await reg.getNotifications().catch(() => [])) if (String(n.tag).startsWith('approval:')) n.close();
+        await reg.unregister();
+      }
+    } catch { /* Service Worker の無いブラウザ */ }
+  })();
 
   return { update, open, get list() { return list; } };
 })();

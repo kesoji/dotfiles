@@ -313,19 +313,19 @@ CoS が `cos brief --file <JSON>` で出す、朝のまとめ。画面は一番�
 Claude Code が権限の確認の画面で止まっているセッション。項目（`<id>.json`）とは別に置き、受け箱の変更（項目の一覧）には入らない。1セッション1ファイル。
 
 - `<セッション>.req.json`: フック `PermissionRequest` が控える `{ at, tool: { name, input, mcpServer } }`（長い欄は 2 万字で切る）。これだけでは画面に出さない。
-- `<セッション>.json`: フック `Notification`（`permission_prompt`）が作る `{ v: 1, id, sessionId, at, cwd, repo, role, worker, label, pane, workspace, agentSession, herdr: { bin, socket }, message, permissionMode, tool, screen, tnGroup }`。`role` は `CoS`（`COS_CHIEF=1`）・`作業セッション <ID>`（`.claude/worktrees/cos-<ID>` の中）・`セッション`。`label` は herdr のペインの題、`screen` は `herdr pane read` で読んだ承認の画面（上の API）。`tnGroup` は予備の通知（terminal-notifier）を出したときの group。
+- `<セッション>.json`: フック `Notification`（`permission_prompt`）が作る `{ v: 1, id, sessionId, at, cwd, repo, role, worker, label, pane, workspace, agentSession, herdr: { bin, socket }, message, permissionMode, tool, screen, tnGroup }`。`role` は `CoS`（`COS_CHIEF=1`）・`作業セッション <ID>`（`.claude/worktrees/cos-<ID>` の中）・`セッション`。`label` は herdr のペインの題、`screen` は `herdr pane read` で読んだ承認の画面（上の API）。`tnGroup` は通知（terminal-notifier）を出したときの group（承認待ちが消えたら `terminal-notifier -remove <group>` で通知も消す。terminal-notifier が無く osascript で出したときは null）。通知は受け箱の画面が開いていてもいつも terminal-notifier で出し、画面の Web Notifications では出さない。
 - 消えるとき: 同じセッションのフック `PostToolUse`・`PostToolUseFailure`・`UserPromptSubmit`・`Stop`・`SessionEnd`（フックが始まった時刻より前に書かれたものだけ）、画面から送った、サーバーの見回り（5 秒ごと。ペインがもう `blocked` でない・別のセッションになった）。ペインの無いもの（herdr の外）は 1 日で捨てる。
 
 ## 画面を作り直すとき
 
-画面は `inbox-ui/`（`index.html`・`style.css`・`app.js`・`md.js`・`thread.js`＝スレッドの組み立て、`morning.js`＝一番上の「おはよう」・今朝のまとめのカード、`wq.js`＝作業セッションの質問のカード、`game.js`＝CoS の構成図、`wpop.js`＝構成図の作業セッションを押したときのポップアップ（その作業セッションの `worker` の項目を列と同じカードで出す）、`paste.js`＝画像の貼り付け、`approvals.js`＝承認待ちのカード、`sw.js`＝承認待ちの通知のボタンを受ける service worker、報告書の表示の `view.html`・`view.js`、PWA の `manifest.webmanifest`・`icon.svg`・`icon-192.png`・`icon-512.png`。ビルド不要）。上の API だけを使っている。
+画面は `inbox-ui/`（`index.html`・`style.css`・`app.js`・`md.js`・`thread.js`＝スレッドの組み立て、`morning.js`＝一番上の「おはよう」・今朝のまとめのカード、`wq.js`＝作業セッションの質問のカード、`game.js`＝CoS の構成図、`wpop.js`＝構成図の作業セッションを押したときのポップアップ（その作業セッションの `worker` の項目を列と同じカードで出す）、`paste.js`＝画像の貼り付け、`approvals.js`＝承認待ちのカード、報告書の表示の `view.html`・`view.js`、PWA の `manifest.webmanifest`・`icon.svg`・`icon-192.png`・`icon-512.png`。ビルド不要）。上の API だけを使っている。
 
 - GitHub へのリンクは画面（`md.js` の `inline`）が作る。題・本文・報告書の表示（`view.html?src=…&repo=owner/name`）で同じ決まり:
   - 項目に `repo` があるときだけ: `PR #123`・`PR#123` → `/pull/123`、`#123`・`Issue #123` → `/issues/123`（PR なら GitHub が転送する）、コミットの SHA（7〜40 桁の16進で、数字と a-f の両方を含むもの）→ `/commit/<sha>`。
   - `owner/name#123` は、項目の `repo` と関係なくいつもリンクにする。
   - コード（`` `…` ``・```` ``` ````）の中と、すでにリンクになっている文字はリンクにしない。`repo` が無い項目では `owner/name#123` のほかは何もリンクにしない。
 - 長い本文（700 字か 14 行を超える）は、カードでは最初の約2行だけを出し、2行目の途中から下へ透明にする（CSS の `mask-image`。背景色を重ねないので、ライト・ダークのどちらでもカードの色のまま薄くなる）。「本文を開く」か薄くなった本文を押すと全部が開き、「閉じる」で戻る。開閉は項目ごとに画面が覚え、描き直しても保つ（再読み込みで戻る）。1行の項目（読むだけ・済んだもの・スレッドの中の小さい行）は、行を開いた時点で本文を全部出す。
-- PWA として入れられるように、`index.html` が `manifest.webmanifest`（`display: standalone`・`id` と `start_url` は `/`）を指している。service worker（`sw.js`）は承認待ちの通知のボタン（`notificationclick`）を受けるためだけに置いている（キャッシュはしない。サーバーが常に動いているので、オフライン用のキャッシュは要らない）。アイコンを変えるなら `icon.svg` を直して PNG を作り直す（`qlmanage -t -s 512 -o <出力先> icon.svg` → `sips -z 192 192`）。
+- PWA として入れられるように、`index.html` が `manifest.webmanifest`（`display: standalone`・`id` と `start_url` は `/`）を指している。service worker は置かない（サーバーが常に動いているので、オフライン用のキャッシュは要らない。前の版が承認待ちの通知のために入れた `sw.js` は、画面が開いたときに `approvals.js` が外す）。アイコンを変えるなら `icon.svg` を直して PNG を作り直す（`qlmanage -t -s 512 -o <出力先> icon.svg` → `sips -z 192 192`）。
 - TODO の欄（`#sec-tfile`）は `GET /api/todos` から描く。CoS の絞り込み（⌘1〜9）に合わせ、種類の絞り込みでは5番目（Mac は ⌃5・Mac 以外は Alt+5・`tfile`）。見出しの「TODO n」は全 CoS の未完了の行の数、「期日 n」は `overdue`＋`today` の数（返事待ちには数えない＝タイトルの `(n)` やバッジには入れない）。入力欄は、CoS を選んでいて、その CoS に TODO ファイルがあるときだけ出す（選んでいなくても、TODO ファイルを持つ CoS が1つだけならその CoS 宛てに出す）。1行の入力で、Enter で足す。期日の読み取りはサーバーがする（画面は `text` をそのまま送る）。`/api/todos` の無い前の版のサーバーでは、欄を出さない。
 - 返事待ち（`counts.ask + counts.review + counts.todo` に、答えを送っていない作業セッションの質問のカードを足したもの）を、タイトルの `(n)`・favicon の赤丸・アプリのアイコンのバッジ（`navigator.setAppBadge`）に出している。`counts.todo` を返さない前の版のサーバーでは、画面が未対応の `todo` を自分で数える。
 

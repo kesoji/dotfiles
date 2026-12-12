@@ -4,10 +4,11 @@
 //   1. フック PermissionRequest（cos approval-hook）: 要るツール名と入力の全文を <受け箱>/.web/approvals/<セッション>.req.json に控える。
 //      まだ受け箱には出さない（すぐ許される承認で鳴らさない）。
 //   2. フック Notification（matcher permission_prompt・承認の画面のまま約 6 秒たつと来る）: 控えとペインの画面（herdr pane read）から
-//      承認待ち <セッション>.json を作る。受け箱の画面が通知を出せないとき（webNotifyActive でない）は terminal-notifier で予備の通知を出す。
-//   3. 受け箱のサーバーは .web/approvals/ が変わったら画面に change を送り、画面は GET /api/approvals でカードを出し、
-//      Web Notifications（requireInteraction: true＝押すか閉じるまで残る）で知らせる。
-//   4. ユーザーがカード（か通知のボタン）で選ぶと、POST /api/approvals/<id>/choose。サーバーは、いまもそのペインが同じ承認の画面かを
+//      承認待ち <セッション>.json を作り、terminal-notifier で通知を出す（受け箱の画面が開いていてもいなくても。押すと ?approval=<id> でカードが開く）。
+//      Web Notifications では出さない（PWA の通知は macOS で「Google Chrome」の扱いになり、承認待ちだけを消えない通知にできないため。
+//      terminal-notifier の通知のスタイルを「持続的」にすれば、承認待ちだけが押すまで残る）。terminal-notifier が無ければ osascript で出す（消せない・押してもカードは開かない）。
+//   3. 受け箱のサーバーは .web/approvals/ が変わったら画面に change を送り、画面は GET /api/approvals でカードを出す。
+//   4. ユーザーがカードで選ぶと、POST /api/approvals/<id>/choose。サーバーは、いまもそのペインが同じ承認の画面かを
 //      確かめてから、選んだ番号のキーだけを herdr pane send-keys で送る。違えば送らずに「もう済んでいる」と返す。
 //   5. フック PostToolUse・PostToolUseFailure・UserPromptSubmit・Stop・SessionEnd: そのセッションの承認待ちと控えを消す（通知も閉じる）。
 //      消すのは、フックが始まった時刻より前に書かれたものだけ（非同期のフックが、後から来た次の承認待ちを消さないように）。
@@ -139,9 +140,8 @@ export const approvalTitle = (a) => `承認待ち（${a.repo} · ${a.label || a.
 //   deps.inbox      受け箱のディレクトリ
 //   deps.env        環境変数（HERDR_PANE_ID・HERDR_BIN_PATH・HERDR_SOCKET_PATH・COS_CHIEF）
 //   deps.herdr      (args) => 標準出力の文字列（herdr を呼ぶ。失敗は throw）
-//   deps.webActive  () => 受け箱の画面が通知を出せるか
-//   deps.notify     (approval) => 予備の通知を出す（terminal-notifier）。出したら group の名前を返す
-//   deps.unnotify   (group) => 予備の通知を消す
+//   deps.notify     (approval) => 通知を出す（terminal-notifier）。出したら消すときの group の名前を返す（消せない通知なら null）
+//   deps.unnotify   (group) => 通知を消す
 //   deps.startMs    フックが始まった時刻（消すときに、これより前に書かれたものだけを消す）
 // 返すのは何をしたか（'req'・'approval'・'cleared'・'none'）。標準出力には何も出さない（Claude Code に渡す決定は無い）。
 export function approvalHook(input, deps) {
@@ -186,12 +186,12 @@ export function approvalHook(input, deps) {
       message: input.message ?? null, permissionMode: input.permission_mode ?? null, tool, screen, tnGroup: null,
     };
     writeJson(fileOf(inbox, a.id), a);
-    if (!deps.webActive?.() && deps.notify) {
+    if (deps.notify) {
       try {
         a.tnGroup = deps.notify(a) || null;
         if (a.tnGroup) writeJson(fileOf(inbox, a.id), a);
       } catch (e) {
-        process.stderr.write(`cos approval-hook: 予備の通知を出せませんでした（${String(e.message).split('\n')[0]}）\n`);
+        process.stderr.write(`cos approval-hook: 通知を出せませんでした（${String(e.message).split('\n')[0]}）\n`);
       }
     }
     return 'approval';
@@ -352,13 +352,17 @@ export function fromBrowser(headers, allowedHosts) {
   return Boolean(origin && allowedHosts.has(String(origin).replace(/^https?:\/\//, '')) && headers['sec-fetch-site'] === 'same-origin');
 }
 
-// ───────── 予備の通知（terminal-notifier） ─────────
-export function tnNotifyCommand(bin, a, url) {
+// ───────── 通知（terminal-notifier） ─────────
+// 承認待ちの通知を出すコマンド。bin（terminal-notifier）が無ければ osascript（group は null＝あとで消せない）。
+export function approvalNotifyCommand(bin, a, url) {
+  const title = `CoS 受け箱: ${approvalTitle(a)}`;
+  const body = approvalSummary(a).slice(0, 200) || '承認待ち';
+  if (!bin) {
+    const q = (s) => JSON.stringify(String(s));
+    return { group: null, cmd: ['osascript', ['-e', `display notification ${q(body)} with title ${q(title)} sound name "Glass"`]] };
+  }
   const group = `cos-approval-${a.id}`;
-  return {
-    group,
-    cmd: [bin, ['-title', `CoS 受け箱: ${approvalTitle(a)}`, '-message', approvalSummary(a).slice(0, 200) || '承認待ち', '-open', url, '-group', group, '-sound', 'Glass']],
-  };
+  return { group, cmd: [bin, ['-title', title, '-message', body, '-open', url, '-group', group, '-sound', 'Glass']] };
 }
 
 // ───────── 自己テスト ─────────
@@ -417,10 +421,9 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
       if (args[0] === 'pane' && args[1] === 'send-keys') return '';
       throw new Error(`知らない呼び出し ${args.join(' ')}`);
     };
-    let web = false;
     const deps = (extra = {}) => ({
       inbox, now, env: { HERDR_PANE_ID: 'w1:p3', HERDR_WORKSPACE_ID: 'w1', HERDR_BIN_PATH: '/bin/herdr', COS_CHIEF: '1' }, herdr: fakeHerdr,
-      webActive: () => web, notify: (a) => { notified.push(a.id); return `cos-approval-${a.id}`; }, unnotify: (g) => removed.push(g), ...extra,
+      notify: (a) => { notified.push(a.id); return `cos-approval-${a.id}`; }, unnotify: (g) => removed.push(g), ...extra,
     });
     const base = { session_id: sid, cwd: '/r/hub', transcript_path: '/t', permission_mode: 'default' };
     assert(approvalHook({ ...base, hook_event_name: 'PostToolUse' }, deps()) === 'none' && !existsSync(approvalsDir(inbox)), 'approval: 承認待ちが無ければ消すフックは何もしない');
@@ -434,7 +437,7 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
     assert(list.length === 1 && list[0].tool.name === 'Bash' && list[0].tool.input.command === 'touch hello.txt && echo ok' && list[0].screen.options.length === 4 && list[0].canAnswer
       && list[0].pane === 'w1:p3' && list[0].label === 'CoS hub' && list[0].role === 'CoS' && list[0].title === '承認待ち（hub · CoS hub）' && list[0].summary === 'Bash: touch hello.txt && echo ok', `approval: 承認待ちの中身 ${JSON.stringify(list[0])}`);
     assert(approvalsStamp(inbox) !== stamp0, 'approval: 出したら stamp が変わる（サーバーが画面に知らせる）');
-    assert(notified.length === 1 && readJson(fileOf(inbox, sid)).tnGroup === `cos-approval-${sid}`, 'approval: 画面が通知を出せなければ予備の通知');
+    assert(notified.length === 1 && readJson(fileOf(inbox, sid)).tnGroup === `cos-approval-${sid}`, 'approval: 承認待ちは terminal-notifier で知らせる');
     // 返事: 送る関数を差し替えて確かめる
     const herdrFor = () => fakeHerdr;
     const fp = list[0].screen.fingerprint;
@@ -454,10 +457,9 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
     // もう一度出して、今度は送る
     agent = { ...agent, agent_status: 'blocked' };
     approvalHook({ ...base, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'touch hello.txt && echo ok' } }, deps());
-    web = true;
     notified.length = 0;
     approvalHook({ ...base, hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'm' }, deps());
-    assert(notified.length === 0, 'approval: 画面が通知を出せるなら予備の通知は出さない');
+    assert(notified.length === 1, 'approval: 出し直しても terminal-notifier で知らせる');
     agent = { ...agent, agent_session: { value: 'other' } };
     assert((await chooseApproval(inbox, sid, { key: '1', fingerprint: fp }, { herdrFor })).json.gone, 'approval: ペインのセッションが別のものに変わっていたら送らない');
     agent = { ...agent, agent_session: { value: sid } };
@@ -492,8 +494,34 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
     // 画面からの要求か
     const hosts = new Set(['127.0.0.1:7788']);
     assert(fromBrowser({ origin: 'http://127.0.0.1:7788', 'sec-fetch-site': 'same-origin' }, hosts) && !fromBrowser({}, hosts) && !fromBrowser({ origin: 'http://127.0.0.1:7788' }, hosts) && !fromBrowser({ origin: 'http://evil', 'sec-fetch-site': 'same-origin' }, hosts), 'approval: 画面（同じ origin の fetch）からの要求だけを受ける');
-    const tn = tnNotifyCommand('/opt/homebrew/bin/terminal-notifier', { id: 'abc', repo: 'hub', role: 'CoS', tool: { name: 'Bash', input: { command: 'ls' } } }, 'http://127.0.0.1:7788/?approval=abc');
-    assert(tn.group === 'cos-approval-abc' && tn.cmd[1].join(' ').includes('-open http://127.0.0.1:7788/?approval=abc') && tn.cmd[1].includes('Bash: ls'), 'approval: 予備の通知は押すとそのカードを開く');
+    const apx = { id: 'abc', repo: 'hub', role: 'CoS', tool: { name: 'Bash', input: { command: 'ls "x"' } } };
+    const tn = approvalNotifyCommand('/opt/homebrew/bin/terminal-notifier', apx, 'http://127.0.0.1:7788/?approval=abc');
+    assert(tn.group === 'cos-approval-abc' && tn.cmd[1].join(' ').includes('-open http://127.0.0.1:7788/?approval=abc') && tn.cmd[1].includes('Bash: ls "x"') && tn.cmd[1].join(' ').includes('-group cos-approval-abc'), 'approval: 通知は押すとそのカードを開く');
+    const os = approvalNotifyCommand(null, apx, 'http://x/');
+    assert(os.group === null && os.cmd[0] === 'osascript' && os.cmd[1][1].includes('"Bash: ls \\"x\\""'), `approval: terminal-notifier が無ければ osascript ${JSON.stringify(os)}`);
+    // フックの入口: 偽の terminal-notifier で出す・消す（画面が開いているかは見ない）
+    {
+      const runs = [];
+      const execImpl = (bin, args) => { runs.push([bin, ...args].join(' ')); return ''; };
+      const hin = mkdtempSync(join(tmpdir(), 'cos-approval-run-'));
+      try {
+        const env = { HERDR_PANE_ID: '', COS_CHIEF: '1' };
+        const run = (j) => runApprovalHook({ inbox: hin, stdin: JSON.stringify({ ...base, session_id: 'run-1', ...j }), env, tnBin: '/x/terminal-notifier', baseUrl: 'http://127.0.0.1:7788/', platform: 'darwin', execImpl });
+        run({ hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'Claude needs your permission' });
+        assert(runs.length === 1 && runs[0].startsWith('/x/terminal-notifier -title ') && runs[0].includes('-open http://127.0.0.1:7788/?approval=run-1') && readJson(fileOf(hin, 'run-1')).tnGroup === 'cos-approval-run-1', `approval run: terminal-notifier で出す ${JSON.stringify(runs)}`);
+        await new Promise((r) => setTimeout(r, 5)); // 消すのはフックが始まった時刻より前に書かれたものだけ
+        run({ hook_event_name: 'Stop' });
+        assert(runs[1] === '/x/terminal-notifier -remove cos-approval-run-1' && !existsSync(fileOf(hin, 'run-1')), `approval run: 消えたら terminal-notifier の通知も消す ${JSON.stringify(runs)}`);
+        runs.length = 0;
+        runApprovalHook({ inbox: hin, stdin: JSON.stringify({ ...base, session_id: 'run-2', hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'm' }), env, tnBin: null, baseUrl: 'http://x/', platform: 'darwin', execImpl, warn: () => runs.push('warn') });
+        assert(runs[0] === 'warn' && runs[1].startsWith('osascript -e display notification') && readJson(fileOf(hin, 'run-2')).tnGroup === null, `approval run: terminal-notifier が無ければ1行出して osascript ${JSON.stringify(runs)}`);
+        runs.length = 0;
+        runApprovalHook({ inbox: hin, stdin: JSON.stringify({ ...base, session_id: 'run-3', hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'm' }), env, tnBin: null, baseUrl: 'http://x/', platform: 'linux', execImpl });
+        assert(runs.length === 0 && existsSync(fileOf(hin, 'run-3')), 'approval run: macOS の外では通知を出さない（カードは出す）');
+      } finally {
+        rmSync(hin, { recursive: true, force: true });
+      }
+    }
 
     // 受け箱のサーバー越し: GET /api/approvals・POST /api/approvals/<id>/choose（画面からだけ）・出たら change
     const { serveInbox } = await import('./inbox.mjs');
@@ -527,21 +555,27 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
 }
 
 // フックの入口（cos approval-hook）。標準入力の JSON を読んで approvalHook を呼ぶ。いつも終了コード 0。
-export function runApprovalHook({ inbox, stdin, env = process.env, webActive, tnBin, baseUrl }) {
+// 通知は macOS でだけ、受け箱の画面が開いていてもいつも terminal-notifier で出す（無ければ標準エラーに1行出して osascript）。
+//   execImpl・warn は自己テストで差し替える。
+export function runApprovalHook({
+  inbox, stdin, env = process.env, tnBin, baseUrl, platform = process.platform, execImpl = execFileSync,
+  warn = (s) => process.stderr.write(`${s}\n`),
+}) {
   const startMs = Date.now();
   try {
     const input = JSON.parse(stdin || '{}');
     const herdrBin = env.HERDR_BIN_PATH && existsSync(env.HERDR_BIN_PATH) ? env.HERDR_BIN_PATH : 'herdr';
+    const mac = platform === 'darwin';
     approvalHook(input, {
       inbox, env, startMs,
       herdr: env.HERDR_PANE_ID ? (args) => execFileSync(herdrBin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }) : null,
-      webActive,
-      notify: tnBin ? (a) => {
-        const { group, cmd } = tnNotifyCommand(tnBin, a, `${baseUrl}?approval=${encodeURIComponent(a.id)}`);
-        execFileSync(cmd[0], cmd[1], { stdio: 'ignore', timeout: 5000 });
+      notify: mac ? (a) => {
+        if (!tnBin) warn('cos approval-hook: terminal-notifier が PATH に無いので、承認待ちを osascript で知らせます（消えない通知にするには brew install terminal-notifier）');
+        const { group, cmd } = approvalNotifyCommand(tnBin, a, `${baseUrl}?approval=${encodeURIComponent(a.id)}`);
+        execImpl(cmd[0], cmd[1], { stdio: 'ignore', timeout: 5000 });
         return group;
       } : null,
-      unnotify: tnBin ? (group) => execFileSync(tnBin, ['-remove', group], { stdio: 'ignore', timeout: 5000 }) : null,
+      unnotify: mac && tnBin ? (group) => execImpl(tnBin, ['-remove', group], { stdio: 'ignore', timeout: 5000 }) : null,
     });
   } catch (e) {
     process.stderr.write(`cos approval-hook: ${String(e?.message ?? e).split('\n')[0]}\n`);
