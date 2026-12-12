@@ -626,6 +626,8 @@ main > .chiefs[hidden] { display: none; }
 .steps[data-stage="1"] i:nth-child(-n+2),
 .steps[data-stage="2"] i:nth-child(-n+3),
 .steps[data-stage="3"] i:nth-child(-n+4) { background: var(--accent); }
+/* 作業中の段は、構成図の作業セッションの箱（作業中＝--st-work）と同じ色にそろえる */
+.steps[data-stage="2"] i:nth-child(-n+3) { background: var(--st-work); }
 .steps[data-turn="you"] i:nth-child(4) { background: var(--ask); }
 .steps[data-turn="done"] i:nth-child(n) { background: var(--ok); } /* :nth-child(n) は data-stage の塗りに勝つため */
 .steps[data-turn="quiet"] i:nth-child(n) { background: color-mix(in srgb, var(--sub) 45%, transparent); }
