@@ -23,6 +23,7 @@
     ],
     "defaultMode": "auto"
   },
+  "cleanupPeriodDays": 60,
   "hooks": {
     "PreToolUse": [
       {
