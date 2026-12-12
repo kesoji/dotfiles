@@ -694,7 +694,8 @@ function msgRow(item) {
       h('span', { class: 'age' }),
       replies.length && !shownBelow(item, t) ? nowLine(item) : null),
     h('div', { class: 'inner' },
-      h('p', { class: 'body plain', text: item.body }),
+      // 1行だけの指示は題＝本文なので、開いたときに同じ文を2回出さない
+      (item.body || '').trim() === (item.title || '').trim() ? null : h('p', { class: 'body plain', text: item.body }),
       sentThumbs(item),
       threadTimeline(item.id),
       h('p', { class: 'reply-line' }, replyButton(item))));
