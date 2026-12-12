@@ -983,12 +983,24 @@ function jumpToItem(id) {
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1800);
 }
+// 期日の表示を「1/5(火) 以降」の形にそろえる（書き方が 2027-01-05・1/6・1/15(金) とばらばらでも）。
+// 日付は due（YYYY-MM-DD）から作り、書いた文の日付と曜日を除いた残り（以降・朝・16:30 など）を後ろに付ける。年は今日から半年より離れたときだけ。
+const WD = '日月火水木金土';
+function dueLabel(t) {
+  if (!t.due) return t.dueText || 'いつでも';
+  const [y, m, d] = t.due.split('-').map(Number);
+  const wd = WD[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  const far = state.today && Math.abs(Date.parse(`${t.due}T00:00:00Z`) - Date.parse(`${state.today}T00:00:00Z`)) > 180 * 86400000;
+  const day = `${far ? `${y}/` : ''}${m}/${d}(${wd})`;
+  const rest = String(t.dueText || '').replace(/^\s*(\d{4}[-/])?\d{1,2}[-/]\d{1,2}\s*(\([日月火水木金土]\)|（[日月火水木金土]）)?/, '').trim();
+  return rest ? `${day} ${rest}` : day;
+}
 function todoRow(r) {
   const t = r.t;
   const box = h('input', { type: 'checkbox', checked: t.done, 'aria-label': t.done ? `未完了に戻す: ${t.title}` : `済にする: ${t.title}`, title: t.done ? '未完了に戻す' : '済にする', onchange: () => todoAct(r, box.checked, box) });
   const note = dueNote(t);
   const due = t.state === 'unreadable' ? h('span', { class: 'tf-due', text: '期日が読めない', title: '頭の太字が期日でも「いつでも」でもない行です。TODO ファイルを手で直すと期日で並びます（この行の文字は変えません）' })
-    : h('span', { class: 'tf-due', title: t.dueKind ? DUE_KIND_JA[t.dueKind] : '' }, h('span', { class: 'tf-due-text', text: t.dueText || 'いつでも' }), !t.done && note && note !== t.dueText ? h('b', { text: note }) : null);
+    : h('span', { class: 'tf-due', title: t.dueKind ? DUE_KIND_JA[t.dueKind] : '' }, h('span', { class: 'tf-due-text', text: dueLabel(t), title: t.dueText && t.dueText !== dueLabel(t) ? `書いた期日: ${t.dueText}` : null }), !t.done && note && note !== t.dueText ? h('b', { text: note }) : null);
   const linked = (t.items || []).filter((id) => document.getElementById(`item-${id}`)?.classList.contains('card') || state.items.some((x) => x.id === id && x.status === 'open')); // 済んだものの1行（row）にも id があるので、カードだけ
   const talks = (t.talks || []).filter((id) => state.items.some((x) => x.id === id));
   // この行について CoS と話す（指示の入力欄へ。宛先と行の文面が入る）。話した指示があれば吹き出しと件数（押すと最新のスレッドか指示へ）
