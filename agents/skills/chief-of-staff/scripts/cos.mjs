@@ -17,6 +17,7 @@
 //   cos land <ID>
 //   cos close <ID> [--force] [--keep-branch]
 //   cos retro status | collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force] | done [--file F]
+//   cos metrics [--weeks N] [--since ISO] [--until ISO] [--no-github] [--no-save] [--json]   週ごとの仕事量の目安（成果・手間・つまずき・待ち・文脈・道具。metrics.mjs）
 //   cos periodic status | done <name> [--at ISO]   定期の見回り（cos.json の periodic）の前回と次回・実施の記録
 //   cos reorient [--hook]   （フック用）起動時は振り返りの期限を、要約・/clear のあとは CoS の立て直しの手順を文脈に戻す
 //   cos reorient --hook --known-only   （ユーザー全体の設定のフック用）chief.json にあるセッションを `cos chief` 無しで再開したときだけ戻す
@@ -91,6 +92,7 @@ import {
 import {
   TodoError, addTodoToFile, dueState, findTodo, parseTodos, readTodoFile, resolveTodoPath, setTodoDoneInFile, selfTestTodoFile, sortTodos, todoFilesOf,
 } from './todofile.mjs';
+import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
 export { resolveTodoPath };
 
 const ALERT_KINDS_DEFAULT = ['blocked', 'start-blocked', 'deploy-failed', 'stalled', 'gone', 'question'];
@@ -3436,6 +3438,18 @@ function median(xs) {
   return v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;
 }
 
+// cos metrics で数えるリポジトリ: この場所の CoS の cos.json の repos と metricsRepos（CoS の外で打てば無し）
+function metricsReposHere() {
+  try {
+    locate(startDir(), process.env.COS_DIR); // git の外なら投げる（repoCtx は終了してしまう）
+    const ctx = repoCtx();
+    const home = (p) => String(p).replace(/^~(?=$|\/)/, homedir());
+    return [ctx.main, ...Object.values(ctx.cfg.repos ?? {}), ...(ctx.cfg.metricsRepos ?? [])].map(home);
+  } catch {
+    return [];
+  }
+}
+
 function retroCollect(argv) {
   const { opt } = parseArgs(argv, ['force']);
   const ctx = repoCtx();
@@ -3532,6 +3546,19 @@ function retroCollect(argv) {
   }
   const sum = (xs, f) => xs.reduce((a, x) => a + f(x), 0);
 
+  // 仕事量の目安: 期間を含む直近 8 週。会話ログは 30 日ほどで消えるので、毎週ここに残すのが記録になる。
+  // COS_METRICS=0 で入れない（自己試験・GitHub に出られないとき）。
+  let metrics = null;
+  if (process.env.COS_METRICS !== '0') {
+    try {
+      const home = (p) => String(p).replace(/^~(?=$|\/)/, homedir());
+      const extraRepos = [ctx.main, ...Object.values(ctx.cfg.repos ?? {}), ...(ctx.cfg.metricsRepos ?? [])].map(home);
+      metrics = collectMetrics({ sinceMs: Math.min(sinceMs, weekStart(untilMs) - 7 * 7 * DAY_MS), untilMs, extraRepos, pushback: looksLikePushback });
+    } catch (e) {
+      metrics = { error: e.message };
+    }
+  }
+
   const L = [];
   L.push(`# CoS の振り返り ${localDay(untilMs)}`, '');
   L.push(`- 期間: ${fmtWhen(sinceMs)} 〜 ${fmtWhen(untilMs)}（${fmtDur(untilMs - sinceMs)}）`);
@@ -3555,6 +3582,11 @@ function retroCollect(argv) {
       L.push(`- モデル ${k}: ${xs.length} 件・追加の指示 計 ${sum(xs, (x) => x.st.sends)}・質問で停止 計 ${sum(xs, (x) => x.st.questions)}・完了まで 中央値 ${md === null ? '-' : fmtDur(md)}`);
     }
   } else L.push('- なし');
+  L.push('', '### 仕事量の目安（週ごと・cos metrics）', '');
+  L.push('<!-- 成果（PR・issue・コミット・受け箱で片付け）・ユーザーの手間（発言・手を動かした時間）・並列度・トークン。比は目安で、PR の数はリポジトリの段階で大きく揺れる。 -->');
+  if (!metrics) L.push('- 入れていません（COS_METRICS=0）');
+  else if (metrics.error) L.push(`- 集められませんでした: ${metrics.error}`);
+  else L.push(...metricsMarkdown(metrics));
   L.push('', '### これまでの改善案（同じ案を繰り返さない）', '');
   L.push(...(past.length ? past : ['- なし（最初の振り返り）']));
   L.push('', `### ユーザーの発言（${utter.length} 件＝CoS の会話 ${talkN}・受け箱の指示 ${inboxMsgs.length}・★ は訂正や問い直しらしいもの ${stars} 件＝会話 ${talkStars}・受け箱 ${inboxStars}）`, '');
@@ -5592,7 +5624,7 @@ function selfTestRetroInbox(assert) {
   try {
     const inbox = join(tmp, 'inbox');
     mkdirSync(inbox, { recursive: true });
-    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_INBOX_NOTIFY: '0' };
+    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_INBOX_NOTIFY: '0', COS_METRICS: '0' };
     delete env.COS_WORKER_ID;
     delete env.COS_ROOT;
     const me = realpathSync(locate(SKILL_DIR, env.COS_DIR).root);
@@ -5686,6 +5718,7 @@ function selfTest() {
   selfTestPendingHook(assert);
   selfTestPeriodic(assert);
   selfTestRetroInbox(assert);
+  selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
   selfTestInbox(assert);
   selfTestTodoFile(assert);
@@ -6313,6 +6346,8 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos retro collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force]
                                             期間の材料（依頼ごとの数字・CoS の会話と受け箱の指示のユーザーの発言・受け箱の答えの一言）を集めて記録の下書きを作る
   cos retro done [--file F]                 振り返りを締めて期限を進める（[未定] の改善案が残っていると断る）
+  cos metrics [--weeks N] [--since ISO] [--until ISO] [--no-github] [--no-save] [--json]
+                                            週ごとの仕事量の目安（成果・ユーザーの手間・並列度・トークン）。cos retro collect も下書きに入れる
   cos periodic status                       定期の見回り（cos.json の periodic）の前回と次回
   cos periodic done <name> [--at ISO]       定期の見回りを実施した時刻を記録する（見張りの periodic に対応したら打つ）
   cos reorient [--hook]                     （フック用）起動時・要約や /clear のあとに文脈を戻す
@@ -6373,7 +6408,7 @@ if (isMain) {
     report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, 'is-chief': cmdIsChief, answer: cmdAnswer,
     'self-test': selfTest, alert: cmdAlert,
     ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a), brief: cmdBrief,
-    inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic,
+    inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic, metrics: (a) => metricsMain(a, { pushback: looksLikePushback, extraRepos: metricsReposHere() }),
   };
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(HELP);
