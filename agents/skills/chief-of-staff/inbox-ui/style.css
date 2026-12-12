@@ -115,6 +115,8 @@ h2 small { font-weight: normal; color: var(--sub); }
 .wq-answers .age { color: var(--sub); white-space: nowrap; }
 /* 答えずに送った質問・読むだけへの返事（app.js の paintSent）。押すと送った指示へ */
 .q-sent { margin: 8px 0; }
+/* あなたの発言は枠で囲み、CoS の本文（枠なし）と見分ける */
+.q-sent li { border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--line)); border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 5%, var(--card)); border-radius: 6px; padding: 6px 10px; }
 .q-sent .q-jump { font: inherit; color: inherit; text-align: left; background: none; border: 0; padding: 0; cursor: pointer; }
 .q-sent .q-jump:hover { text-decoration: underline; }
 .meta { color: var(--sub); font-size: 12.5px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
