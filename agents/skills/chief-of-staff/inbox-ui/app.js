@@ -358,18 +358,52 @@ function draftOf(id) {
   return state.drafts.get(id);
 }
 
+// ───── 答えずに送る質問・読むだけへの返事（POST /api/messages の replyTo に項目の id） ─────
+// カードの一言の欄の文を、答えにせずに、その項目を出した CoS への指示として送る。項目は未対応のまま残る。
+// スレッドの中の項目なら、そのスレッドの続きの指示になる（replyTo＝頭・inReplyTo＝この項目）。スレッドに属さない項目なら、inReplyTo だけを持つ新しいスレッドの頭になる。
+// 欄の Enter では送らない（答えと質問のどちらか決められないため）。送るのはボタン。
+const ANSWER_KEY_HINT = 'Shift+Enter で改行・送るのはボタン';
+function questionButton(item, d, after) {
+  const b = h('button', { class: 'btn', type: 'button', text: '質問する', title: '答えずに、書いた文を CoS に送る（この項目は残る）', disabled: !d.text.trim() });
+  b.onclick = async () => {
+    const text = d.text.trim();
+    if (!text || d.sending) return;
+    d.sending = true; b.disabled = true;
+    try {
+      await api('POST', '/api/messages', { to: item.chief.dir, text, replyTo: item.id });
+      d.text = '';
+      after();
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      d.sending = false; b.disabled = !d.text.trim(); refresh();
+    }
+  };
+  return b;
+}
+// この項目への返事（あなたが送った指示）。カードと1行の中に、送った順に「送った（CoS は未読）→ CoS が読んだ」で並べる。押すとその指示へ
+const sentAbout = (id) => state.items.filter((m) => m.kind === 'message' && m.inReplyTo === id && m.status !== 'withdrawn').sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+function paintSent(el, item) {
+  const ul = el.querySelector('.q-sent');
+  if (!ul) return;
+  ul.replaceChildren(...sentAbout(item.id).map((m) => h('li', { class: m.status === 'open' ? 'pending' : '' },
+    h('button', { class: 'wa-t q-jump', type: 'button', title: '送った指示へ', text: m.body, onclick: () => (m.replyTo ? jumpToItem(m.id) : jumpToTalk(m.id)) }),
+    h('span', { class: 'state', text: msgState(m) }),
+    h('span', { class: 'age', text: ago(m.createdAt) }))));
+}
+
 function askCard(item, inPop = false) {
   const d = draftOf(item.id);
   const opts = item.options || [];
-  const send = h('button', { class: 'btn primary', type: 'submit', text: '返す', title: `Enter か ${MOD_ENTER} でも返せる` });
+  const send = h('button', { class: 'btn primary', type: 'submit', text: '返す' });
   const text = autoText({
     value: d.text,
     placeholder: opts.length ? (item.freeText ? '一言（任意）。選ばずに文章だけで返してもよい' : '一言（任意）') : '返事を書く',
     label: '一言',
     oninput: (v) => { d.text = v; sync(); },
-    onsubmit: () => form.requestSubmit(),
   });
-  const sync = () => { send.disabled = !(d.choice || (item.freeText && d.text.trim())); };
+  const ask = questionButton(item, d, () => { text.value = ''; grow(text); sync(); });
+  const sync = () => { send.disabled = !(d.choice || (item.freeText && d.text.trim())); ask.disabled = d.sending || !d.text.trim(); };
   const form = h('form', {
     onsubmit: (e) => {
       e.preventDefault();
@@ -382,36 +416,40 @@ function askCard(item, inPop = false) {
     h('input', { type: 'radio', name: `opt-${item.id}`, value: o.key, checked: d.choice === o.key, onchange: () => { d.choice = o.key; sync(); } }),
     h('span', {}, h('span', { class: 'label', text: o.label }), o.key === item.recommend ? h('span', { class: 'rec', text: '★ おすすめ' }) : null),
     o.detail ? h('span', { class: 'detail', text: o.detail }) : null))) : null,
-  h('div', { class: 'reply' }, text, send, h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' })));
+  h('div', { class: 'reply' }, text, send, ask, h('span', { class: 'key-hint', text: ANSWER_KEY_HINT })));
   sync();
-  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), form));
+  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), h('ul', { class: 'wq-answers q-sent' }), form));
 }
 
 function reviewCard(item, inPop = false) {
-  // 一言は承認でも差し戻しでも書ける（承認は任意・差し戻しは必須）。Enter は承認と差し戻しのどちらか決められないので送らない。
+  // 一言は承認でも差し戻しでも書ける（承認は任意・差し戻しは必須）。Enter は承認・差し戻し・質問のどれか決められないので送らない。
   const d = draftOf(item.id);
   const reply = h('div', { class: 'reply' });
   const draw = () => {
     const approve = h('button', { class: 'btn primary', type: 'button', text: '承認', onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'approve', text: d.text.trim() || null }); } });
     const reject = h('button', { class: 'btn danger', type: 'button', text: '差し戻す', title: '差し戻すには一言が要ります', disabled: !d.text.trim(), onclick: () => { approve.disabled = true; reject.disabled = true; act(item.id, 'answer', { choice: 'reject', text: d.text.trim() }); } });
-    const ta = autoText({ value: d.text, placeholder: '一言（承認は任意・差し戻すときは理由や直してほしい点）', label: '一言', oninput: (v) => { d.text = v; reject.disabled = !d.text.trim(); } });
-    reply.replaceChildren(ta, approve, reject, h('span', { class: 'key-hint', text: 'Shift+Enter で改行・送るのはボタン' }));
+    const ask = questionButton(item, d, draw);
+    const ta = autoText({ value: d.text, placeholder: '一言（承認は任意・差し戻すときは理由や直してほしい点）', label: '一言', oninput: (v) => { d.text = v; reject.disabled = !d.text.trim(); ask.disabled = d.sending || !d.text.trim(); } });
+    reply.replaceChildren(ta, approve, reject, ask, h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }));
   };
   draw();
-  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
+  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), h('ul', { class: 'wq-answers q-sent' }), reply));
 }
 
-// やること: 「やった」（一言は任意）と「できない…」（コメント必須）。押すまで受け箱に残る。
+// やること: 「やった」（一言は任意）と「できない…」（コメント必須）と「質問する」。押すまで受け箱に残る。
+// 一言の欄の Enter では送らない（書いた文が結果なのか質問なのか決められないため。前は Enter で「やった」になっていた）。
 function todoCard(item, inPop = false) {
   const d = draftOf(item.id);
   const reply = h('div', { class: 'reply' });
   const draw = () => {
     if (!d.rejecting) {
-      const done = h('button', { class: 'btn primary', type: 'button', text: 'やった', title: `Enter か ${MOD_ENTER} でも送れる`, onclick: () => { done.disabled = true; act(item.id, 'answer', { choice: 'done', text: d.text.trim() || null }); } });
-      const ta = autoText({ value: d.text, placeholder: '一言（任意・結果など）', label: '一言', oninput: (v) => { d.text = v; }, onsubmit: () => { if (d.text.trim()) done.click(); } }); // 空の Enter で「やった」にしない（押すのはボタン）
+      const done = h('button', { class: 'btn primary', type: 'button', text: 'やった', onclick: () => { done.disabled = true; act(item.id, 'answer', { choice: 'done', text: d.text.trim() || null }); } });
+      const ask = questionButton(item, d, draw);
+      const ta = autoText({ value: d.text, placeholder: '一言（任意・結果など）', label: '一言', oninput: (v) => { d.text = v; ask.disabled = d.sending || !d.text.trim(); } });
       reply.replaceChildren(ta, done,
         h('button', { class: 'btn danger', type: 'button', text: 'できない…', onclick: () => { d.rejecting = true; draw(); reply.querySelector('textarea').focus(); } }),
-        h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' }));
+        ask,
+        h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }));
       return;
     }
     const send = h('button', { class: 'btn danger', type: 'button', text: 'できないと返す', title: `Enter か ${MOD_ENTER} でも送れる`, disabled: !d.text.trim(), onclick: () => { send.disabled = true; act(item.id, 'answer', { choice: 'cannot', text: d.text.trim() }); } });
@@ -420,7 +458,7 @@ function todoCard(item, inPop = false) {
       h('span', { class: 'key-hint', text: 'Enter で送る・Shift+Enter で改行' }));
   };
   draw();
-  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), reply));
+  return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), h('ul', { class: 'wq-answers q-sent' }), reply));
 }
 
 function answerSummary(item) {
@@ -437,7 +475,7 @@ function row(item, compact = false) {
       h('span', { class: 't' }, refLinks(item.title, item.repo)),
       h('span', { class: 'state' }),
       h('span', { class: 'age' })),
-    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), compact && rootOf(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
+    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), h('ul', { class: 'wq-answers q-sent' }), canReply(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
   el.addEventListener('toggle', () => {
     if (el.open) state.openRows.add(item.id); else state.openRows.delete(item.id);
     const cur = state.items.find((x) => x.id === item.id);
@@ -457,6 +495,9 @@ const CARD_OF = { ask: askCard, review: reviewCard, todo: todoCard };
 // 送った指示の行と、その中の CoS の項目（読むだけ・締めの報告）に「返事する」を付ける。押すとモーダルが開き、元の指示と同じ CoS への続きの指示（POST /api/messages の replyTo）として送る。
 // 入力欄は指示の入力欄と同じ（画像は Cmd+V・ドラッグ・「画像」ボタン。Enter か ⌘Enter で送る・Esc で閉じる）。書きかけは相手の項目ごとに覚える。
 const rootOf = (x) => (x.kind === 'message' && !x.replyTo ? x : state.items.find((y) => y.id === x.replyTo && y.kind === 'message'));
+// スレッドに属さない CoS の項目（読むだけ・済んだ要返事など）にも返事できる。送った指示が、その項目を起点にした新しいスレッドの頭になる（inReplyTo）
+const LOOSE_REPLY_KINDS = ['ask', 'review', 'todo', 'tell'];
+const canReply = (x) => x.status !== 'withdrawn' && (Boolean(rootOf(x)) || LOOSE_REPLY_KINDS.includes(x.kind));
 function replyButton(target) {
   return h('button', { class: 'btn reply-btn', type: 'button', text: '返事する', title: 'この件への続きの指示を、その場で書いて送る', onclick: () => openReplyModal(target) });
 }
@@ -506,13 +547,13 @@ function openMessageModal({ key, heading, chief, note, quote, placeholder, label
 }
 function openReplyModal(target) {
   const root = rootOf(target);
-  if (!root) { showError('元の指示が見つかりません'); return; }
+  if (!root && !canReply(target)) { showError('元の指示が見つかりません'); return; }
   const quoteBody = String(target.body || '').trim();
   const quote = h('blockquote', { class: 'rm-quote' },
     h('p', { class: 'rm-qhead' }, target.kind === 'message' ? 'あなたの指示' : [chiefTag(target.chief.name), ` の${KIND_JA[target.kind] || target.kind}`], `「${target.title}」`),
     quoteBody && target.kind !== 'message' ? h('p', { class: 'rm-qbody', text: quoteBody.length > 280 ? `${quoteBody.slice(0, 280)}…` : quoteBody }) : null);
   openMessageModal({
-    key: `reply:${target.id}`, heading: '返事する', chief: root.chief, note: `元の指示「${root.title}」の続き`, quote,
+    key: `reply:${target.id}`, heading: '返事する', chief: root ? root.chief : target.chief, note: root ? `元の指示「${root.title}」の続き` : null, quote,
     placeholder: '返事を書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ）', label: 'CoS への返事', extra: { replyTo: target.id },
   });
 }
@@ -647,7 +688,7 @@ function msgRow(item) {
   const det = h('details', { class: 'row msg', open: state.openCards.has(key) },
     h('summary', {},
       h('span', { class: 'who' }, '→ ', chiefTag(item.chief.name)),
-      h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, item.title),
+      h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, aboutMark(item), item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, item.title),
       stepsBar(),
       h('span', { class: 'state' }),
       h('span', { class: 'age' }),
@@ -669,6 +710,12 @@ function msgRow(item) {
   el._parts = parts;
   return el;
 }
+// スレッドに属さない項目への返事から始まった指示の、相手の項目の印（頭の行の題の前）
+function aboutMark(item) {
+  if (item.replyTo || !item.inReplyTo) return null;
+  const x = state.items.find((y) => y.id === item.inReplyTo);
+  return h('span', { class: 'todo-mark about-mark', title: `${x ? KIND_JA[x.kind] || x.kind : '項目'}「${x ? x.title : item.inReplyTo}」への返事`, text: `↩ ${x ? x.title : item.inReplyTo}` });
+}
 // いまの番の1行が指す項目が、行の下にカードか1行で出ているか（出ていれば番の1行は出さない＝同じ題を2回並べない）
 function shownBelow(item, t) {
   const s = stateOf(item);
@@ -687,7 +734,7 @@ function touchMsg(el, item) {
     if (x) touch(pe, x);
   }
 }
-const msgSig = (x) => { const t = state.threads.get(x.id); return JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.body, r.status, r.answer, r.closes || false]), t ? [t.focus.map(cardSig), t.unread.map(rowSig)] : null, nowText(x), msgTurn(x)]); };
+const msgSig = (x) => { const t = state.threads.get(x.id); return JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, x.inReplyTo || null, x.inReplyTo ? state.items.find((y) => y.id === x.inReplyTo)?.title ?? null : null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.body, r.status, r.answer, r.closes || false]), t ? [t.focus.map(cardSig), t.unread.map(rowSig)] : null, nowText(x), msgTurn(x)]); };
 
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };
 const workerStatusText = (w) => (w.state !== 'running' ? w.state : (WORKER_STATUS[w.status] || w.status || '?'));
@@ -975,6 +1022,7 @@ function touch(el, item) {
   }
   const age = el.querySelector('.age');
   if (age) age.textContent = ago(item.status === 'open' ? item.createdAt : (item.answer?.at || item.readAt || item.withdrawnAt || item.createdAt));
+  paintSent(el, item);
   if (el.classList.contains('card')) {
     const stale = isStale(item);
     el.classList.toggle('stale', stale);

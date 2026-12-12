@@ -4508,8 +4508,16 @@ function answeredLine(ev) {
 }
 
 // 続きの指示（スレッドへの返事）の案内: どの指示の続きか・相手の項目（1行）と、元の指示の本文の引用（CoS が前の文脈を探さなくて済むように）
+// スレッドに属さない項目への返事（replyTo なし・inReplyTo だけ）は、どの項目への返事・質問か（未対応なら、項目は答えを待っていること）を出す
+const WAIT_ITEM_KINDS = ['ask', 'review', 'todo'];
+function inReplyToHead(ev) {
+  const what = `${ev.inReplyToKind ? `${KIND_LABEL[ev.inReplyToKind] ?? ev.inReplyToKind} ` : '項目 '}${ev.inReplyTo}${ev.inReplyToTitle ? `「${ev.inReplyToTitle}」` : ''}`;
+  const waiting = WAIT_ITEM_KINDS.includes(ev.inReplyToKind) && ev.inReplyToStatus === 'open';
+  return `${what}への${waiting ? '質問（ユーザーはこの項目にまだ答えていない。項目は未対応のまま答えを待つので、取り下げや出し直しはしない）' : '返事'}`;
+}
 function followupHead(ev) {
-  if (!ev.replyTo) return '';
+  if (!ev.replyTo) return ev.inReplyTo ? `（${inReplyToHead(ev)}。答えは --reply-to ${ev.id} で、この指示を頭にした新しいスレッドになる。項目の本文は cos inbox show ${ev.inReplyTo}）` : '';
+  if (WAIT_ITEM_KINDS.includes(ev.inReplyToKind) && ev.inReplyToStatus === 'open') return `（指示 ${ev.replyTo}${ev.replyToTitle ? `「${ev.replyToTitle}」` : ''} のスレッドの、${inReplyToHead(ev)}。答えは --reply-to ${ev.replyTo} で、元のスレッドにつながる）`;
   const target = ev.inReplyTo ? `・返事した相手は ${ev.inReplyToKind ? `${KIND_LABEL[ev.inReplyToKind] ?? ev.inReplyToKind} ` : ''}${ev.inReplyToTitle ? `「${ev.inReplyToTitle}」` : ''}（${ev.inReplyTo}）` : '';
   return `（指示 ${ev.replyTo}${ev.replyToTitle ? `「${ev.replyToTitle}」` : ''} の続き（スレッドへの返事）${target}。返事は --reply-to ${ev.replyTo} で、元のスレッドにつながる）`;
 }
@@ -5907,6 +5915,14 @@ async function selfTest() {
     assert(fev.replyTo === 'r1' && fev.inReplyTo === 't1' && fev.inReplyToTitle === '足しました' && fev.replyToText === root.body, 'inbox: 続きの指示の出来事は replyTo と相手の項目を持つ');
     const fl = messageStreamLines(fev);
     assert(fl.includes('指示 r1「元の題」 の続き（スレッドへの返事）') && fl.includes('「足しました」（t1）') && fl.includes('> 元の本文') && fl.includes('> 返事') && fl.includes('--reply-to r1') && messageLine(fev).includes('指示 r1') && !messageStreamLines(mev).includes('続き'), `inbox: 続きの指示の案内に元の指示と相手の項目の引用 ${fl}`);
+    const lt = { id: 'td1', kind: 'todo', title: 'MCP を試す', status: 'open' };
+    const qev = messageEvent({ id: 'q1', kind: 'message', title: 'main に入ってる？', body: 'main に入ってる？', createdAt: 'T', inReplyTo: 'td1' }, [lt]);
+    const ql = messageStreamLines(qev);
+    assert(!qev.replyTo && qev.inReplyToStatus === 'open' && ql.includes('やること td1「MCP を試す」への質問') && ql.includes('未対応のまま') && ql.includes('--reply-to q1') && messageLine(qev).includes('cos inbox show td1'), `inbox: スレッドに属さない項目への質問の案内 ${ql}`);
+    const rl = messageLine(messageEvent({ id: 'q2', kind: 'message', title: 'x', body: 'x', createdAt: 'T', inReplyTo: 't9' }, [{ id: 't9', kind: 'tell', title: '知らせ', status: 'read' }]));
+    assert(rl.includes('読むだけ t9「知らせ」への返事') && !rl.includes('未対応のまま'), `inbox: 読むだけへの返事の案内 ${rl}`);
+    const tql = messageLine(messageEvent({ id: 'q3', kind: 'message', title: 'x', body: 'x', createdAt: 'T', replyTo: 'r1', inReplyTo: 'td1' }, [root, lt]));
+    assert(tql.includes('指示 r1「元の題」 のスレッドの、やること td1「MCP を試す」への質問') && tql.includes('--reply-to r1'), `inbox: スレッドの中の項目への質問の案内 ${tql}`);
     const iev = messageEvent({ id: 'm2', title: '題', body: '題', createdAt: 'T', images: [{ path: '/x/files/m2/1.png', type: 'image/png', size: 3 }] });
     assert(iev.images.join() === '/x/files/m2/1.png' && messageLine(iev).includes('画像 1 枚') && messageLine(iev).includes('/x/files/m2/1.png'), 'inbox: 画像付きの指示は、出来事と案内に絶対パスを出す');
   }

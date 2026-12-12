@@ -518,8 +518,10 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
     answer: null,
     supersedes: null,
     ...(todoLine ? { todoLine: { file: String(todoLine.file), id: String(todoLine.id), title: String(todoLine.title ?? '') } } : {}),
-    // スレッドへの返事（続きの指示）: replyTo は元の指示（スレッドの頭）の id、inReplyTo は返事した相手の項目の id（頭と同じなら持たない）
-    ...(replyTo ? { replyTo: String(replyTo), ...(inReplyTo && inReplyTo !== replyTo ? { inReplyTo: String(inReplyTo) } : {}) } : {}),
+    // スレッドへの返事（続きの指示）: replyTo は元の指示（スレッドの頭）の id、inReplyTo は返事した相手の項目の id（頭と同じなら持たない）。
+    // スレッドに属さない項目への返事（カードからの質問・読むだけへの返事）は replyTo を持たず inReplyTo だけを持つ（この指示が新しいスレッドの頭になる）
+    ...(replyTo ? { replyTo: String(replyTo) } : {}),
+    ...(inReplyTo && inReplyTo !== replyTo ? { inReplyTo: String(inReplyTo) } : {}),
     ...(intent ? { intent } : {}),
     ...(briefLine ? { briefLine: { item: String(briefLine.item), line: String(briefLine.line), section: String(briefLine.section), text: String(briefLine.text), ...(briefLine.slack ? { slack: String(briefLine.slack) } : {}) } } : {}),
   };
@@ -621,7 +623,8 @@ export function unackedFor(items, chiefDir) {
 
 // 見張りの出来事（指示が届いた）。
 // 画像を貼った指示なら images に絶対パスを並べる（CoS は Read ツールで読む）。
-// 続きの指示（replyTo 付き）には、元の指示（replyTo・replyToTitle・replyToText）と返事した相手の項目（inReplyTo・inReplyToTitle）を添える
+// 続きの指示（replyTo 付き）には、元の指示（replyTo・replyToTitle・replyToText）を添える。返事した相手の項目（inReplyTo・inReplyToTitle・inReplyToKind・inReplyToStatus）は、
+// スレッドに属さない項目への返事（replyTo なし）でも添える
 // （CoS が前の文脈を探さなくて済むように）。相手の項目を引くため、受け箱の全項目 items を渡す。
 export function messageEvent(item, items = null) {
   const ev = { event: 'message', id: item.id, title: item.title, text: item.body, at: item.createdAt };
@@ -634,11 +637,11 @@ export function messageEvent(item, items = null) {
     const byId = (id) => (items || []).find((x) => x.id === id);
     const root = byId(item.replyTo);
     if (root) { ev.replyToTitle = root.title; ev.replyToText = root.body; }
-    if (item.inReplyTo) {
-      ev.inReplyTo = item.inReplyTo;
-      const t = byId(item.inReplyTo);
-      if (t) { ev.inReplyToTitle = t.title; ev.inReplyToKind = t.kind; }
-    }
+  }
+  if (item.inReplyTo) {
+    ev.inReplyTo = item.inReplyTo;
+    const t = (items || []).find((x) => x.id === item.inReplyTo);
+    if (t) { ev.inReplyToTitle = t.title; ev.inReplyToKind = t.kind; ev.inReplyToStatus = t.status; }
   }
   return ev;
 }
@@ -1032,6 +1035,9 @@ export function createItem(dir, input, opts = {}) {
 // images は画面から届いた画像（decodeImages の入力の形）。<受け箱>/files/<id>/ に書き、項目の images に { path, type, size, name } を持たせる。
 // replyTo は、スレッドの中の項目の id（元の指示でも、その返事の項目でも）。元の指示（頭）に寄せて replyTo、相手の項目を inReplyTo に持つ。
 // 元の指示は、同じ CoS 宛てのものだけ。
+// スレッドに属さない CoS の項目（要返事・確認依頼・やること・読むだけ。取り下げたものは除く）の id なら、replyTo は持たず inReplyTo だけを持つ
+// （答えずに送る質問・読むだけへの返事。この指示が新しいスレッドの頭になる）。相手の項目は、同じ CoS が出したものだけ。答えの扱い（status）は変えない。
+const LOOSE_REPLY_KINDS = ['ask', 'review', 'todo', 'tell'];
 export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null, replyTo = null, intent = null, briefLine = null }, opts = {}) {
   const imgs = decodeImages(images);
   return withInboxLock(dir, () => {
@@ -1040,8 +1046,13 @@ export function createMessage(dir, { chief, text, worker = null, images = null, 
     if (replyTo) {
       const target = getItem(dir, String(replyTo));
       root = target.kind === 'message' ? (target.replyTo ? getItem(dir, target.replyTo) : target) : (target.replyTo ? getItem(dir, target.replyTo) : null);
-      if (!root || root.kind !== 'message') throw new InboxError(400, `${target.id} はスレッドの項目ではありません（返事できるのは、元の指示につながる項目）`);
-      if (!sameDir(root.chief?.dir, chief.dir)) throw new InboxError(400, `${root.id} は別の CoS（${root.chief?.name}）宛ての指示です`);
+      if (!root && LOOSE_REPLY_KINDS.includes(target.kind)) {
+        if (target.status === 'withdrawn') throw new InboxError(400, `${target.id} は取り下げられた項目です`);
+        if (!sameDir(target.chief?.dir, chief.dir)) throw new InboxError(400, `${target.id} は別の CoS（${target.chief?.name}）が出した項目です`);
+      } else {
+        if (!root || root.kind !== 'message') throw new InboxError(400, `${target.id} には返事できません（返事できるのは、元の指示につながる項目と、CoS が出した要返事・確認依頼・やること・読むだけ）`);
+        if (!sameDir(root.chief?.dir, chief.dir)) throw new InboxError(400, `${root.id} は別の CoS（${root.chief?.name}）宛ての指示です`);
+      }
       inReplyTo = target.id;
     }
     const bl = briefLine ? briefLineRef(dir, briefLine, chief.dir) : null;
@@ -1243,7 +1254,7 @@ function closedAt(x) {
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示・課題リストとタスクリストのリンクとサマリ＝lists）
 //   GET  /api/lists/file?to=<dir>&list=<kind>:<id>   課題リスト・タスクリストの local-md の中身（その CoS の cos.json にあるファイルだけ）
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
-//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。to は元の指示と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
+//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
 //   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）。
@@ -2285,8 +2296,6 @@ export function selfTestInbox(assert) {
         const f3 = capi('POST', '/api/messages', { body: { to: dA, text: '続きの指示への返事', replyTo: f2.id } }).json;
         assert(f3.replyTo === m4.id && f3.inReplyTo === f2.id, 'inbox followup: 続きの指示への返事も元の指示（頭）に寄る');
         assert(capi('POST', '/api/messages', { body: { to: dB, text: 'x', replyTo: c4.id } }).status === 400 && capi('POST', '/api/messages', { body: { to: dA, text: 'x', replyTo: 'nope' } }).status === 404 && capi('POST', '/api/messages', { body: { to: dA, text: 'x', replyTo: orphan.id } }).status === 404, 'inbox followup: 別の CoS 宛て・無い項目は断る');
-        const lo = createItem(dir, { kind: 'tell', chief: cA, title: '指示につながらない知らせ' });
-        assert(capi('POST', '/api/messages', { body: { to: dA, text: 'x', replyTo: lo.id } }).status === 400, 'inbox followup: スレッドにつながらない項目には返事できない');
         const st = threadState(m4, threadLog(itemsNow(), m4.id), Date.parse(f3.createdAt) + 1000);
         assert(st.turn === 'cos' && st.why === 'followup' && st.item.id === f3.id, `inbox followup: 完了していたスレッドも「CoS の番」に戻る ${JSON.stringify(st)}`);
         const T6 = buildThreads(itemsNow(), {});
@@ -2298,6 +2307,24 @@ export function selfTestInbox(assert) {
         assert(!('replyTo' in messageEvent(m4, itemsNow())) && messagesFor(itemsNow(), dA).some((x) => x.id === f1.id), 'inbox followup: 通常の指示の出来事は変わらず、続きの指示は見張りが拾う');
         const rr = createItem(dir, { kind: 'tell', chief: cA, title: '続きへの返事', replyTo: f1.id });
         assert(rr.replyTo === m4.id && getItem(dir, f1.id).status === 'read' && getItem(dir, f2.id).status === 'open', 'inbox followup: --reply-to に続きの指示の id を渡すと元のスレッドに寄り、その続きの指示は既読になる');
+        // スレッドに属さない項目への返事（読むだけへの返事・答えずに送る質問）: replyTo は持たず inReplyTo だけ。項目はそのまま。新しいスレッドの頭になる
+        const lo = createItem(dir, { kind: 'tell', chief: cA, title: '指示につながらない知らせ' });
+        const lr = capi('POST', '/api/messages', { body: { to: dA, text: 'これは何の話？', replyTo: lo.id } });
+        assert(lr.status === 200 && lr.json.kind === 'message' && !('replyTo' in lr.json) && lr.json.inReplyTo === lo.id && getItem(dir, lo.id).status === 'open', `inbox followup: スレッドに属さない読むだけへの返事は inReplyTo だけ ${JSON.stringify(lr.json)}`);
+        const lt = createItem(dir, { kind: 'todo', chief: cA, title: 'つながらないやること' });
+        const lq = capi('POST', '/api/messages', { body: { to: dA, text: 'main に入ってるんじゃないの？', replyTo: lt.id } }).json;
+        assert(lq.inReplyTo === lt.id && !('replyTo' in lq) && getItem(dir, lt.id).status === 'open' && getItem(dir, lt.id).answer === null, 'inbox followup: やることに答えずに質問を送っても、項目は未対応のまま');
+        const lqe = messageEvent(getItem(dir, lq.id), itemsNow());
+        assert(lqe.inReplyTo === lt.id && lqe.inReplyToTitle === lt.title && lqe.inReplyToKind === 'todo' && lqe.inReplyToStatus === 'open' && !('replyTo' in lqe), `inbox followup: スレッドに属さない項目への返事の出来事にも相手の項目 ${JSON.stringify(lqe)}`);
+        const la = createItem(dir, { kind: 'tell', chief: cA, title: '質問への答え', replyTo: lq.id });
+        assert(la.replyTo === lq.id && getItem(dir, lq.id).status === 'read' && buildThreads(itemsNow(), {}).byRoot.get(lq.id)?.items.some((x) => x.id === la.id), 'inbox followup: その返事に --reply-to で答えると、返事を頭にしたスレッドになる');
+        const td4 = d4; // スレッドの中のやること（m4 につながる）
+        const tq = capi('POST', '/api/messages', { body: { to: dA, text: 'これは前の件と同じ？', replyTo: td4.id } }).json;
+        assert(tq.replyTo === m4.id && tq.inReplyTo === td4.id, 'inbox followup: スレッドの中の項目への質問は、そのスレッドの続きの指示になる');
+        assert(capi('POST', '/api/messages', { body: { to: dB, text: 'x', replyTo: lo.id } }).status === 400, 'inbox followup: 別の CoS が出した項目には、その CoS 以外へ返事できない');
+        const lw = createItem(dir, { kind: 'tell', chief: cA, title: '取り下げる知らせ' });
+        withdrawItem(dir, lw.id);
+        assert(capi('POST', '/api/messages', { body: { to: dA, text: 'x', replyTo: lw.id } }).status === 400, 'inbox followup: 取り下げた項目には返事できない');
         assert(replyTarget(dir, f3.id, dA).id === m4.id, 'inbox followup: replyTarget は頭の指示を返す');
         for (const x of [f1, f2, f3]) ackItem(dir, x.id);
         readItem(dir, rr.id);
