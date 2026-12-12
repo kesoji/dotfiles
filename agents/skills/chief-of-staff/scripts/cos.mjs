@@ -5059,11 +5059,11 @@ async function cmdIssue(kind, argv) {
     }
   };
   if (sub === 'lists') {
-    if (opt.json) return console.log(JSON.stringify(lists.map((l) => ({ id: l.id, type: l.type, description: l.description, fromTodoFiles: l.fromTodoFiles || undefined })), null, 2));
+    if (opt.json) return console.log(JSON.stringify(lists.map((l) => ({ id: l.id, type: l.type, description: l.description, rules: l.rules || undefined, fromTodoFiles: l.fromTodoFiles || undefined })), null, 2));
     if (!lists.length) return console.log(`${word}リストはありません（${ctx.cfgFile} の ${key}）`);
     console.log(`${word}リスト（${lists.length}）:`);
-    for (const l of lists) console.log(`  ${l.id.padEnd(16)} ${l.type.padEnd(8)} ${l.description}`);
-    console.log(`（どれに載せるか迷ったら、description を読んでも決まらなければユーザーに聞く。項目: cos ${kind} fields <id>）`);
+    for (const l of lists) console.log(`  ${l.id.padEnd(16)} ${l.type.padEnd(8)} ${l.description}${l.rules ? `\n  ${''.padEnd(25)}使い分け: ${l.rules}` : ''}`);
+    console.log(`（使い分けのドキュメントがあるリストは、載せる前にそれを読む。description・使い分けを読んでも決まらなければユーザーに聞く。項目: cos ${kind} fields <id>）`);
     return undefined;
   }
   if (sub === 'fields') return console.log(fieldsText(pick(pos[0])));

@@ -2,7 +2,7 @@
 // `cos spawn` の関所（能動的な仕事は課題に紐づける）が使う。
 //
 // リストの形（issueLists・taskLists の1要素。共通）:
-//   { id, type: "local-md" | "notion" | "github", description, fields: [...], notes?,
+//   { id, type: "local-md" | "notion" | "github", description, fields: [...], notes?, rules?,
 //     local-md: file
 //     notion:   database（ID か URL）か dataSource（データソースの ID）・tokenCommand か tokenEnv・filter?・closed?
 //     github:   repo（owner/name）・labels? }
@@ -12,6 +12,9 @@
 // filter: { <fields の name>: 値 | [値...] }。同じ DB を絞り込んだリスト（例: プロジェクトの列が X の行だけ）。
 //   list はこの値で絞り込み、add はこの値を必ず入れる（違う値を --field で渡すと書かずに止まる）。
 // closed: { field: <fields の name>, values: [...] }（notion）。list --open で外す行。
+// rules: このリストの使い分け（何を課題にし何をタスクにするか・状態の意味など）を決めた、関係者で共有するドキュメント。
+//   URL（チームの Notion のページなど）か、ファイルのパス（~ 可・相対なら cos.json のあるディレクトリから）。
+//   同じ DB でもプロジェクト・チームで使い分けが違うので、正はそこに置き、description は要約にとどめる。
 //
 // 秘密: notion のトークンは tokenCommand（例 `op read op://…`）の標準出力か、tokenEnv の環境変数から読み、変数に持つだけ。
 // 標準出力・ログ・エラー文に出さない（このファイルの関数はトークンを返さず、エラーにも含めない）。
@@ -87,6 +90,8 @@ function parseList(raw, kind, { base, home }) {
   if (raw.count != null && typeof raw.count !== 'boolean') throw new Error(`${where}: count は true か false（画面に件数を出すか）`);
   list.url = raw.url ?? null;
   list.count = raw.count !== false;
+  if (raw.rules != null && (typeof raw.rules !== 'string' || !raw.rules.trim())) throw new Error(`${where}: rules は文字列（使い分けを決めた共有ドキュメントの URL かファイルのパス）`);
+  list.rules = raw.rules == null ? null : /^https?:\/\//.test(raw.rules.trim()) ? raw.rules.trim() : resolveTodoPath(raw.rules.trim(), base, home);
   if (raw.type === 'local-md') {
     if (typeof raw.file !== 'string' || !raw.file) throw new Error(`${where}: local-md には file（Markdown のファイル）が要ります`);
     list.file = resolveTodoPath(raw.file, base, home);
@@ -320,7 +325,7 @@ export function spawnGate(issueLists, opt, { exists = null } = {}) {
     if (r.length < 4) return { error: '--reactive には理由を書く（例: --reactive "ユーザーの直接の依頼: ○○の調査"・"問い合わせ対応: ○○さんから"）' };
     return { link: { reactive: r } };
   }
-  const lines = issueLists.map((l) => `  ${l.id}（${l.type}）: ${l.description}`).join('\n');
+  const lines = issueLists.map((l) => `  ${l.id}（${l.type}）: ${l.description}${l.rules ? `\n    使い分け: ${l.rules}` : ''}`).join('\n');
   if (!hasIssue) {
     return {
       error: `この CoS は課題リストを持っています。能動的な仕事は課題に紐づけて立てる: --issue <リストの id>:<ref>\n`
@@ -708,6 +713,7 @@ export async function checkList(list, io = defaultIo()) {
   const errors = [];
   const warnings = [];
   const info = [];
+  if (list.rules && !/^https?:\/\//.test(list.rules) && !existsSync(list.rules)) errors.push(`rules（使い分けのドキュメント）のファイルがありません: ${list.rules}`);
   try {
     if (list.type === 'local-md') {
       if (!existsSync(list.file)) errors.push(`ファイルがありません: ${list.file}`);
@@ -878,6 +884,7 @@ export function localRefMissing(list, ref, today) {
 
 export function fieldsText(list) {
   const L = [`${list.id}（${KIND_WORD[list.kind]}・${list.type}）: ${list.description}`];
+  if (list.rules) L.push(`  使い分け: ${list.rules}（載せる前に読む。description より優先）`);
   if (list.type === 'local-md') L.push(`  ファイル: ${list.file}`);
   if (list.type === 'github') L.push(`  リポジトリ: ${list.repo}${list.labels.length ? `・ラベル ${list.labels.join(',')}（add で付く）` : ''}`);
   if (list.type === 'notion') L.push(`  Notion: ${list.dataSource ? `データソース ${list.dataSource}` : `DB ${list.database}`}`);
@@ -942,6 +949,12 @@ export async function selfTestIssueLists(assert) {
   // 同じ DB を絞り込み違いで2つのリストにできる
   const two = P([notionRaw(), notionRaw({ id: 'proj-x', description: 'プロジェクト X の課題', filter: { team: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } })]);
   assert(two.length === 2 && two[0].database === two[1].database, 'lists: 同じ DB を指す複数のリストを許す');
+  // rules: 使い分けを決めた共有ドキュメント（URL かパス）。fields と関所の一覧に出る
+  const ruled = P([notionRaw({ rules: 'https://www.notion.so/x/Team-rules-1' }), notionRaw({ id: 'loc', rules: 'docs/rules.md' })]);
+  assert(ruled[0].rules === 'https://www.notion.so/x/Team-rules-1' && ruled[1].rules === `${base}/docs/rules.md` && corp.rules === null, `lists: rules は URL のまま・パスは cos.json から ${JSON.stringify(ruled.map((l) => l.rules))}`);
+  throws(() => P([notionRaw({ rules: 3 })]), /rules は文字列/, 'lists: rules が文字列でなければ止める');
+  assert(/使い分け: https:\/\/www\.notion\.so\/x\/Team-rules-1/.test(fieldsText(ruled[0])) && !/使い分け/.test(fieldsText(corp)), 'fields: rules があれば使い分けの行を出す');
+  assert(/使い分け: https/.test(spawnGate([ruled[0]], {}).error), 'gate: 課題リストの一覧に使い分けを出す');
   // todoFiles はタスクリストの local-md として読める
   const tasks = P([], 'task', { todoFiles: ['TODO.md'] });
   assert(tasks.length === 1 && tasks[0].id === 'todo' && tasks[0].file === `${base}/TODO.md` && tasks[0].fields[0].as === 'due', `lists: todoFiles は local-md のタスクリスト「todo」になる ${JSON.stringify(tasks[0])}`);
