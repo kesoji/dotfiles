@@ -28,6 +28,7 @@ import {
 export const LIST_TYPES = ['local-md', 'notion', 'github'];
 export const FIELD_TYPES = ['title', 'text', 'select', 'multi_select', 'status', 'date', 'number', 'checkbox', 'url', 'email', 'people', 'relation'];
 const MULTI = new Set(['multi_select', 'people', 'relation']);
+const qj = (a) => a.map((x) => `「${x}」`).join(' '); // 選択肢の名前に「・」があっても紛れないよう、1つずつ「」で囲む
 const CHOICE = new Set(['select', 'multi_select', 'status']);
 const AS_BY_TYPE = { 'local-md': ['due', 'note'], github: ['body', 'label', 'assignee'], notion: [] };
 const NOTION_VERSION = '2025-09-03';
@@ -54,6 +55,7 @@ function parseField(f, list, where) {
   if (!isObj(f)) throw new Error(`${where}: fields の要素がオブジェクトではありません: ${JSON.stringify(f)}`);
   const w = `${where} の fields「${f.name}」`;
   if (typeof f.name !== 'string' || !f.name.trim()) throw new Error(`${where}: fields の要素に name がありません: ${JSON.stringify(f)}`);
+  if (f.type === 'rich_text') f.type = 'text'; // Notion の型名でも受ける（DB の型と同じ名前で書けるように）
   if (!FIELD_TYPES.includes(f.type)) throw new Error(`${w}: type は ${FIELD_TYPES.join(' ')} のどれか（いま ${JSON.stringify(f.type)}）`);
   if (f.type === 'title' && list.type !== 'notion') throw new Error(`${w}: type title は notion だけ（題は --title で渡す）`);
   if (f.options != null && (!Array.isArray(f.options) || f.options.some((o) => typeof o !== 'string' || !o))) throw new Error(`${w}: options は文字列の配列`);
@@ -179,7 +181,7 @@ const FALSE_WORDS = ['false', 'no', 'n', '0', 'いいえ', 'off'];
 export function normalizeValue(f, raws) {
   const vals = raws.flatMap((v) => (MULTI.has(f.type) ? String(v).split(/[,、]/) : [String(v)])).map((v) => v.trim()).filter((v) => v !== '');
   if (!vals.length) return { value: null };
-  if (!MULTI.has(f.type) && vals.length > 1) return { error: `1つだけ（${f.type}）。いま ${vals.length} つ: ${vals.join('・')}` };
+  if (!MULTI.has(f.type) && vals.length > 1) return { error: `1つだけ（${f.type}）。いま ${vals.length} つ: ${qj(vals)}` };
   const opts = f.options;
   const bad = [];
   const out = [];
@@ -219,7 +221,7 @@ export function normalizeValue(f, raws) {
         break;
       }
       default:
-        if (opts && !opts.includes(v)) bad.push(`選択肢にありません: ${v}（選べるのは ${opts.join('・')}）`);
+        if (opts && !opts.includes(v)) bad.push(`選択肢にありません: ${v}（選べるのは ${qj(opts)}）`);
         else out.push(v);
     }
   }
@@ -537,22 +539,22 @@ export function notionCompare(list, properties) {
       continue;
     }
     if (p.type !== notionType(f.type)) {
-      errors.push(`fields「${f.name}」の型が違います: fields は ${f.type}・DB の「${f.property}」は ${p.type}${['formula', 'rollup', 'created_time', 'created_by', 'last_edited_time', 'last_edited_by', 'unique_id'].includes(p.type) ? '（自動で決まる列なので書けません。fields から外す）' : ''}`);
+      errors.push(`fields「${f.name}」の型が違います: fields は ${f.type}・DB の「${f.property}」は ${p.type}${FIELD_TYPES.includes(p.type) || p.type === 'rich_text' ? `（fields には type: "${p.type === 'rich_text' ? 'text' : p.type}" と書く）` : ''}${['formula', 'rollup', 'created_time', 'created_by', 'last_edited_time', 'last_edited_by', 'unique_id'].includes(p.type) ? '（自動で決まる列なので書けません。fields から外す）' : ''}`);
       continue;
     }
     if (CHOICE.has(f.type)) {
       const actual = (p[p.type]?.options ?? []).map((o) => o.name);
       if (f.options) {
         const missing = f.options.filter((o) => !actual.includes(o));
-        if (missing.length) errors.push(`fields「${f.name}」の選択肢が DB にありません: ${missing.join('・')}（DB の選択肢: ${actual.join('・')}）`);
+        if (missing.length) errors.push(`fields「${f.name}」の選択肢が DB にありません: ${qj(missing)}（DB の選択肢: ${qj(actual)}）`);
         const extra = actual.filter((o) => !f.options.includes(o));
-        if (extra.length) warnings.push(`fields「${f.name}」: DB にある選択肢のうち fields に無いもの: ${extra.join('・')}（使わないなら そのままでよい）`);
+        if (extra.length) warnings.push(`fields「${f.name}」: DB にある選択肢のうち fields に無いもの: ${qj(extra)}（使わないなら そのままでよい）`);
       } else if (actual.length && f.type !== 'multi_select') {
-        warnings.push(`fields「${f.name}」に options が無いので、書く前に選択肢を検査できません（DB の選択肢: ${actual.join('・')}）`);
+        warnings.push(`fields「${f.name}」に options が無いので、書く前に選択肢を検査できません（DB の選択肢: ${qj(actual)}）`);
       }
       const check = (vals, what) => {
         const bad = [].concat(vals).filter((v) => !actual.includes(v));
-        if (bad.length) errors.push(`${what}「${f.name}」の値が DB の選択肢にありません: ${bad.join('・')}`);
+        if (bad.length) errors.push(`${what}「${f.name}」の値が DB の選択肢にありません: ${qj(bad)}`);
       };
       if (f.default != null) check(f.default, 'default の');
       if (list.filter?.[f.name] != null) check(list.filter[f.name], 'filter の');
@@ -720,10 +722,10 @@ export async function checkList(list, io = defaultIo()) {
       if (repo.hasIssuesEnabled === false) errors.push(`${list.repo} は Issues が無効です`);
       const labels = JSON.parse(gh(io, ['label', 'list', '-R', list.repo, '--json', 'name', '--limit', '1000'], list.id)).map((l) => l.name);
       const missing = list.labels.filter((l) => !labels.includes(l));
-      if (missing.length) errors.push(`ラベルが ${list.repo} にありません: ${missing.join('・')}`);
+      if (missing.length) errors.push(`ラベルが ${list.repo} にありません: ${qj(missing)}`);
       for (const f of list.fields.filter((x) => x.as === 'label')) {
         const m = (f.options ?? []).filter((o) => !labels.includes(o));
-        if (m.length) errors.push(`fields「${f.name}」（as: label）の選択肢がラベルにありません: ${m.join('・')}`);
+        if (m.length) errors.push(`fields「${f.name}」（as: label）の選択肢がラベルにありません: ${qj(m)}`);
       }
       info.push(`${repo.nameWithOwner}・ラベル ${list.labels.join(',') || '（絞らない）'}`);
     } else {
@@ -880,7 +882,7 @@ export function fieldsText(list) {
   if (list.type === 'github') L.push(`  リポジトリ: ${list.repo}${list.labels.length ? `・ラベル ${list.labels.join(',')}（add で付く）` : ''}`);
   if (list.type === 'notion') L.push(`  Notion: ${list.dataSource ? `データソース ${list.dataSource}` : `DB ${list.database}`}`);
   for (const [k, v] of Object.entries(list.filter ?? {})) L.push(`  絞り込み: ${k} = ${[].concat(v).join(',')}（add で必ず入る）`);
-  if (list.closed) L.push(`  済とみなす: ${list.closed.field} が ${list.closed.values.join('・')}`);
+  if (list.closed) L.push(`  済とみなす: ${list.closed.field} が ${qj(list.closed.values)}`);
   L.push('  題: --title（必須）・本文: --body / --body-file');
   for (const f of list.fields) {
     if (f.type === 'title') continue;
@@ -999,7 +1001,7 @@ export async function selfTestIssueLists(assert) {
   const ck = await checkList(corp, io);
   assert(!ck.errors.length && ck.info[0].includes('題の列「課題名」'), `notion: check が通る ${JSON.stringify(ck)}`);
   const drift = notionCompare({ ...corp, fields: [...corp.fields.slice(0, 3), { ...corp.fields[3], options: ['セキュリティ', '総務'] }, { ...corp.fields[4], type: 'text' }, { name: 'x', type: 'text', property: '無い列', options: null }] }, schema);
-  assert(drift.errors.some((e) => /選択肢が DB にありません: 総務/.test(e)) && drift.errors.some((e) => /型が違います/.test(e)) && drift.errors.some((e) => /「無い列」が DB にありません/.test(e)), `notion: ずれを一覧にする ${drift.errors}`);
+  assert(drift.errors.some((e) => /選択肢が DB にありません: 「総務」/.test(e)) && drift.errors.some((e) => /型が違います/.test(e)) && drift.errors.some((e) => /「無い列」が DB にありません/.test(e)), `notion: ずれを一覧にする ${drift.errors}`);
   calls.length = 0;
   const made = await addItem(corp, { title: '新しい課題', body: '背景\n詳細', pairs: [['kind', 'IT']] }, {}, io);
   const post = calls.find((c) => c.url.endsWith('/pages'));
