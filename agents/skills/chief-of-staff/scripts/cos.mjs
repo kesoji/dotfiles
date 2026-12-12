@@ -94,6 +94,7 @@ import {
 import {
   TodoError, addTodoToFile, dueState, findTodo, parseTodos, readTodoFile, resolveTodoPath, setTodoDoneInFile, selfTestTodoFile, sortTodos, todoFilesOf,
 } from './todofile.mjs';
+import { runApprovalHook, selfTestApproval } from './approval.mjs';
 import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
 import {
   ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, publicLists, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
@@ -2625,6 +2626,24 @@ function sendAlert(ctx, { title, body = '', level = 'urgent', source = 'cli', wi
   return { fired: Boolean(via), via, suppressed: !fire };
 }
 
+// Claude Code のフック（PermissionRequest・Notification の permission_prompt・PostToolUse など）から呼ぶ。
+// 承認待ちを受け箱に出し、済んだら消す（本体は approval.mjs）。いつも終了コード 0・標準出力には何も出さない。
+function cmdApprovalHook() {
+  let stdin = '';
+  try {
+    stdin = readFileSync(0, 'utf8');
+  } catch {
+    // 入力が無ければ何もしない
+  }
+  const idir = inboxDir();
+  const tnBin = process.platform === 'darwin' ? binOnPath('terminal-notifier') ?? (existsSync('/opt/homebrew/bin/terminal-notifier') ? '/opt/homebrew/bin/terminal-notifier' : null) : null;
+  runApprovalHook({
+    inbox: idir, stdin, tnBin,
+    webActive: () => webNotifyActive(idir),
+    baseUrl: serverInfo(idir)?.url ?? `http://127.0.0.1:${INBOX_DEFAULT_PORT}/`,
+  });
+}
+
 function cmdAlert(argv) {
   const { pos, opt } = parseArgs(argv, []);
   const [title, body = ''] = pos;
@@ -4782,7 +4801,10 @@ function cmdInboxServe(argv) {
   if (!existsSync(join(uiDir, 'index.html'))) die(`画面のディレクトリに index.html がありません: ${uiDir}`);
   const dir = inboxDir();
   mkdirSync(dir, { recursive: true });
-  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), reportFile: reportFileFor });
+  // 承認待ちに画面から返事したら、予備の通知（terminal-notifier）も消す
+  const tnBin = process.platform === 'darwin' ? binOnPath('terminal-notifier') ?? (existsSync('/opt/homebrew/bin/terminal-notifier') ? '/opt/homebrew/bin/terminal-notifier' : null) : null;
+  const approvalDeps = tnBin ? { unnotify: (group) => execFileSync(tnBin, ['-remove', group], { stdio: 'ignore', timeout: 5000 }) } : {};
+  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), reportFile: reportFileFor, approvalDeps });
   server.on('error', (e) => {
     if (e.code === 'EADDRINUSE') {
       const sv = serverInfo(dir);
@@ -5970,6 +5992,7 @@ async function selfTest() {
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
   selfTestBrief(assert);
+  await selfTestApproval(assert, { mkdtempSync, tmpdir });
   await selfTestIssueLists(assert);
   {
     // 受け箱の画面の GET /api/lists/file: その CoS の local-md のファイルだけを出す
@@ -6663,6 +6686,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos answer list [--all] [--json]
   cos answer hook                           （CoS の Stop フック用）報告に未確認の回答が載っていない・「進めているもの」に印の無い項目があれば1回止める
   cos alert "<件>" "<一言>" [--level urgent|info] [--window 分]
+  cos approval-hook                         Claude Code のフックから呼ぶ（標準入力のフックの JSON）: 承認待ちを受け箱に出す・済んだら消す。選ぶのは受け箱の画面でユーザーだけ
                                             ユーザーの手が要る急ぎの件を音と通知で知らせる（同じ件は既定 10 分に1回・失敗しても終了コード 0）
   cos ask --title T (--body-file F | --body TEXT) [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text] [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--reply-to ID]
                                             受け箱に「要返事」を出す（id を標準出力に出す）。答えが付くと cos watch が answered で終わる
@@ -6720,7 +6744,7 @@ if (isMain) {
   const table = {
     spawn: cmdSpawn, send: cmdSend, watch: cmdWatch, 'deploy-watch': cmdDeployWatch, status: cmdStatus, ls: cmdStatus,
     report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, 'is-chief': cmdIsChief, answer: cmdAnswer,
-    'self-test': selfTest, alert: cmdAlert,
+    'self-test': selfTest, alert: cmdAlert, 'approval-hook': cmdApprovalHook,
     ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a), brief: cmdBrief,
     inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic, metrics: (a) => metricsMain(a, { pushback: looksLikePushback, extraRepos: metricsReposHere() }),
     issue: (a) => cmdIssue('issue', a), task: (a) => cmdIssue('task', a),

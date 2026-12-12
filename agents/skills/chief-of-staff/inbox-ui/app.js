@@ -1,4 +1,4 @@
-// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer-images/:n・/api/items/:id/answer・/api/items/:id/read・/api/items/:id/lines/:lineId・/api/chiefs・/api/lists/file・/api/messages・/api/todos・/api/todos/done・/api/events）だけに依存する。
+// CoS 受け箱の画面。API（/api/items・/api/items/:id/images/:n・/api/items/:id/answer-images/:n・/api/items/:id/answer・/api/items/:id/read・/api/items/:id/lines/:lineId・/api/chiefs・/api/lists/file・/api/messages・/api/todos・/api/todos/done・/api/approvals・/api/approvals/:id/choose・/api/events）だけに依存する。
 // 項目の形は ../inbox-schema.md。作り直すときは、このディレクトリを差し替える（cos inbox serve --ui-dir）。
 'use strict';
 
@@ -100,7 +100,8 @@ function refresh() { // 全件を取り直す。取り直している最中に�
     try {
       // CoS の状況は取れなくても受け箱は出す（古い版のサーバーには /api/chiefs が無い）
       // TODO も同じ（古い版のサーバーには /api/todos が無い＝TODO の欄を出さない）
-      const [j, c, t] = await Promise.all([api('GET', '/api/items'), api('GET', '/api/chiefs').catch(() => null), api('GET', '/api/todos').catch(() => null)]);
+      // 承認待ち（approvals.js）も同じ（古い版のサーバーには /api/approvals が無い＝欄を出さない）
+      const [j, c, t, ap] = await Promise.all([api('GET', '/api/items'), api('GET', '/api/chiefs').catch(() => null), api('GET', '/api/todos').catch(() => null), api('GET', '/api/approvals').catch(() => null)]);
       if (c) state.chiefs = c.chiefs || [];
       state.todos = t ? t.chiefs || [] : [];
       state.today = t ? t.today : '';
@@ -111,6 +112,7 @@ function refresh() { // 全件を取り直す。取り直している最中に�
       render();
       webNotify.scan(state.items, workerQuestions(state.chiefs, state.items)); // 新しく届いた手の要るものを通知する（notify.js）
       webNotify.openFromUrl(); // ?item=<id>（terminal-notifier の通知から開いた）
+      approvals.update(ap ? ap.approvals || [] : []); // 承認待ちのカードと、触るまで消えない通知
     } catch (e) {
       showError(`受け箱を読めません: ${e.message}`);
     } finally {

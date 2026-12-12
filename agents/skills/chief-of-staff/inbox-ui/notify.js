@@ -4,7 +4,7 @@
 // - 通知を出せる（許可があって入）あいだは、/api/events に ?notify=1 を付けてつなぐ。サーバーはその数を記録し、
 //   cos ask などの CLI は、その数が1以上なら macOS の通知（osascript）を出さない（herdr の通知と音はそのまま）。
 // - 出すもの: 新しく届いた要返事・確認依頼・やること・今朝のまとめ（CLI が知らせていた種類と同じ）と、作業セッションの質問のカード、
-//   それと cos alert・cos watch の急ぎの知らせ（SSE の alert）。つないだ時刻より前に届いた項目は出さない（切れていたあいだは CLI が出している）。
+//   それと cos alert・cos watch の急ぎの知らせ（SSE の alert）と、承認待ち（approvals.js。触るまで消えない・通知のボタンで選べる）。つないだ時刻より前に届いた項目は出さない（切れていたあいだは CLI が出している）。
 // - 押すと、この画面を前に出して、その項目（カード）を開く。
 // - 同じ項目を複数のタブ・窓で二重に出さない: tag に項目の key を付け、出した key を localStorage に覚える（navigator.locks で順に確かめる）。
 // - 項目は、この画面を見ている（前にあって入力の焦点がある）ときは出さない。急ぎの知らせは見ていても出す。
@@ -156,6 +156,73 @@ const webNotify = (() => {
     show(wqId || `alert:${a.id}`, a.title, a.body, wqId ? { id: wqId, soft: true } : null, { evenIfLooking: true });
   }
 
+  // ───── 承認待ち（approvals.js） ─────
+  // 触るまで消えない通知（requireInteraction: true）で出す。押すと画面を前に出して、そのカードを開く。
+  // Service Worker が使えれば、通知の上に選択肢のボタン（actions）も付ける（Chrome は SW 経由の通知だけがボタンを持てる）。
+  //   ボタンは Notification.maxActions まで（Chrome は 2）。1 番（ふつう「Yes」）と最後（ふつう「No」）を出す。ほかはカードで選ぶ。
+  // 承認待ちが消えたら（済んだ・ほかで答えた）、出した通知を閉じる（SW の通知はどのタブからでも閉じられる）。
+  // 承認待ちは、画面を見ていても出す・つなぐ前に出ていたものも出す（同じ承認待ちはタブ・窓・読み直しをまたいで1回だけ）。
+  const apKey = (a) => `approval:${a.id}:${a.at}`;
+  const apPage = new Map(); // key → この画面が出した Notification（SW が無いとき）
+  let swReg;
+  function sw() {
+    if (swReg !== undefined) return swReg;
+    swReg = (async () => {
+      try {
+        if (!('serviceWorker' in navigator) || !window.isSecureContext) return null;
+        await navigator.serviceWorker.register('sw.js');
+        return await navigator.serviceWorker.ready;
+      } catch {
+        return null;
+      }
+    })();
+    return swReg;
+  }
+  function apActions(a) {
+    const max = Number(Notification.maxActions) || 0;
+    if (!a.canAnswer || max < 1) return [];
+    const o = a.screen.options;
+    const pick = max >= 2 && o.length >= 2 ? [o[0], o[o.length - 1]] : [o[0]];
+    return pick.map((x) => ({ action: `opt:${x.key}`, title: `${x.key}. ${x.label}`.slice(0, 40) }));
+  }
+  async function approvalsNotify(list) {
+    const live = new Set(list.map(apKey));
+    for (const [k, n] of apPage) if (!live.has(k)) { try { n.close(); } catch { /* 閉じ済み */ } apPage.delete(k); }
+    if (!supported) return;
+    const reg = perm() === 'granted' ? await sw() : null;
+    if (reg) {
+      try {
+        for (const n of await reg.getNotifications()) if (String(n.tag).startsWith('approval:') && !live.has(n.tag)) n.close();
+      } catch { /* 読めなくても進める */ }
+    }
+    if (!enabled()) return;
+    for (const a of list) {
+      const key = apKey(a);
+      if (known.has(key)) continue;
+      known.add(key);
+      claim(key, () => {
+        const opts = {
+          body: `${a.summary}${a.cwd ? `\n${a.cwd}` : ''}`.slice(0, 240), tag: key, icon: 'icon-192.png', requireInteraction: true, renotify: true,
+          data: { approval: a.id, fingerprint: a.screen?.fingerprint ?? null },
+        };
+        if (reg) {
+          reg.showNotification(a.title, { ...opts, actions: apActions(a) }).catch(() => {});
+          return;
+        }
+        try {
+          const n = new Notification(a.title, opts);
+          n.onclick = (e) => {
+            e.preventDefault?.();
+            window.focus();
+            n.close();
+            approvals.open(a.id);
+          };
+          apPage.set(key, n);
+        } catch { /* 出せないときは何もしない（カードは出ている） */ }
+      });
+    }
+  }
+
   // terminal-notifier の通知から開いたとき（?item=<id>）。最初に全件を読んだあとで1回だけ
   let urlDone = false;
   function openFromUrl() {
@@ -178,6 +245,7 @@ const webNotify = (() => {
     sync,
     scan,
     alert,
+    approvals: (list) => { approvalsNotify(list).catch(() => {}); },
     openFromUrl,
     connected() { since = Date.now(); },
     set onChange(f) { onChange = f; },

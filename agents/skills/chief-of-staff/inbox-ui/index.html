@@ -24,6 +24,9 @@
 <main>
   <p class="error" id="error" role="alert" hidden></p>
 
+  <!-- 承認待ち（approvals.js）。Claude Code が権限の確認の画面で止まっているセッション。いちばん上に出す -->
+  <section id="sec-approvals" class="approvals" aria-label="承認待ち" hidden></section>
+
   <!-- 朝の「おはよう」と今朝のまとめ（morning.js）。今日のまとめが無いあいだは「おはよう」のボタン、届いたら3つの段のまとめに入れ替わる -->
   <section id="sec-morning" class="morning" aria-label="今朝のまとめ" hidden></section>
 
@@ -114,6 +117,7 @@
 <script src="lists.js"></script>
 <script src="morning.js"></script>
 <script src="notify.js"></script>
+<script src="approvals.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

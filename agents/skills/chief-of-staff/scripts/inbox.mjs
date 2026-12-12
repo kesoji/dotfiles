@@ -15,6 +15,7 @@ import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { approvalsStamp, chooseApproval, fromBrowser, listApprovals, sweepApprovals } from './approval.mjs';
 import { CHANNELS, TodoError, addTodoToFile, blameLineTimes, dueState, findTodo, parseTodos, replyChannel, requesterOf, setTodoDoneInFile, slackRefs, sortTodos, todoFilesOf, watchTodoFiles } from './todofile.mjs';
 
 export const INBOX_V = 1;
@@ -1314,6 +1315,11 @@ export function handleApi(dir, method, pathname, {
       }
       return { status: 200, text, type: 'text/plain; charset=utf-8' };
     }
+    if (seg[0] === 'api' && seg[1] === 'approvals' && seg.length === 2) {
+      // 承認待ち（approval.mjs）。選ぶ POST /api/approvals/<id>/choose はサーバー（serveInbox）が受ける（ペインを確かめるのに非同期で herdr を呼ぶため）
+      if (method !== 'GET') throw new InboxError(405, 'そういう API はありません');
+      return { status: 200, json: { approvals: listApprovals(dir) } };
+    }
     if (seg[0] === 'api' && seg[1] === 'lists' && seg[2] === 'file' && seg.length === 3) {
       // 課題リスト・タスクリストの local-md の中身（画面の「開く」）。その CoS の cos.json にあるファイルだけ（listFile が決める）。
       if (method !== 'GET') throw new InboxError(405, 'そういう API はありません');
@@ -1685,7 +1691,8 @@ export function readAllowedHosts(dir) {
   }
 }
 
-export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null }) {
+// approvalDeps: 承認待ちに返事するときの herdr（{ herdrFor, unnotify }。自己テスト・試験で送る関数を差し替える）。sweepMs: 済んだ承認待ちを見回る間隔
+export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null, approvalDeps = {}, sweepMs = 5000 }) {
   const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`, ...readAllowedHosts(dir)]);
   const send = (res, status, body, type, headers = {}) => {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
@@ -1706,7 +1713,22 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
     if (server.listening) writeWebNotify(dir, { port: server.address().port, clients: notifyCount() });
   };
   // 急ぎの知らせ（cos alert が <受け箱>/.web/alerts/ に置く）を拾って、つないでいる画面に alert で送る
+  // 承認待ち（<受け箱>/.web/approvals/）が増えた・消えたら、画面に change を送る（画面は GET /api/approvals を取り直す）
+  let apStamp = approvalsStamp(dir);
+  let sweeping = false;
+  let lastSweep = 0;
   const alertPoll = setInterval(() => {
+    const st = approvalsStamp(dir);
+    if (st !== apStamp) {
+      apStamp = st;
+      changed();
+    }
+    // ターミナルで直接答えた・Esc で止めたなど、フックで消えなかった承認待ちを見回って消す
+    if (st && !sweeping && Date.now() - lastSweep >= sweepMs) {
+      sweeping = true;
+      lastSweep = Date.now();
+      sweepApprovals(dir, approvalDeps).catch(() => 0).finally(() => { sweeping = false; });
+    }
     if (!clients.size) return;
     for (const a of takeWebAlerts(dir)) for (const res of clients) push(res, 'alert', a);
   }, 1000);
@@ -1742,6 +1764,9 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'GET か POST だけです' });
       const origin = req.headers.origin;
       if (origin && !ok.has(origin.replace(/^https?:\/\//, ''))) return sendJson(res, 403, { error: 'よそのページからは使えません' });
+      const choose = /^\/api\/approvals\/([^/]+)\/choose$/.exec(url.pathname);
+      // 承認待ちに返事するのは、画面でユーザーが押したときだけ（CoS・作業セッションは呼ばない）
+      if (choose && !fromBrowser(req.headers, ok)) return sendJson(res, 403, { error: '承認待ちへの返事は受け箱の画面からだけです' });
       if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) return sendJson(res, 415, { error: 'Content-Type: application/json で送ってください' });
       const chunks = [];
       let size = 0;
@@ -1759,6 +1784,15 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
           body = raw.trim() ? JSON.parse(raw) : {};
         } catch {
           return sendJson(res, 400, { error: 'JSON が読めません' });
+        }
+        if (choose) {
+          let id = '';
+          try { id = decodeURIComponent(choose[1]); } catch { /* 形の違う id は 404 */ }
+          return chooseApproval(dir, id, body, approvalDeps).then((r) => {
+            sendJson(res, r.status, r.json);
+            apStamp = approvalsStamp(dir);
+            changed();
+          }, (e) => sendJson(res, 500, { error: String(e?.message ?? e) }));
         }
         const r = handleApi(dir, 'POST', url.pathname, { body, chiefs, chiefStatus });
         sendJson(res, r.status, r.json);

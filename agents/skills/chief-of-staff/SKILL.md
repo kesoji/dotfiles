@@ -209,6 +209,11 @@ macOS では、動いている作業セッションがいるあいだ `cos watch
   - 予備のとき `terminal-notifier` が PATH にあれば、osascript の代わりにそれで出す（押すと受け箱の画面のその項目が開く。`?item=<id>`）。無ければ osascript（押すとスクリプトエディタが開くのは防げない）。
   - 急ぎの知らせは、コマンドが `<受け箱>/.web/alerts/` に1件1ファイルで置き、サーバーが拾って SSE の `alert` で画面に送る（2 分より古いものは送らずに消す）。
   - 通知を許可していても、macOS の「システム設定 → 通知」でブラウザ（PWA）の通知が切られていると出ない（画面からは分からない）。
+- **承認待ち（`cos approval-hook`）**: どのセッション（CoS・作業セッション・ほかのリポジトリ）でも、Claude Code が権限の確認の画面で約 6 秒止まると、ユーザー全体の設定（`~/dotfiles/claude/settings.json` のフック）が受け箱のいちばん上に「承認待ち」のカードを出す。カードには、リポジトリ・CoS か作業セッションか・ペイン、許すもの（ツール名とコマンドやパスの全文）、ペインに出ている選択肢がそのまま並ぶ。
+  - 通知は触るまで消えない（`requireInteraction`）。通知の上の「1. Yes」と最後の選択肢（ふつう「No」）のボタンで、その場で返事できる（Chrome は2つまで。ほかの選択肢はカードで選ぶ）。通知の本文を押すとカードが開く。画面が閉じているときは `terminal-notifier` が予備の通知を出す（押すと `?approval=<id>` でカードが開く）。
+  - 押した選択は、サーバーがいまもそのペインが同じ承認の画面かを確かめてから、その番号のキーだけを herdr で送る。済んでいれば何も送らず「もう済んでいます」、画面が変わっていれば選び直しになる。
+  - ツールが動く・ユーザーが打つ・ターンが終わる・セッションが終わる（フック）、またはペインがもう承認の画面でない（サーバーが 5 秒ごとに見回る）と、カードと通知は消える。
+  - **選ぶのはユーザーだけ。** CoS・作業セッションは承認待ちに返事しない（選ぶコマンドは無い。API `POST /api/approvals/<id>/choose` は画面からの要求だけを受ける）。CoS は承認待ちを見ても代わりに選ばず、ユーザーに受け箱を見てもらう。
 - 画面（`http://127.0.0.1:7788/`）は、macOS の launchd が常に動かす（`cos inbox service install` で1回入れる。ログイン時に起動し、落ちても起こし直す。全 CoS で1つ）。動いているかは `cos ask` などの出力と `cos status` の「受け箱」の行に出る。動いていなければ `cos inbox service status` で理由を見て（ログは `~/Library/Logs/cos-inbox.log`）、入っていなければ `cos inbox service install`。CoS が `cos inbox serve` を裏で起動して代わりにしない（会話が終わると止まり、launchd のサービスとポートを取り合う）。
 - スキル（dotfiles）を更新したら `cos inbox service install` を打ち直す（入れ直し＝新しい版で起動し直す）。
 - `cos watch` は、報告書が「完了」のまま `staleDoneReviewDays` 日（既定 3）たっても片付いていない作業セッションに、確認依頼を自動で1回出す（承認＝取り込んで片付ける／差し戻し＝コメントに「捨てる」か直す点）。答えは `answered` で届く。ただし自分の worktree とブランチを持つ依頼で、ブランチが HEAD にマージ済みか push 済み（`cos close` と同じ判定）で未コミットも無ければ、確認依頼を出さずに `cos close` と同じ片付けをして `auto-closed` を出す（`--no-worktree`・引き継ぎの依頼は今までどおり確認依頼）。確認依頼を出した後でも、同じ条件を満たせば片付けて、未対応の確認依頼は取り下げる（試すのは1作業セッションにつき1時間に1回・fetch はリポジトリごとに1回）。
@@ -390,6 +395,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 | `cos answer add "<質問の要約>" [--answer "<答えの要点>"]` | （前のやり方。今は `cos tell` を使う）ユーザーの質問への回答を登録する |
 | `cos answer read <ID...> \| --all [--note 理由]` / `cos answer list [--all]` | （前のやり方）登録した回答を読んだことにする／一覧 |
 | `cos answer hook` | （CoS の Stop フック用）「進めているもの」に印の無い項目（見張りの項目は除く）・ユーザーの番の項目があれば1回止める。読むのはこのターンの文だけ（会話ログはフックの入力の `prompt_id` のターンの分、最後の文は入力の `last_assistant_message`。フックが走る時点で最後の文がまだ会話ログに無いことがあり、裏のコマンドの知らせで始まったターンでは前のターンの文を読んで止めていた）。前の決まりの見出し（「読んでほしい回答」「返事を待っているもの」）を書いたときの検査も残っている |
+| `cos approval-hook` | Claude Code のフックから呼ぶ（手で打たない）。標準入力のフックの JSON で、承認待ちを受け箱に出す（`PermissionRequest` で控え、`Notification` の `permission_prompt` で出す）・済んだら消す（`PostToolUse`・`PostToolUseFailure`・`UserPromptSubmit`・`Stop`・`SessionEnd`）。いつも終了コード 0 |
 | `cos alert "<件>" "<一言>" [--level urgent\|info] [--window 分]` | ユーザーの手が要る急ぎの件を音と通知で知らせる。urgent（既定）は herdr の `request` の音・info は `done` の音。herdr が無い・失敗したら macOS の通知センター（受け箱の画面が通知を出せるあいだは、macOS の通知の代わりに画面が出す。上の「受け箱」の「画面からの通知」）。どれも出せなくても終了コード 0（標準エラーに1行）。同じ件は `--window`（既定 cos.json の `alertWindowMin`＝10）分に1回。記録は `<git-common-dir>/cos/alerts.json` と出来事（`kind: "alert"`） |
 | `cos issue lists [--json]` / `cos task lists` | この CoS の課題リスト（`issueLists`）／タスクリスト（`taskLists` と `todoFiles`）の id・type・何を載せるか |
 | `cos issue fields <リスト>` | そのリストに書く項目（型・必須・選択肢・既定値・絞り込みで固定の値・説明） |
