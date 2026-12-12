@@ -32,6 +32,8 @@
 //   cos inbox service install [--port 7788] | uninstall | status | plist     画面を launchd で常に動かす（macOS）
 //   cos answer <id> <choice> [テキスト]      受け箱の項目に CLI で返す（cos answer add / read / list / hook は回答の記録）
 //   cos withdraw <id> [--force]
+//   cos issue lists | fields <リスト> | list <リスト> [--open] | show <リスト> <ref> | add <リスト> --title T [--field 名=値 ...] | check   課題リスト（cos.json の issueLists）。本体は issuelist.mjs
+//   cos task …               タスクリスト（taskLists と todoFiles）で同じ
 //   cos self-test
 //   cos chief               CoS のセッションを起動する（bin/cos が scripts/chief.sh へ渡す）
 //   cos root [--sub]        この場所の CoS のディレクトリ（chief.sh 用）
@@ -93,6 +95,9 @@ import {
   TodoError, addTodoToFile, dueState, findTodo, parseTodos, readTodoFile, resolveTodoPath, setTodoDoneInFile, selfTestTodoFile, sortTodos, todoFilesOf,
 } from './todofile.mjs';
 import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
+import {
+  ListError, addItem, checkList, fieldsText, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
+} from './issuelist.mjs';
 export { resolveTodoPath };
 
 const ALERT_KINDS_DEFAULT = ['blocked', 'start-blocked', 'deploy-failed', 'stalled', 'gone', 'question'];
@@ -160,6 +165,9 @@ const DEFAULT_CFG = {
   ignoredToolDirs: ['.playwright-mcp/'],
   // cos watch: 定期の見回り（[{ name, everyMin, hours?: "09:00-20:00", days?: "mon-fri" }]）。時間帯の中で everyMin を過ぎたら periodic を出す。
   periodic: [],
+  // 課題リスト・タスクリスト（issuelist.mjs の先頭に形）。issueLists があれば、cos spawn に --issue か --reactive が要る。
+  issueLists: [],
+  taskLists: [],
 };
 const DAY_MS = 86_400_000;
 // 確認依頼を出し済みの作業セッションの自動の片付けを、見張りが試し直す間隔（1時間）。
@@ -1160,6 +1168,8 @@ function repoCtx(cwd = startDir()) {
   cfg.retroIntervalDays = Number(cfg.retroIntervalDays);
   try {
     cfg.periodic = parsePeriodic(cfg.periodic);
+    cfg.issueLists = parseItemLists(user.issueLists, 'issue', { base: root, home: homedir() });
+    cfg.taskLists = parseItemLists(user.taskLists, 'task', { base: root, home: homedir(), todoFiles: cfg.todoFiles });
   } catch (e) {
     die(`${cfgFile} の ${e.message}`);
   }
@@ -1843,6 +1853,9 @@ function cmdSpawn(argv) {
   if (!brief) die('依頼書が空です');
   requireHerdr();
   const ctx = repoCtx();
+  // 能動的な仕事の関所: issueLists のある CoS では、課題に紐づける（--issue）か、受け身の仕事の理由（--reactive）が要る。
+  const gate = spawnGate(ctx.cfg.issueLists, opt, { exists: (l, ref) => localRefMissing(l, ref, localDay(Date.now())) });
+  if (gate.error) die(gate.error);
   const R = repoFor(ctx, opt.repo);
   // 開いている PR との重なりは裏で調べ始め、最後に知らせる（cos.json の openPrCheck: false で見ない）
   const openPr = ctx.cfg.openPrCheck !== false ? startOpenPrCheck(brief, R.main) : null;
@@ -1958,10 +1971,12 @@ function cmdSpawn(argv) {
     createdAt: now(), state: 'starting', lastSeen: null,
   };
   if (replyMsg) entry.replyTo = replyMsg.id; // この依頼の元の指示（受け箱の message の id）
+  if (gate.link?.issue) entry.issue = gate.link.issue; // 紐づけた課題（{ list, type, ref }）
+  if (gate.link?.reactive) entry.reactive = gate.link.reactive; // 受け身の仕事の理由
   updateLedger(ctx, (l) => {
     l.workers[id] = entry;
   });
-  logEvent(ctx, { id, kind: 'spawned', where, agent, pane, replyTo: replyMsg?.id });
+  logEvent(ctx, { id, kind: 'spawned', where, agent, pane, replyTo: replyMsg?.id, issue: entry.issue, reactive: entry.reactive });
   if (replyMsg?.status === 'open') {
     try {
       ackItem(inboxDir(), replyMsg.id, { chiefDir: chiefOf(ctx).dir }); // 指示を受けて立てた＝読んだ
@@ -2013,6 +2028,7 @@ function cmdSpawn(argv) {
 
   console.log(`立てました: ${id} → エージェント ${agent}（ワークスペース「${label}」${fitted.cut ? `＝幅 ${ctx.cfg.labelWidth} に切りました（cos rename で付け直せます）` : ''}・ワークスペース ${workspace}・タブ ${tab}・ペイン ${pane}）`);
   if (R.name) console.log(`  リポジトリ: ${R.name}（${R.main}）`);
+  if (gate.link) console.log(`  ${linkLabel(gate.link)}`);
   if (replyMsg) console.log(`  元の指示: ${replyMsg.id}「${replyMsg.title}」（この作業セッションの件を --worker ${id} で受け箱に出すと、同じスレッドにつながります）`);
   if (startCwd !== cwd) console.log(`  起動した場所: ${startCwd}（サブディレクトリの CoS）`);
   if (where === 'worktree') console.log(`  作業ツリー: ${cwd}（ブランチ ${branch}・base ${base.slice(0, 10)}）`);
@@ -2646,6 +2662,7 @@ function statusRows(ctx, led, agents, all, headOf, { events = [], staleHours = D
         report: rep.state, reportUpdated: rep.mtime, workspace: w.workspace, pane: w.pane,
         branch: w.branch, cwd: w.cwd, repo: w.repo ?? null,
         direct: (w.state !== 'closed' && w.direct) || undefined,
+        link: linkLabel(w) ?? (ctx.cfg?.issueLists?.length && w.state !== 'closed' ? '課題なし' : null),
       };
       if (w.state !== 'closed' && rep.state === '完了') {
         const doneMs = doneSinceMs({ id: w.id, createdAt: w.createdAt, events, reportMtimeMs: rep.mtime ? Date.parse(rep.mtime) : null });
@@ -2703,7 +2720,7 @@ function printRows(rows) {
     const rep = r.report ? `報告「${r.report}」${r.reportUpdated ? `（${ago(r.reportUpdated)}）` : ''}` : '報告なし';
     const st = r.state === 'running' ? r.status : `${r.state}${r.status !== '-' ? `／${r.status}` : ''}`;
     const stale = r.staleDone != null ? `  ${staleLabel(r.staleDone)}` : '';
-    console.log(`  ${r.id}「${r.label ?? '-'}」${r.repo ? ` [${basename(r.repo)}]` : ''}${r.direct ? '  [直接]' : ''}  ${r.agent}${r.nameLost ? '（名前なし・cos send で直る）' : ''}  ${st}  ${rep}  ${r.title !== r.id ? r.title : ''}${stale}`);
+    console.log(`  ${r.id}「${r.label ?? '-'}」${r.repo ? ` [${basename(r.repo)}]` : ''}${r.direct ? '  [直接]' : ''}${r.link ? `  [${r.link}]` : ''}  ${r.agent}${r.nameLost ? '（名前なし・cos send で直る）' : ''}  ${st}  ${rep}  ${r.title !== r.id ? r.title : ''}${stale}`);
     if (r.where === 'worktree' && r.commits !== undefined) {
       console.log(`      ${r.branch}  コミット ${r.commits}${r.commits ? (r.merged ? '（マージ済み）' : '（未マージ）') : ''}・未コミット ${r.dirty}  ワークスペース ${r.workspace}・ペイン ${r.pane}`);
     } else if (r.where === 'detached' && r.dirty !== undefined) {
@@ -3567,12 +3584,18 @@ function retroCollect(argv) {
   L.push('<!-- 「材料」は cos retro collect が機械的に集めたもの（判断は入っていない）。「振り返り」と「改善案」を CoS が書き、', '改善案はユーザーに差分で見せて採否をもらう。終わったら cos retro done。 -->', '');
   L.push('## 材料', '', `### 依頼（${rows.length} 件）`, '');
   if (rows.length) {
-    L.push('| ID | 題 | モデル | 場所 | 依頼書 | 追加の指示 | 質問で停止 | 承認待ち | 完了まで | 片付けまで | 片付け方 |');
-    L.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    L.push('| ID | 題 | 課題 | モデル | 場所 | 依頼書 | 追加の指示 | 質問で停止 | 承認待ち | 完了まで | 片付けまで | 片付け方 |');
+    L.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const x of rows) {
-      L.push(`| ${cell(x.w.id)} | ${cell(x.w.title)} | ${cell(x.w.model ?? '既定')} | ${x.w.where} | ${x.chars === null ? '?' : `${x.chars}字/${x.lines}行`} | ${x.st.sends} | ${x.st.questions} | ${x.st.blocked} | ${x.toDone === null ? '-' : fmtDur(x.toDone)} | ${x.toClose === null ? '-' : fmtDur(x.toClose)} | ${x.how} |`);
+      L.push(`| ${cell(x.w.id)} | ${cell(x.w.title)} | ${cell(linkLabel(x.w) ?? 'なし')} | ${cell(x.w.model ?? '既定')} | ${x.w.where} | ${x.chars === null ? '?' : `${x.chars}字/${x.lines}行`} | ${x.st.sends} | ${x.st.questions} | ${x.st.blocked} | ${x.toDone === null ? '-' : fmtDur(x.toDone)} | ${x.toClose === null ? '-' : fmtDur(x.toClose)} | ${x.how} |`);
     }
     L.push('');
+    {
+      const linked = rows.filter((x) => x.w.issue).length;
+      const reactive = rows.filter((x) => !x.w.issue && x.w.reactive).length;
+      L.push(`- 課題: 課題に紐づけた ${linked} 件・受け身（--reactive）${reactive} 件・課題なしで始めた ${rows.length - linked - reactive} 件${ctx.cfg.issueLists.length ? '' : '（この CoS には issueLists が無い＝関所なし）'}。`);
+      L.push('  - 課題なし＝関所（issueLists）が無かったときに立てた依頼。CoS が作業セッションを立てずに自分でした能動的な仕事はここに出ない＝会話から拾う。');
+    }
     L.push('- 依頼書＝CoS が書いた部分（前置き・リポジトリの決まりを除く）。追加の指示＝`cos send` の回数（質問への答えも含む）。');
     L.push('- 質問で停止＝報告書が「質問」の状態でターンが終わった回数。承認待ち＝承認や質問の画面で止まった回数。');
     L.push('- 完了まで＝立ててから、報告書が初めて「完了」でターンを終えるまで。片付けまで＝立ててから `cos close` まで。');
@@ -4995,6 +5018,109 @@ function cmdTodoFile(argv) {
   });
 }
 
+// ───────── 課題リスト・タスクリスト（cos issue / cos task）。本体は issuelist.mjs ─────────
+
+const ISSUE_USAGE = (k) => `cos ${k} lists [--json]
+cos ${k} fields <リストの id>
+cos ${k} list <リストの id> [--open] [--limit N] [--json]
+cos ${k} show <リストの id> <ref> [--json]
+cos ${k} add <リストの id> --title T [--field 名=値 ...] [--body TEXT | --body-file F] [--dry-run] [--no-commit]
+cos ${k} check [<リストの id>]`;
+
+async function cmdIssue(kind, argv) {
+  const [sub = 'lists', ...rest0] = argv;
+  const { multi, rest } = takeMulti(rest0, ['field']);
+  const { pos, opt } = parseArgs(rest, ['open', 'json', 'dry-run', 'no-commit']);
+  const ctx = repoCtx();
+  const key = kind === 'issue' ? 'issueLists' : 'taskLists';
+  const word = kind === 'issue' ? '課題' : 'タスク';
+  const lists = ctx.cfg[key];
+  const pick = (id) => {
+    if (!id) throw new UsageError(ISSUE_USAGE(kind));
+    const l = lists.find((x) => x.id === id);
+    if (!l) die(`${word}リスト「${id}」はありません（${lists.map((x) => x.id).join('・') || `${ctx.cfgFile} の ${key} が空`}）`);
+    return l;
+  };
+  const run = async (fn) => {
+    try {
+      return await fn();
+    } catch (e) {
+      if (e instanceof ListError) die(e.message);
+      throw e;
+    }
+  };
+  if (sub === 'lists') {
+    if (opt.json) return console.log(JSON.stringify(lists.map((l) => ({ id: l.id, type: l.type, description: l.description, fromTodoFiles: l.fromTodoFiles || undefined })), null, 2));
+    if (!lists.length) return console.log(`${word}リストはありません（${ctx.cfgFile} の ${key}）`);
+    console.log(`${word}リスト（${lists.length}）:`);
+    for (const l of lists) console.log(`  ${l.id.padEnd(16)} ${l.type.padEnd(8)} ${l.description}`);
+    console.log(`（どれに載せるか迷ったら、description を読んでも決まらなければユーザーに聞く。項目: cos ${kind} fields <id>）`);
+    return undefined;
+  }
+  if (sub === 'fields') return console.log(fieldsText(pick(pos[0])));
+  if (sub === 'list' || sub === 'ls') {
+    const l = pick(pos[0]);
+    const items = await run(() => listListItems(l, { open: Boolean(opt.open), limit: Number(opt.limit ?? 50) }));
+    if (opt.json) return console.log(JSON.stringify(items.map(({ raw, ...x }) => x), null, 2));
+    console.log(`${l.id}・${opt.open ? '未完了' : '全部'} ${items.length} 件${items.length >= Number(opt.limit ?? 50) ? '（--limit で増やせる）' : ''}`);
+    for (const it of items) {
+      const f = Object.entries(it.fields).filter(([k, v]) => v !== '' && k !== 'note').map(([k, v]) => `${k}=${v}`).join(' ');
+      console.log(`  ${it.closed ? '[済] ' : ''}${it.title}${f ? `  (${f})` : ''}\n      ref: ${it.url ?? it.ref}`);
+    }
+    return undefined;
+  }
+  if (sub === 'show') {
+    const l = pick(pos[0]);
+    if (!pos[1]) throw new UsageError(ISSUE_USAGE(kind));
+    const it = await run(() => showItem(l, pos[1]));
+    if (opt.json) return console.log(JSON.stringify(it, null, 2));
+    console.log(`${it.closed ? '[済] ' : ''}${it.title}\n  ref: ${it.url ?? it.ref}`);
+    for (const [k, v] of Object.entries(it.properties ?? it.fields)) if (v !== '') console.log(`  ${k}: ${v}`);
+    if (it.body) console.log(`\n${it.body}`);
+    return undefined;
+  }
+  if (sub === 'add') {
+    const l = pick(pos[0]);
+    if (pos.length !== 1) throw new UsageError(ISSUE_USAGE(kind));
+    const pairs = multi.field.map((x) => {
+      const i = x.indexOf('=');
+      if (i <= 0) throw new UsageError(`--field は 名=値 の形: ${x}`);
+      return [x.slice(0, i).trim(), x.slice(i + 1)];
+    });
+    const body = opt['body-file'] ? readFileSync(opt['body-file'], 'utf8') : opt.body ?? '';
+    if (l.type === 'local-md' && !opt['dry-run'] && process.env.COS_WORKER_ID && l.fromTodoFiles) die(`TODO ファイルに足せるのは CoS だけです（ここは作業セッション ${process.env.COS_WORKER_ID}）`);
+    const r = await run(() => addItem(l, { title: opt.title, body, pairs }, { dryRun: Boolean(opt['dry-run']), commit: !opt['no-commit'] }));
+    if (r.dryRun) {
+      console.error(`（--dry-run: 書いていません。検査は通りました）`);
+      return console.log(JSON.stringify(r.line ?? r.gh ?? r.notion, null, 2));
+    }
+    console.log(r.ref);
+    console.error(`${l.id} に足しました: ${r.title}${r.commit?.committed ? `（コミット ${r.commit.sha}）` : r.commit?.reason ? `（コミットできませんでした: ${r.commit.reason}）` : ''}${kind === 'issue' ? `\n  この課題で作業セッションを立てるなら: cos spawn … --issue ${l.id}:${r.ref}` : ''}`);
+    return undefined;
+  }
+  if (sub === 'check') {
+    // 形は repoCtx で済んでいる（違えばここまで来ない）。届くか・実物と合うかを両方のリストで見る。
+    const targets = [...ctx.cfg.issueLists, ...ctx.cfg.taskLists].filter((l) => !pos[0] || l.id === pos[0]);
+    if (pos[0] && !targets.length) die(`リスト「${pos[0]}」はありません`);
+    console.log(`${ctx.cfgFile}: 形 OK（課題リスト ${ctx.cfg.issueLists.length}・タスクリスト ${ctx.cfg.taskLists.length}）`);
+    let bad = 0;
+    for (const l of targets) {
+      const r = await checkList(l);
+      bad += r.errors.length;
+      console.log(`${r.errors.length ? 'NG' : 'OK'} ${l.kind === 'issue' ? '課題' : 'タスク'} ${l.id}（${l.type}）${r.info.length ? `  ${r.info.join('・')}` : ''}`);
+      for (const e of r.errors) console.log(`    ずれ: ${e}`);
+      for (const w of r.warnings) console.log(`    注意: ${w}`);
+    }
+    if (!ctx.cfg.issueLists.length) console.log('（issueLists が無いので cos spawn の関所はありません）');
+    if (bad) {
+      console.log(`ずれ ${bad} 件`);
+      process.exitCode = 1;
+    }
+    return undefined;
+  }
+  throw new UsageError(ISSUE_USAGE(kind));
+}
+
 // cos is-chief [--session SID]: このセッションが CoS か（cos-watch の mod が、CoS のセッションでだけ動くために呼ぶ）。
 // COS_CHIEF=1（cos chief で起動）か、chief.json に記録されたセッションなら 0 で終わり、判定の語を出す。それ以外は 1。
 function cmdIsChief(argv) {
@@ -5704,7 +5830,7 @@ function selfTestPendingHook(assert) {
   }
 }
 
-function selfTest() {
+async function selfTest() {
   const assert = (c, m) => {
     if (!c) throw new Error(`self-test 失敗: ${m}`);
   };
@@ -5724,6 +5850,7 @@ function selfTest() {
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
   selfTestBrief(assert);
+  await selfTestIssueLists(assert);
   {
     // 「おはよう」の指示の案内（cos watch・mod）と、cos brief が自動でつなぐ指示・題
     const at = new Date(2026, 11, 14, 8, 0).toISOString(); // 月曜
@@ -6322,7 +6449,8 @@ function selfTest() {
 }
 
 const HELP = `cos — chief of staff の作業セッション管理（herdr）
-  cos spawn <ID> --brief <file> --label <短い名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [-- 引数]
+  cos spawn <ID> --brief <file> --label <短い名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [--issue <リスト>:<ref> | --reactive "<理由>"] [-- 引数]
+                                            --issue / --reactive: cos.json に issueLists がある CoS ではどちらかが要る（能動的な仕事は課題に紐づける。無ければ立てずに終了コード 1）
                                             --repo: 作業ツリーを別のリポジトリに作る（台帳はこのリポジトリ・cos.json の repos で名前を付けられる）
   cos rename <ID> <短い名前>                サイドバーの名前を付け直す
   cos direct <ID> [--off]                   ユーザーがその作業セッションと直接やり取り中の印（cos status に「直接」）。印のあいだ cos watch は
@@ -6396,6 +6524,14 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos todo-file done <id か番号> [--note 一言] | undo <id か番号>   [--file F] [--no-commit]
                                             済にする（- [x] と（済 日付））・未完了に戻す。書き換えたら、git が追っているファイルならそのファイルだけをコミットする（push はしない）
                                             受け箱の「やること」（cos todo）とは別物。CoS も見張りも起こさない。画面（受け箱の「TODO」の欄）にはすぐ出る
+  cos issue lists [--json]                  この CoS の課題リスト（cos.json の issueLists）の id・type・何を載せるか。cos task … はタスクリスト（taskLists と todoFiles）で同じ
+  cos issue fields <リスト>                 そのリストに書く項目（型・必須・選択肢・既定値・絞り込みで固定の値）
+  cos issue list <リスト> [--open] [--limit N] [--json]   項目の一覧（ref つき）
+  cos issue show <リスト> <ref> [--json]     1件の中身（ref は URL・ID・番号・TODO の行の id）
+  cos issue add <リスト> --title T [--field 名=値 ...] [--body TEXT | --body-file F] [--dry-run] [--no-commit]
+                                            足す。fields に照らして必須・型・選択肢を書く前に検査し、足りなければ書かずに終了コード 1。出力は作った項目の ref
+  cos issue check [<リスト>]                設定の自己検証（課題とタスクの両方）: 形・置き場所に届くか・notion は DB の実物の列と fields が合うか。ずれがあれば終了コード 1
+  cos task lists | fields | list | show | add | check   タスクリストで同じ
   cos root [--sub]                          この場所の CoS のディレクトリ（cos.json を上へ探す）。--sub は最上位からの相対
   cos is-chief [--session SID]              このセッションが CoS か（COS_CHIEF=1 か chief.json の記録。CoS なら終了コード 0）
   cos self-test`;
@@ -6409,6 +6545,7 @@ if (isMain) {
     'self-test': selfTest, alert: cmdAlert,
     ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a), brief: cmdBrief,
     inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic, metrics: (a) => metricsMain(a, { pushback: looksLikePushback, extraRepos: metricsReposHere() }),
+    issue: (a) => cmdIssue('issue', a), task: (a) => cmdIssue('task', a),
   };
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(HELP);

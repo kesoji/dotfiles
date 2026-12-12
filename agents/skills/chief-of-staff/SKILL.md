@@ -70,8 +70,9 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
    - 作業セッションの決まり（報告書の書き方・止まって聞く・外向き操作をしない）は `cos spawn` が自動で前に付けるので書かなくてよい。
 3. **立てる。**
    ```bash
-   cos spawn <ID> --brief <依頼書> --label <サイドバーの名前> --title "<題>" [--model sonnet] [--no-worktree]
+   cos spawn <ID> --brief <依頼書> --label <サイドバーの名前> --title "<題>" [--model sonnet] [--no-worktree] [--issue <リスト>:<ref> | --reactive "<理由>"]
    ```
+   - cos.json に `issueLists` がある CoS では、`--issue`（紐づける課題）か `--reactive`（受け身の仕事の理由）のどちらかが要る（下の「課題とタスク」）。
    - ID はリポジトリのタスク ID があればそれ。無ければ短い英小文字（例 `review-pr-42`）。
    - **`--label` はユーザーが herdr のサイドバーで見分ける名前**。サイドバーは幅10くらい（半角1・全角2＝日本語なら5文字）しか見えないので、**中身が一目で分かる短い名詞**にする（例: `通知の既読`・`検索の速さ`・`CSV出力`）。ID や「対応」「修正」のような情報の無い語は使わない。幅（cos.json の `labelWidth`）を超えると切られる。付け直しは `cos rename <ID> <名前>`。ID はワークスペースの中のタブ名に出る。
    - どちらでも herdr のワークスペースが1本につき1つ増え、サイドバーでリポジトリ（CoS のワークスペース）の下に字下げして `--label` の名前で出る。
@@ -88,6 +89,27 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
 - ターンの終わりに報告書を更新すること
 
 渡さないと、CoS からは状態が読めないままになる。
+
+## 課題とタスク（能動的な仕事は課題に載せてから）
+
+cos.json の `issueLists`（課題リスト）と `taskLists`（タスクリスト）に、この CoS が使うリストを並べる。課題は、やるべきことや問題（課題一覧の DB・開発チケット・GitHub Issues など）。タスクは、課題を進める作業の単位や細かい用事（タスク一覧の DB・TODO の Markdown など）。`todoFiles` のファイルは、タスクリスト `todo` として自動で並ぶ。
+
+- **1つの CoS が複数のリストを持ち、件によって使い分ける。** 中身が同じ Notion DB で、絞り込み（プロジェクト・担当チームなど）だけが違うリストもある（`filter`）。
+  - 載せる前に `cos issue lists` で各リストの description（何を載せるか・載せないか）を読んで選ぶ。
+  - description を読んでも決まらなければ、ユーザーに聞く（推測で載せない）。
+- **能動的な仕事は、課題に載っているものだけをする。** 能動的な仕事とは、CoS が自分から始める実装・調査・整備のこと。載っていなければ、先に `cos issue add` で足す。
+  - 受け身の仕事（問い合わせ対応・ユーザーの直接の依頼への応答・見張りの出来事への対応）はこの限りでない。
+- **作業セッションの関所:** `issueLists` がある CoS の `cos spawn` は、`--issue <リスト>:<ref>` か `--reactive "<理由>"` が無ければ立てずに終了コード 1 で止まる。
+  - 台帳に紐づけが残り、`cos status` に `[課題 …]`／`[受け身: …]` が出る。
+  - `cos retro collect` の依頼の表に「課題」の列と、「課題なしで始めた」件数が出る。
+- **CoS が作業セッションを立てずに自分でする能動的な仕事にも、同じ決まりを守る**（課題に無ければ先に足す）。
+  - 機械にできない理由: CoS 自身の作業には `cos spawn` のような入口が無い。フックからは、ツールの呼び出しが能動的な仕事か応答の一部かを見分けられない。
+- **項目は推測しないで `cos issue fields <リスト>` を見る。** 型・必須・選択肢・既定値・絞り込みで固定の値が出る。
+  - `cos issue add` は書く前に検査し、足りなければ書かずに何が足りないかを出す。そのときは値を直して打ち直す（別の手段で書いて回避しない）。
+  - 出力の ref を `--issue` に渡す。
+- **リストの構造は、設定を入れるときにユーザーと話して決める。** どの DB に、どの絞り込みで、どの項目を必須にするか、を決める。
+  - 入れたら、変えたら `cos issue check` を打つ。DB の実物の列・型・選択肢と `fields` のずれが出る。
+- タスクリストは `cos task …`（同じ形）。TODO ファイルの行を済にするのは今までどおり `cos todo-file done`。
 
 ## 見張りと対応
 
@@ -269,7 +291,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 
 手順:
 
-1. `cos retro collect` で材料を集めた下書きを作る。中身は、期間の依頼ごとの数字（依頼書の長さ・追加の指示＝手戻り・質問で止まった回数・承認待ち・所要・モデル・片付け方）、ユーザーの発言（CoS の会話と、受け箱の画面からこの CoS 宛てに書いた指示＝`[受け箱]` の印・画像の数・TODO の行つき）、ユーザーの答え（この CoS が出した要返事・確認依頼・やることに付いた一言と、選んだもの）、仕事量の目安（直近 8 週・`cos metrics` と同じ表）、これまでの改善案と採否。発言と答えのうち訂正・問い直しらしいものに ★。**会話の本文を含むのでファイルで読み、会話に貼り込まない**。
+1. `cos retro collect` で材料を集めた下書きを作る。中身は、期間の依頼ごとの数字（紐づけた課題か受け身の理由・依頼書の長さ・追加の指示＝手戻り・質問で止まった回数・承認待ち・所要・モデル・片付け方）、ユーザーの発言（CoS の会話と、受け箱の画面からこの CoS 宛てに書いた指示＝`[受け箱]` の印・画像の数・TODO の行つき）、ユーザーの答え（この CoS が出した要返事・確認依頼・やることに付いた一言と、選んだもの）、仕事量の目安（直近 8 週・`cos metrics` と同じ表）、これまでの改善案と採否。発言と答えのうち訂正・問い直しらしいものに ★。**会話の本文を含むのでファイルで読み、会話に貼り込まない**。
 2. 下書きの「振り返り」に、良かったこと・悪かったことを、材料のどの数字・どの発言からかを添えて書く。観点:
    - 依頼書: 長さと手戻り・質問の回数。質問の中身は依頼書で先に決められたか。
    - 聞く／聞かない: ★の発言はどの判断の結果か（聞かずに進めた・聞きすぎた・推測で書いた）。
@@ -305,7 +327,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 
 | コマンド | 内容 |
 | --- | --- |
-| `cos spawn <ID> --brief <file> --label <名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [-- 引数]` | 作業セッションを立てて依頼書を渡す。`--reply-to` は、ユーザーが受け箱の画面から出した指示から立てるときに付ける（以後 `--worker <ID>` の項目がその指示を継ぎ、画面で1つのスレッドになる）。`--label` はサイドバーの名前（幅 `labelWidth` まで）。`--base` の既定は cos.json の `defaultBase`、無ければ CoS のツリーの HEAD。`--no-worktree` はブランチなし（detached の worktree）。準備は worktree の依頼で既定で流し（`--no-setup` で止める）、`--no-worktree` では `--setup` のときだけ流す。どちらもサイドバーでリポジトリの下に字下げして出る。`--repo` は worktree を別のリポジトリ（対象）に作る（下の「複数のリポジトリを1つの CoS で扱う」）。`--force` は同時実行数の上限を超える。上限で止まるときは、取り込み待ち（下の `cos status`）の作業セッションを「片付けの候補: a, b」として出す。最初の指示を入れても動き出さない（`agent_prompt_stalled`）ときは、画面の入力欄に指示が残っているのを確かめて Enter を送り直す（3 回まで）。動き出せばそのまま立て、動かなければ「最初の指示が届いたか確かめられませんでした」で `start-failed` にする。その `start-failed` も見張りの対象に残るので、あとで動き出せば `cos watch` がターンの終わりを拾い、`running` に戻す（出来事の行に「最初の指示が止まっていたが、そのあと動き出した」と出る） |
+| `cos spawn <ID> --brief <file> --label <名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [--issue <リスト>:<ref> \| --reactive "<理由>"] [-- 引数]` | 作業セッションを立てて依頼書を渡す。`issueLists` のある CoS では `--issue`（紐づける課題。local-md は行があるかも見る）か `--reactive`（受け身の仕事の理由）が要り、無ければ立てずに終了コード 1（台帳に残り、`cos status`・`cos retro collect` に出る）。`--reply-to` は、ユーザーが受け箱の画面から出した指示から立てるときに付ける（以後 `--worker <ID>` の項目がその指示を継ぎ、画面で1つのスレッドになる）。`--label` はサイドバーの名前（幅 `labelWidth` まで）。`--base` の既定は cos.json の `defaultBase`、無ければ CoS のツリーの HEAD。`--no-worktree` はブランチなし（detached の worktree）。準備は worktree の依頼で既定で流し（`--no-setup` で止める）、`--no-worktree` では `--setup` のときだけ流す。どちらもサイドバーでリポジトリの下に字下げして出る。`--repo` は worktree を別のリポジトリ（対象）に作る（下の「複数のリポジトリを1つの CoS で扱う」）。`--force` は同時実行数の上限を超える。上限で止まるときは、取り込み待ち（下の `cos status`）の作業セッションを「片付けの候補: a, b」として出す。最初の指示を入れても動き出さない（`agent_prompt_stalled`）ときは、画面の入力欄に指示が残っているのを確かめて Enter を送り直す（3 回まで）。動き出せばそのまま立て、動かなければ「最初の指示が届いたか確かめられませんでした」で `start-failed` にする。その `start-failed` も見張りの対象に残るので、あとで動き出せば `cos watch` がターンの終わりを拾い、`running` に戻す（出来事の行に「最初の指示が止まっていたが、そのあと動き出した」と出る） |
 | `cos rename <ID> <名前>` | サイドバーの名前を付け直す |
 | `cos direct <ID> [--off]` | ユーザーがその作業セッションと直接やり取りしている印（`cos status` に「直接」）。印のあいだ `cos watch` はターンの終わりで起こさない（上の「見張りと対応」）。`--off` で外す・`cos close` で消える |
 | `cos send <ID> (<text> \| --file <file> \| --first) [--seen]` | 追加の指示を送る。`--first` は依頼書を（もう一度）渡す。相手が作業中なら画面の最後を出して止まる（報告書より先に進んでいることがある）。画面を見て、それでも送るなら `--seen`。エージェント名が herdr から外れていれば（`agent_not_found`）、台帳の会話のセッション ID・ペインでエージェントを探して `herdr agent rename` で付け直してから送り、直したことを1行出す |
@@ -353,6 +375,13 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 | `cos answer read <ID...> \| --all [--note 理由]` / `cos answer list [--all]` | （前のやり方）登録した回答を読んだことにする／一覧 |
 | `cos answer hook` | （CoS の Stop フック用）「進めているもの」に印の無い項目（見張りの項目は除く）・ユーザーの番の項目があれば1回止める。読むのはこのターンの文だけ（会話ログはフックの入力の `prompt_id` のターンの分、最後の文は入力の `last_assistant_message`。フックが走る時点で最後の文がまだ会話ログに無いことがあり、裏のコマンドの知らせで始まったターンでは前のターンの文を読んで止めていた）。前の決まりの見出し（「読んでほしい回答」「返事を待っているもの」）を書いたときの検査も残っている |
 | `cos alert "<件>" "<一言>" [--level urgent\|info] [--window 分]` | ユーザーの手が要る急ぎの件を音と通知で知らせる。urgent（既定）は herdr の `request` の音・info は `done` の音。herdr が無い・失敗したら macOS の通知センター（受け箱の画面が通知を出せるあいだは、macOS の通知の代わりに画面が出す。上の「受け箱」の「画面からの通知」）。どれも出せなくても終了コード 0（標準エラーに1行）。同じ件は `--window`（既定 cos.json の `alertWindowMin`＝10）分に1回。記録は `<git-common-dir>/cos/alerts.json` と出来事（`kind: "alert"`） |
+| `cos issue lists [--json]` / `cos task lists` | この CoS の課題リスト（`issueLists`）／タスクリスト（`taskLists` と `todoFiles`）の id・type・何を載せるか |
+| `cos issue fields <リスト>` | そのリストに書く項目（型・必須・選択肢・既定値・絞り込みで固定の値・説明） |
+| `cos issue list <リスト> [--open] [--limit N] [--json]` | 項目の一覧と ref（`--open` は未完了だけ。notion は `closed` の値を外す） |
+| `cos issue show <リスト> <ref> [--json]` | 1件の中身。ref は notion のページの URL か ID・github の番号か URL・local-md の行の id |
+| `cos issue add <リスト> --title T [--field 名=値 ...] [--body TEXT \| --body-file F] [--dry-run] [--no-commit]` | 項目を足す。書く前に `fields` に照らし、必須の欠け・知らない項目・型違い・選択肢外・絞り込みと違う値があれば、書かずに一覧を出して終了コード 1。`filter` の値と `default` は自動で入る。複数値（multi_select・people・relation）は `,` で区切るか `--field` を繰り返す。標準出力は作った項目の ref。`--dry-run` は検査して送る中身を出すだけ |
+| `cos issue check [<リスト>]` | 設定の自己検証（課題とタスクの両方）。形（cos のどのコマンドでも見る）・置き場所に届くか・notion は DB の実物の列・型・選択肢と `fields`／`filter`／`default` が合うか・絞り込みで0件でないか・github はラベルがあるか。ずれがあれば終了コード 1 |
+| `cos task …` | タスクリストで、`cos issue` と同じ（lists・fields・list・show・add・check） |
 | `cos self-test` | 判定の自己テスト |
 
 ## リポジトリ側の設定（`.claude/cos.json`・任意）
@@ -389,6 +418,8 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
   "openPrCheck": true,
   "chiefName": "",
   "periodic": [],
+  "issueLists": [],
+  "taskLists": [],
   "repos": {}
 }
 ```
@@ -414,6 +445,29 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 - `openPrCheck`: `cos spawn` が、依頼書に出てくるリポジトリの中のパス（`app/models/user.rb` のような2段以上で拡張子つきのファイルと、`src/components/` のような「/」で終わるディレクトリ。絶対パス・URL は拾わない）に触る開いている PR を、対象のリポジトリで `gh pr list` を1回呼んで探し、「開いている PR が同じファイルを触っています: #N 題（重なったパス）」を標準エラーに出す（止めない。既定 `true`・`false` で見ない）。依頼書の中で `#N` と名指しした PR は出さない。gh は spawn の初めに裏で走らせ、gh が無い・失敗・20 秒で終わらないときは黙って飛ばす。注意が出たら、同じところを作り替える PR でないか確かめてユーザーに一言伝える。理由: 同じところを作り替える開いた PR に気づかず作り直しを頼み、何度も指示を足したあとで捨てたことがある。
 - `staleDoneReviewDays`: 報告書が「完了」になってからこの日数たっても片付いていない作業セッションに、`cos watch` が受け箱の確認依頼を1回出す（10 分に1回見る。同じ作業セッションには一度だけ。`0` で出さない）。マージ済みか push 済みで未コミットが無ければ、確認依頼の代わりに片付ける（`auto-closed`。確認依頼を出した後でも片付け、その確認依頼は取り下げる）。
 - `periodic`: 定期の見回り。`[{ "name": "slack-check", "everyMin": 30, "hours": "09:00-20:00", "days": "mon-fri" }]` の形。`cos watch` は1周ごとに、前回の実施（`cos periodic done`）から `everyMin` 分を過ぎ、いまが時間帯の中なら `periodic` を出して終わる（上の「見張りと対応」）。`hours`（`"HH:MM-HH:MM"`・終わりは含まない・日をまたがない）と `days`（`sun mon tue wed thu fri sat` の範囲 `"mon-fri"` か並び `"mon,wed,fri"`）は省略でき、省略したら常に対象。時刻はローカル時刻。`name` は英数字・`. _ -`。形が違えば cos のコマンドが止まって知らせる。`cos status` と `cos reorient --hook` に次回が1行出る。手順そのもの（何を見回るか）は `chiefRules` や CLAUDE.md に書く。
+- `issueLists` / `taskLists`: この CoS の課題リスト／タスクリスト（上の「課題とタスク」）。`issueLists` が空でなければ `cos spawn` に関所が付く。形が違えば cos のコマンドが止まって知らせる。1つの要素の形:
+  ```json
+  { "id": "team-issues", "type": "notion", "description": "チームの課題（載せる: …／載せない: …）",
+    "database": "<DB の ID か URL>", "dataSource": "<データソースの ID・DB に複数あるときだけ>",
+    "tokenCommand": "op read op://<vault>/<item>/credential",
+    "fields": [
+      { "name": "題", "type": "title", "property": "課題名" },
+      { "name": "status", "type": "status", "property": "ステータス", "options": ["Inbox", "対応中", "完了"], "default": "Inbox" },
+      { "name": "kind", "type": "multi_select", "property": "種別", "options": ["セキュリティ", "IT"], "required": true, "description": "迷ったら IT" },
+      { "name": "team", "type": "relation", "property": "担当チーム" }
+    ],
+    "filter": { "team": "<チームのページの ID か URL>" },
+    "closed": { "field": "status", "values": ["完了"] },
+    "notes": "判断に要らない補足だけ" }
+  ```
+  - 共通: `id`（英小文字・数字・`. _ -`）・`type`・`description`（**何を載せるか・載せないか**。リストを選ぶ手がかり）・`fields`・`notes`（補足だけ。判断に要るものは `fields` に寄せる）。
+  - `fields` の1つ: `name`（`--field` で使う名前）・`type`（`title` `text` `select` `multi_select` `status` `date` `number` `checkbox` `url` `email` `people` `relation`）・`required`・`options`・`default`・`description`。notion は `property`（列の名前。既定は `name`）、local-md と github は `as`（下）。
+  - `local-md`: `file`（`~` 可・相対ならその cos.json のあるディレクトリから）。書式は TODO ファイルと同じ（`cos todo-file` の関数で読み書きする）。`fields` を書かなければ `due`（期日）だけ。`as: "due"` の項目が期日、ほかの項目と `--body` は補足（`名: 値`）に入る。
+  - `notion`: `database` か `dataSource`。トークンは `tokenCommand`（標準出力にトークンを出すコマンド）か `tokenEnv`（環境変数の名前）。トークンの値は cos.json に書かない（`token` があれば止まる）。cos はトークンを変数に持つだけで、出力・エラーに出さない。インテグレーションにその DB を共有しておく。
+    - `filter`: 同じ DB の上の絞り込み（`fields` の name → 値）。`list` はこの値で絞り、`add` はこの値を必ず入れる（違う値を渡すと止まる＝別のリストを選ぶ）。同じ DB を指すリストを、絞り込み違いでいくつでも並べてよい。
+    - `closed`: 済とみなす値（`list --open` で外す）。
+  - `github`: `repo`（owner/name）・`labels`（絞り込み＝`list` は全部付いたもの・`add` で付ける）。項目の `as` は `body`（既定・本文に `- 名: 値`）・`label`（値をラベルとして付ける）・`assignee`。`gh` の認証を使う。
+  - タスクリストの `todoFiles` の分は id `todo`（複数なら `todo-<ファイル名>`）。同じファイルを `taskLists` に local-md で書けば、そちら（description・fields）が使われる。
 - `chiefName`: 受け箱の画面に出すこの CoS の名前（空ならリポジトリの名前。サブディレクトリの CoS は `<名前>/<sub>`）。
 - `labelWidth`: サイドバーで読める幅（半角1・全角2）。`--label` をこの幅に収める。
 - `agentPrefix`: herdr のエージェント名の接頭辞（複数のリポジトリで同じ ID の体系を使うときの衝突よけ）。
