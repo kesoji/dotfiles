@@ -7,6 +7,8 @@
 //   済んでいれば何も送らず「もう済んでいます」、画面が変わっていれば新しい選択肢に入れ替えて「選び直してください」と出す。
 // - 通知は画面からは出さない。フック（cos approval-hook）がいつも terminal-notifier で出し、押すと ?approval=<id> でこの画面のカードが開く。
 //   済んだら、フック・サーバーの見回り・カードで選んだときに terminal-notifier の通知も消す（scripts/approval.mjs）。
+// - 承認待ちがあって欄が画面の外へスクロールしたら、ヘッダーの下に1行の帯（ap-bar）を出す。押すと欄のいちばん古いカードへ飛ぶ。
+//   帯では Yes／No に答えさせない（コマンドを見ないまま押させない）。欄が見えているあいだと 0 件のときは出さない。
 'use strict';
 
 const approvals = (() => {
@@ -83,6 +85,57 @@ const approvals = (() => {
       n ? h('p', { class: `ap-result${n.ok ? ' ok' : ''}`, role: 'status', text: n.text }) : null);
   }
 
+  // ───── ヘッダーの下に貼り付く帯 ─────
+  // ヘッダー（header.top・sticky）の子にして、その真下に絶対配置で出す。中身の位置をずらさない。
+  let bar = null;
+  let secSeen = true; // 欄がヘッダーの下に見えているか（IntersectionObserver）
+  let io = null;
+  let ioTop = -1;
+  const oldest = () => list.reduce((o, a) => (!o || Date.parse(a.at) < Date.parse(o.at) ? a : o), null);
+
+  function ensureBar() {
+    if (bar) return bar;
+    const top = document.querySelector('header.top');
+    if (!top) return null;
+    bar = h('button', {
+      type: 'button', class: 'ap-bar', hidden: true,
+      onclick: () => { const a = oldest(); if (a) open(a.id, { focusCard: true }); },
+    });
+    top.append(bar);
+    // ヘッダーの高さ（幅・絞り込みの行の折り返し）が変わったら、見えているかの境を張り直す
+    if (typeof ResizeObserver === 'function') new ResizeObserver(observe).observe(top); else addEventListener('resize', observe);
+    setInterval(paintBar, 30000); // 止まっている時間を進める
+    return bar;
+  }
+
+  // 欄がヘッダー（帯を除く）より下の見える範囲に1px でもあれば「見えている」。ヘッダーの高さが変わったら張り直す
+  function observe() {
+    const sec = $('sec-approvals');
+    const top = document.querySelector('header.top');
+    if (!sec || !top || typeof IntersectionObserver !== 'function') return;
+    const t = Math.round(top.getBoundingClientRect().bottom);
+    if (io && t === ioTop) return;
+    io?.disconnect();
+    ioTop = t;
+    io = new IntersectionObserver((es) => { secSeen = es[es.length - 1].isIntersecting; paintBar(); }, { rootMargin: `-${t}px 0px 0px 0px` });
+    io.observe(sec);
+  }
+
+  function paintBar() {
+    if (!ensureBar()) return;
+    const a = oldest();
+    const show = !!a && !secSeen;
+    bar.hidden = !show;
+    if (!a) return;
+    const tool = a.summary || a.tool?.name || '承認の画面';
+    bar.title = `承認待ちの欄へ移る（いちばん古いもの: ${a.repo} · ${tool}）`;
+    bar.setAttribute('aria-label', `承認待ち ${list.length} 件。いちばん古いもの ${a.repo}、${ago(a.at)}から止まっている。押すと承認待ちの欄へ移る`);
+    bar.replaceChildren(
+      h('span', { class: 'ap-bar-n', text: `承認待ち ${list.length} 件` }),
+      h('span', { class: 'ap-bar-what' }, h('b', { text: a.repo }), ` · ${tool}`),
+      h('span', { class: 'ap-bar-age', text: `${ago(a.at)}から` }));
+  }
+
   function render() {
     const sec = $('sec-approvals');
     if (!sec) return;
@@ -93,6 +146,10 @@ const approvals = (() => {
       h('h2', { class: 'ap-head', text: list.length ? `承認待ち ${list.length} 件（止まっています）` : '承認待ち' }),
       ...list.map(card),
       ...orphanNotes.map(([, n]) => h('p', { class: `ap-result${n.ok ? ' ok' : ''}`, role: 'status', text: n.text })));
+    observe();
+    // 描き直した直後は IntersectionObserver の知らせがまだ来ないので、その場で測る（欄が出た・消えた直後に帯がちらつかない）
+    if (!sec.hidden) { const r = sec.getBoundingClientRect(); secSeen = r.bottom > ioTop && r.top < innerHeight; }
+    paintBar();
   }
 
   function update(next) {
@@ -101,7 +158,8 @@ const approvals = (() => {
     openFromUrl();
   }
 
-  function open(id) {
+  // focusCard: 帯から来たときは選択肢でなくカードに焦点を置く（続けて Enter を押しても Yes にならない）
+  function open(id, { focusCard = false } = {}) {
     const el = document.getElementById(`approval-${id}`);
     if (!el) return false;
     flash = { id, at: Date.now() };
@@ -109,7 +167,7 @@ const approvals = (() => {
     el.classList.remove('flash');
     void el.offsetWidth;
     el.classList.add('flash');
-    el.querySelector('.ap-opt')?.focus({ preventScroll: true });
+    if (focusCard) { el.tabIndex = -1; el.focus({ preventScroll: true }); } else el.querySelector('.ap-opt')?.focus({ preventScroll: true });
     return true;
   }
 

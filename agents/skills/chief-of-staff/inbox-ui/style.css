@@ -1102,3 +1102,24 @@ main > .approvals { flex: 1 1 100%; min-width: 0; margin-top: 10px; display: gri
 .ap-note { color: var(--sub); font-size: 13px; margin: 8px 0 0; }
 .ap-result { margin: 8px 0 0; font-size: 13px; color: var(--danger); }
 .ap-result.ok { color: var(--ok); }
+/* 承認待ちの欄が画面の外にあるとき、ヘッダーの真下に貼り付く1行の帯（approvals.js の ap-bar）。
+   ヘッダーの子で絶対配置なので、出ても消えても中身の位置は動かない。押すと欄へ移るだけで、ここでは答えない */
+.ap-bar {
+  position: absolute; top: 100%; left: 0; right: 0;
+  display: flex; align-items: baseline; gap: 10px;
+  width: 100%; min-height: 34px; padding: 6px 16px; margin: 0;
+  border: 0; border-bottom: 1px solid color-mix(in srgb, var(--danger) 70%, #000);
+  background: var(--danger); color: var(--bg);
+  font-size: 13.5px; line-height: 1.5; text-align: left; cursor: pointer;
+  box-shadow: 0 2px 8px rgb(0 0 0 / .18);
+  animation: ap-bar-in .18s ease-out;
+}
+.ap-bar:hover { background: color-mix(in srgb, var(--danger) 88%, #000); }
+.ap-bar:focus-visible { outline: 3px solid var(--ink); outline-offset: -3px; }
+.ap-bar-n { font-weight: 700; flex: none; }
+.ap-bar-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.ap-bar-what b { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif; font-size: 13px; }
+.ap-bar-age { flex: none; opacity: .85; font-size: 12.5px; }
+.ap-bar-age::after { content: " ↑"; }
+@keyframes ap-bar-in { from { opacity: 0; transform: translateY(-4px); } }
+@media (prefers-reduced-motion: reduce) { .ap-bar { animation: none; } }
