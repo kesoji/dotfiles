@@ -8,7 +8,7 @@
 // 画面の API（cos inbox serve の /api/…）の両方が呼ぶ。画面（../inbox-ui/）は API だけに依存する。
 // CoS の一覧（どこにどの CoS がいるか）は ~/.cos/chiefs/ に記録する（noteChief・listChiefs）。
 // 依存は node の標準だけ。
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -78,6 +78,65 @@ const MAX_MESSAGE_BODY = Math.ceil((MAX_IMAGES * MAX_IMAGE_BYTES * 4) / 3) + MAX
 // 手元の HTML のリンクを HTML として出すときに付ける CSP。allow-same-origin を付けない＝その文書のオリジンは受け箱と別（null）になり、
 // 図のための JS は動くが、受け箱の API は読めず（別オリジンの応答は読めない）、POST も Origin の検査で断られる。
 export const LINK_HTML_CSP = 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox';
+
+// ───────── 手元のファイルのリンクを Finder で見せる ─────────
+// 画面の「Finder で開く」（POST /api/items/:id/links/:n/reveal）。サーバーの Mac で `open -R <パス>` を打つ＝Finder でその場所を開き、
+// ファイル（フォルダ）を選んだ状態にするだけ。既定のアプリで開く `open <パス>` は作らない（.app・.command・スクリプトを動かせてしまう）。
+// パスは画面から受け取らない。受け箱にある項目の id と links の何番目かを受け取り、項目に書かれた file: のリンクからサーバーが引く。
+
+// 項目のリンク（href）→ 手元のパス。file: でなければ null。先頭の ~ は家に展開する。
+export function localLinkPath(href, home = homedir()) {
+  if (!String(href ?? '').startsWith('file:')) return null;
+  let p;
+  try {
+    p = fileURLToPath(href);
+  } catch {
+    return null;
+  }
+  return p.replace(/^\/?~(?=\/|$)/, home); // file:///~/x は /~/x になる
+}
+
+// 手元のファイルのリンクの様子。画面はこれで「開く」を出すか（ok）、大きすぎる（big）・フォルダ（dir）・無い（missing）と案内するかを決める。
+export function linkFileInfo(href, home = homedir()) {
+  const p = localLinkPath(href, home);
+  if (!p) return null;
+  try {
+    const st = statSync(p);
+    if (st.isDirectory()) return { view: 'dir' };
+    if (!st.isFile()) return { view: 'other' };
+    return { view: st.size > MAX_LINK_FILE ? 'big' : 'ok', size: st.size };
+  } catch {
+    return { view: 'missing' };
+  }
+}
+
+// Finder で見せるパス。受け箱にある項目の links の n 番目が手元のファイル・フォルダで、実在するときだけ（なければ InboxError）。
+export function revealLinkPath(dir, id, n, home = homedir()) {
+  if (!/^\d{1,3}$/.test(String(n))) throw new InboxError(404, 'そのリンクはありません');
+  const link = getItem(dir, id).links?.[Number(n)];
+  const p = link ? localLinkPath(link.href, home) : null;
+  if (!p) throw new InboxError(404, 'そのリンクは手元のファイルではありません');
+  if (!existsSync(p)) throw new InboxError(404, `ファイルがありません: ${p}`);
+  return p;
+}
+
+// Finder で見せるのに使う open。macOS で /usr/bin/open があるときだけ（PATH は見ない）。無ければ null＝画面に押しボタンを出さない。
+export function revealOpener(platform = process.platform, exists = existsSync) {
+  return platform === 'darwin' && exists('/usr/bin/open') ? '/usr/bin/open' : null;
+}
+
+// この受け箱の画面から来た要求か。Origin（無ければ Referer）のホストが許すホスト（127.0.0.1・localhost のこのポートと .allowed-hosts）にあるときだけ true。
+// どちらも無い・"null"（sandbox の中の文書）・読めないものは false（curl など画面でないものも通さない）。
+export function sameOriginRequest(headers, allowedHosts) {
+  const from = headers.origin ?? headers.referer;
+  if (!from) return false;
+  try {
+    const u = new URL(from);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && allowedHosts.has(u.host);
+  } catch {
+    return false;
+  }
+}
 
 // status は API が返す HTTP の状態（400 入力が違う・404 無い・409 もう済んでいる）。CLI は文だけ使う。
 export class InboxError extends Error {
@@ -1350,7 +1409,7 @@ export function listChiefs(cdir, { nowMs = Date.now(), alive = pidAlive, exists 
 export function publicItem(item) {
   const out = {
     ...item,
-    links: (item.links ?? []).map((l, i) => ({ ...l, url: l.href.startsWith('file:') ? `/api/items/${item.id}/links/${i}` : l.href })),
+    links: (item.links ?? []).map((l, i) => (l.href.startsWith('file:') ? { ...l, url: `/api/items/${item.id}/links/${i}`, file: linkFileInfo(l.href) } : { ...l, url: l.href })),
   };
   if (item.images?.length) out.images = item.images.map((x, i) => ({ ...x, url: `/api/items/${item.id}/images/${i}` }));
   if (item.answer?.images?.length) out.answer = { ...item.answer, images: item.answer.images.map((x, i) => ({ ...x, url: `/api/items/${item.id}/answer-images/${i}` })) };
@@ -1368,6 +1427,7 @@ function closedAt(x) {
 //   POST /api/items/:id/answer  { choice, text, images? }   ask は選択肢の key、review は approve / reject、todo は done / cannot。images は POST /api/messages と同じ形
 //   POST /api/items/:id/read
 //   POST /api/items/:id/unlink            派生した指示のつながり（derivedFrom）を外す（CoS がつないだもの・ユーザーが派生させたもの）
+//   POST /api/items/:id/links/:n/reveal  {}   項目のリンクが指す手元のファイル・フォルダを Finder で見せる（open -R。serveInbox が受ける。この受け箱の Origin か Referer が要る）
 //   POST /api/items/:id/lines/:lineId  { choice }   今朝のまとめの行を片付ける（done・later・drop）・戻す（undo）。TODO の行に紐づけば、その行も済にする／戻す
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示・課題リストとタスクリストのリンクとサマリ＝lists）
 //   GET  /api/chiefs/report?to=<dir>&worker=<ID>   作業セッションの報告書の中身（その CoS の台帳にある、片付いていない作業セッションの報告書だけ＝reportFile が決める）
@@ -1387,7 +1447,7 @@ function closedAt(x) {
 // todoFiles は CoS 1件 → TODO ファイルの絶対パス（既定はその CoS の .claude/cos.json の todoFiles）。today はローカルの今日（YYYY-MM-DD）。
 export function handleApi(dir, method, pathname, {
   query = new URLSearchParams(), body = null, chiefs = () => listChiefs(chiefsDir()), chiefStatus = null,
-  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true, addedAt = todoAddedAtFor(dir), listFile = null, reportFile = null,
+  todoFiles = (c) => todoFilesOf(c.dir, homedir()), today = localDay(Date.now()), commit = true, addedAt = todoAddedAtFor(dir), listFile = null, reportFile = null, reveal = false,
 } = {}) {
   try {
     const seg = pathname.split('/').filter(Boolean).map(decodeURIComponent);
@@ -1485,6 +1545,7 @@ export function handleApi(dir, method, pathname, {
           v: INBOX_V,
           now: new Date().toISOString(),
           staleAskDays: STALE_ASK_DAYS,
+          reveal: Boolean(reveal), // 手元のファイルのリンクに「Finder で開く」を出せるか（サーバーが macOS で open があるとき）
           counts: openCounts(items),
           waiting: overLimit(items, 0).n,
           unreadMessages: items.filter((x) => x.kind === 'message' && x.status === 'open').length,
@@ -1785,7 +1846,8 @@ export function readAllowedHosts(dir) {
 // approvalDeps: 承認待ちに返事するときの herdr（{ herdrFor, unnotify }。自己テスト・試験で送る関数を差し替える）。sweepMs: 済んだ承認待ちを見回る間隔
 // remotes: 別の Mac の受け箱（() => { remotes: [{ name, url }], error }。remote.mjs の readRemotes）。あれば、その項目・CoS・TODO を混ぜて返し、
 //   印（@<名前>:）の付いた項目・宛先への操作をその受け箱へ中継する（remote.mjs）。remoteOpts は remoteHub への差し替え（自己テスト）。
-export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null, approvalDeps = {}, sweepMs = 5000, remotes = null, remoteOpts = {} }) {
+// revealBin: 「Finder で開く」に使う open（既定は revealOpener＝macOS の /usr/bin/open。null なら画面に出さない）。runReveal・revealLog は自己テストの差し替え。
+export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null, approvalDeps = {}, sweepMs = 5000, remotes = null, remoteOpts = {}, revealBin = revealOpener(), runReveal = null, revealLog = (s) => console.log(s) }) {
   const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`, ...readAllowedHosts(dir)]);
   const send = (res, status, body, type, headers = {}) => {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
@@ -1860,7 +1922,7 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
           if (plan?.error) return sendJson(res, plan.status, { error: plan.error });
           if (plan) return forwardOr500(res, hub.forward(plan));
         }
-        const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus, listFile, reportFile });
+        const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus, listFile, reportFile, reveal: Boolean(revealBin) });
         if (hub && r.status === 200 && r.json && ['/api/items', '/api/chiefs', '/api/todos'].includes(url.pathname) && hub.active()) {
           return hub.merged(url.pathname, url.searchParams, r.json).then((j) => sendJson(res, 200, j), () => sendJson(res, 200, r.json));
         }
@@ -1872,6 +1934,9 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
       const choose = /^\/api\/approvals\/([^/]+)\/choose$/.exec(url.pathname);
       // 承認待ちに返事するのは、画面でユーザーが押したときだけ（CoS・作業セッションは呼ばない）
       if (choose && !fromBrowser(req.headers, ok)) return sendJson(res, 403, { error: '承認待ちへの返事は受け箱の画面からだけです' });
+      // Finder で見せる（open -R）。手元の項目だけ（別の Mac の項目は中継しない）。Origin か Referer がこの受け箱でなければ断る（無いものも断る）
+      const reveal = /^\/api\/items\/([^/]+)\/links\/(\d{1,3})\/reveal$/.exec(url.pathname);
+      if (reveal && !sameOriginRequest(req.headers, ok)) return sendJson(res, 403, { error: 'Finder で開くのは受け箱の画面からだけです' });
       if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) return sendJson(res, 415, { error: 'Content-Type: application/json で送ってください' });
       const chunks = [];
       let size = 0;
@@ -1898,6 +1963,21 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
             apStamp = approvalsStamp(dir);
             changed();
           }, (e) => sendJson(res, 500, { error: String(e?.message ?? e) }));
+        }
+        if (reveal) {
+          if (!revealBin) return sendJson(res, 404, { error: 'この受け箱のサーバーでは Finder で開けません（macOS の open が要ります）' });
+          let file;
+          try {
+            file = revealLinkPath(dir, decodeURIComponent(reveal[1]), reveal[2]);
+          } catch (e) {
+            return sendJson(res, e instanceof InboxError ? e.status : 404, { error: String(e?.message ?? e) });
+          }
+          const run = runReveal ?? ((f, cb) => execFile(revealBin, ['-R', f], { timeout: 10_000 }, cb)); // シェルを通さない
+          return run(file, (err) => {
+            if (err) return sendJson(res, 500, { error: `Finder で開けませんでした: ${err.message}` });
+            revealLog(`[cos inbox] Finder で見せた: ${file}`);
+            return sendJson(res, 200, { ok: true, path: file });
+          });
         }
         if (hub) {
           const plan = planForward('POST', url.pathname, url.searchParams, body);
@@ -2008,6 +2088,78 @@ export function nodeOnPath(pathEnv, exists = existsSync) {
 }
 
 // ───────── 自己テスト（cos self-test から呼ぶ） ─────────
+
+// 「Finder で開く」の自己テスト: リンクの様子・項目からのパスの引き方・オリジンの検査・サーバー越しの断り方（open は打たない＝runReveal を差し替える）
+export async function selfTestReveal(assert) {
+  const dir = mkdtempSync(join(tmpdir(), 'cos-reveal-'));
+  try {
+    const home = join(dir, 'home');
+    mkdirSync(join(home, 'sub'), { recursive: true });
+    writeFileSync(join(home, 'memo.md'), '# メモ');
+    writeFileSync(join(dir, 'big.mp4'), Buffer.alloc(MAX_LINK_FILE + 1));
+    const C = { name: 'cos-r', dir: '/r/x', session: null };
+    const it = createItem(dir, { kind: 'tell', chief: C, title: 'R', links: [
+      { label: 'メモ', href: pathToFileURL(join(home, 'memo.md')).href },
+      { label: '動画', href: pathToFileURL(join(dir, 'big.mp4')).href },
+      { label: 'フォルダ', href: pathToFileURL(join(home, 'sub')).href },
+      { label: 'PR', href: 'https://example.com/1' },
+      { label: '消えた', href: pathToFileURL(join(dir, 'gone.txt')).href },
+      { label: '家', href: 'file:///~/memo.md' },
+    ] });
+    // リンクの様子（画面が「開く」か案内かを決める）
+    const pl = publicItem(it).links;
+    assert(pl[0].file.view === 'ok' && pl[1].file.view === 'big' && pl[1].file.size === MAX_LINK_FILE + 1 && pl[2].file.view === 'dir' && pl[3].file === undefined && pl[4].file.view === 'missing', `reveal: リンクの様子 ${JSON.stringify(pl.map((l) => l.file))}`);
+    assert(localLinkPath('file:///~/memo.md', home) === join(home, 'memo.md') && localLinkPath('https://example.com/', home) === null && localLinkPath('/etc/passwd', home) === null, 'reveal: file: のリンクだけを手元のパスにし、~ を展開する');
+    // 項目からパスを引く（links にある手元のもので、実在するものだけ）
+    const rp = (id, n) => { try { return revealLinkPath(dir, id, n, home); } catch (e) { return e instanceof InboxError ? e.status : e; } };
+    assert(rp(it.id, 0) === join(home, 'memo.md') && rp(it.id, '1') === join(dir, 'big.mp4') && rp(it.id, 2) === join(home, 'sub') && rp(it.id, 5) === join(home, 'memo.md'), 'reveal: 項目の links からパスを引く（~ も）');
+    assert(rp(it.id, 3) === 404 && rp(it.id, 4) === 404 && rp(it.id, 9) === 404 && rp(it.id, '-1') === 404 && rp(it.id, '0x1') === 404 && rp('nope', 0) === 404 && rp('../x', 0) === 404, 'reveal: URL のリンク・無いファイル・links に無い番号・無い項目は断る');
+    // open があるか（macOS の /usr/bin/open だけ）
+    assert(revealOpener('darwin', () => true) === '/usr/bin/open' && revealOpener('darwin', () => false) === null && revealOpener('linux', () => true) === null, 'reveal: macOS で open があるときだけ');
+    // オリジンの検査
+    const okHosts = new Set(['127.0.0.1:7788', 'localhost:7788']);
+    assert(sameOriginRequest({ origin: 'http://127.0.0.1:7788' }, okHosts) && sameOriginRequest({ origin: 'http://localhost:7788' }, okHosts) && sameOriginRequest({ referer: 'http://127.0.0.1:7788/?item=x' }, okHosts), 'reveal: この受け箱の Origin・Referer は通す');
+    assert(!sameOriginRequest({}, okHosts) && !sameOriginRequest({ origin: 'null' }, okHosts) && !sameOriginRequest({ origin: 'http://evil.example' }, okHosts) && !sameOriginRequest({ origin: 'http://127.0.0.1:7789' }, okHosts)
+      && !sameOriginRequest({ origin: 'http://evil.example', referer: 'http://127.0.0.1:7788/' }, okHosts) && !sameOriginRequest({ referer: 'file:///127.0.0.1:7788' }, okHosts) && !sameOriginRequest({ referer: 'garbage' }, okHosts), 'reveal: Origin・Referer が無い・null・よそ・別のポートは断る（Origin があればそれで決める）');
+    // サーバー越し
+    const ran = [];
+    for (const [bin, flag] of [['/usr/bin/open', true], [null, false]]) {
+      const server = serveInbox({ dir, port: 0, uiDir: dir, chiefs: () => [], sweepMs: 3_600_000, revealBin: bin, runReveal: (f, cb) => { ran.push(f); cb(null); }, revealLog: () => {} });
+      await new Promise((r) => server.once('listening', r));
+      try {
+        const origin = `http://127.0.0.1:${server.address().port}`;
+        const g = await (await fetch(`${origin}/api/items`)).json();
+        assert(g.reveal === flag, `reveal serve: GET /api/items の reveal は ${flag}`);
+        const post = (path, headers = { origin, 'content-type': 'application/json' }) => fetch(`${origin}${path}`, { method: 'POST', headers, body: '{}' }).then((r) => r.status);
+        const p0 = `/api/items/${encodeURIComponent(it.id)}/links/0/reveal`;
+        if (!flag) {
+          assert((await post(p0)) === 404 && ran.length === 1, 'reveal serve: open の無いサーバーは断る');
+          continue;
+        }
+        assert((await post(p0)) === 200 && ran[0] === join(home, 'memo.md'), 'reveal serve: 画面からなら項目のパスで open -R を打つ');
+        ran.length = 0;
+        const st = [
+          await post(p0, { 'content-type': 'application/json' }),
+          await post(p0, { origin: 'http://evil.example', 'content-type': 'application/json' }),
+          await post(p0, { origin: 'null', 'content-type': 'application/json' }),
+          await post(p0, { origin, 'content-type': 'text/plain' }),
+          await post(p0, { origin, 'content-type': 'application/x-www-form-urlencoded' }),
+          await post(`/api/items/${encodeURIComponent(it.id)}/links/3/reveal`),
+          await post(`/api/items/${encodeURIComponent(it.id)}/links/9/reveal`),
+          await post('/api/items/nope/links/0/reveal'),
+          await post('/api/items/%40m%3Ax/links/0/reveal'),
+          (await fetch(`${origin}${p0}`)).status,
+        ];
+        assert(JSON.stringify(st) === JSON.stringify([403, 403, 403, 415, 415, 404, 404, 404, 404, 405]) && ran.length === 0, `reveal serve: Origin なし・よそ・null は 403、JSON でなければ 415、links に無い・URL・無い項目は 404、GET は断る ${JSON.stringify(st)}`);
+        ran.push('x'); // 次の周（open の無いサーバー）で増えないことを見る
+      } finally {
+        await new Promise((r) => server.close(r));
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 export function selfTestInbox(assert) {
   const throws = (fn, status) => {

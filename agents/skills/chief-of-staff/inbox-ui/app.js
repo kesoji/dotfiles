@@ -9,6 +9,7 @@ const state = {
   items: [],
   counts: { ask: 0, review: 0, todo: 0, tell: 0 },
   staleAskDays: 3,
+  reveal: false, // サーバーが「Finder で開く」に対応しているか（GET /api/items の reveal）
   filter: urlView().cos ?? (load('cos-inbox-filter') || ''), // URL（?cos=）が先、無ければ前に選んだもの
   kind: (() => { const k = urlView().kind ?? load('cos-inbox-kind'); return FILTER_KINDS.includes(k) ? k : ''; })(), // 種類の絞り込み（CoS の絞り込みとは独立。両方が効く。URL は ?kind=）
   drafts: new Map(), // id → { choice, text, rejecting }（描き直しても書きかけを失わない）
@@ -111,6 +112,7 @@ function refresh() { // 全件を取り直す。取り直している最中に�
       state.items = j.items;
       state.counts = j.counts;
       state.staleAskDays = j.staleAskDays ?? 3;
+      state.reveal = Boolean(j.reveal); // 古い版のサーバーには無い＝Finder の押しボタンを出さない
       approvals.update(ap ? ap.approvals || [] : []); // 承認待ちのカード（通知はフックが terminal-notifier で出す）。render の前に入れる（タブの題と favicon の件数に足すため）
       render();
       webNotify.scan(state.items, workerQuestions(state.chiefs, state.items)); // 新しく届いた手の要るものを通知する（notify.js）
@@ -335,9 +337,30 @@ function linkHref(l, repo) {
   if (/\.(md|markdown)$/i.test(l.href)) return `${ALT_ORIGIN}/view.html?src=${encodeURIComponent(url)}&name=${encodeURIComponent(l.label)}${repo ? `&repo=${encodeURIComponent(repo)}` : ''}`;
   return `${ALT_ORIGIN}${url}`;
 }
+// 手元のファイルのリンク（サーバーが file に様子を付ける）。大きすぎる・フォルダは画面で出せないので案内に替え、
+// サーバーが対応していれば（state.reveal）「Finder で開く」を添える。別の Mac の項目（id が @ で始まる）には出さない（Finder はその Mac で開く）。
+const LINK_NOTE = { big: (f) => `大きすぎて画面では出せません（${(f.size / 1048576).toFixed(1)}MB）`, dir: () => 'フォルダです', missing: () => 'ファイルがありません', other: () => '画面では出せません' };
+function linkItem(item, l, i) {
+  const f = l.file;
+  const open = !f || f.view === 'ok' ? h('a', { href: linkHref(l, item.repo), target: '_blank', rel: 'noopener noreferrer', text: `${l.label} を開く` }) : null;
+  const note = open ? null : h('span', { class: 'link-note', text: `${l.label}: ${(LINK_NOTE[f.view] || LINK_NOTE.other)(f)}` });
+  const canReveal = f && f.view !== 'missing' && state.reveal && !String(item.id).startsWith('@');
+  const reveal = canReveal ? h('button', { type: 'button', class: 'reveal', title: 'この Mac の Finder で場所を開きます（ファイルは選んだ状態）', text: 'Finder で開く', onclick: (e) => revealLink(item, i, e.currentTarget) }) : null;
+  return note || reveal ? h('span', { class: 'link-file' }, open, note, reveal) : open;
+}
+async function revealLink(item, i, btn) {
+  btn.disabled = true;
+  try {
+    await api('POST', `/api/items/${encodeURIComponent(item.id)}/links/${i}/reveal`, {});
+  } catch (e) {
+    showError(`Finder で開けません: ${e.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
 function linksBlock(item) {
   if (!item.links || !item.links.length) return null;
-  return h('div', { class: 'links' }, item.links.map((l) => h('a', { href: linkHref(l, item.repo), target: '_blank', rel: 'noopener noreferrer', text: `${l.label} を開く` })));
+  return h('div', { class: 'links' }, item.links.map((l, i) => linkItem(item, l, i)));
 }
 
 // 指示への返事なら、元の指示を1行で出す

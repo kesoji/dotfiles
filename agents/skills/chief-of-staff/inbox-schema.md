@@ -289,9 +289,10 @@ CoS が `cos brief --file <JSON>` で出す、朝のまとめ。画面は一番�
 
 | 呼び出し | 中身 |
 | --- | --- |
-| `GET /api/items` | `{ v, now, staleAskDays, counts: { ask, review, todo, tell }, waiting, unreadMessages, chiefs: [名前], items: [...], skipped }`。`items` は未対応を「要返事 → 確認依頼 → やること → 読むだけ → 指示（CoS が未読）」・古い順で先に、済んだものを新しい順で後ろに並べる。`counts` はユーザーの未対応の件数（指示は入らない）、`waiting` は返事待ち（`ask + review + todo`）、`staleAskDays` は未対応の要返事・やることを赤く出すまでの日数、`unreadMessages` は CoS がまだ読んでいない指示の件数。`?status=open` で未対応だけ |
+| `GET /api/items` | `{ v, now, staleAskDays, reveal, counts: { ask, review, todo, tell }, waiting, unreadMessages, chiefs: [名前], items: [...], skipped }`。`items` は未対応を「要返事 → 確認依頼 → やること → 読むだけ → 指示（CoS が未読）」・古い順で先に、済んだものを新しい順で後ろに並べる。`counts` はユーザーの未対応の件数（指示は入らない）、`waiting` は返事待ち（`ask + review + todo`）、`staleAskDays` は未対応の要返事・やることを赤く出すまでの日数、`unreadMessages` は CoS がまだ読んでいない指示の件数、`reveal` は「Finder で開く」（下）を使えるか（サーバーが macOS で `/usr/bin/open` があるとき `true`）。`?status=open` で未対応だけ |
 | `GET /api/items/:id` | 1件 |
 | `GET /api/items/:id/links/:n` | `links[n]` が手元のファイル（`file:`）のとき、その中身を返す。項目に書かれたファイルしか読めない。`.html`／`.htm` は `text/html` で、`Content-Security-Policy: sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox` を付けて返す（下の「手元のファイルのリンク」）。ほかは `text/plain` |
+| `POST /api/items/:id/links/:n/reveal` | 本文 `{}`。`links[n]` が指す手元のファイル・フォルダを、サーバーの Mac で `open -R`（Finder でその場所を開いて選んだ状態にするだけ）。パスは受け取らず、項目のリンクからサーバーが引く。`Origin`（無ければ `Referer`）がこの受け箱でなければ 403（無いのも 403）、`links[n]` が無い・`file:` でない・ファイルが無い・項目が無いは 404、`reveal` が `false` のサーバーも 404。別の Mac の項目は中継しない。`{ ok, path }` を返す |
 | `POST /api/items/:id/answer` | 本文 `{ "choice": …, "text": …, "images"?: [{ "name", "data" }] }`。返事を付けて、項目を返す。`choice` は ask なら選択肢の `key`、review なら `approve`／`reject`、todo なら `done`／`cannot`。`images` は `POST /api/messages` と同じ形・同じ上限（本文の上限も同じく広い）で、`answer.images` に入る |
 | `POST /api/items/:id/read` | `tell` を既読にして、項目を返す（もう既読なら何も変えない） |
 | `POST /api/items/:id/unlink` | 派生した指示（`derivedFrom`）のつながりを外して、項目を返す（上の「派生」）。派生でない指示は 400 |
@@ -309,6 +310,7 @@ CoS が `cos brief --file <JSON>` で出す、朝のまとめ。画面は一番�
 | `GET /api/events` | 押し出し（SSE）。つないだときに `hello`、受け箱か TODO ファイルが変わるたびに `change` が届く（データは `{ "rev": 数 }`）。受け取ったら `GET /api/items`・`GET /api/todos` で全件を取り直す。`?notify=1` でつなぐと「この画面は通知を出せる」の申告になり、サーバーがその数を `<受け箱>/.web/notify-<pid>-<port>.json`（`{ pid, port, clients, beatAt }`。20 秒ごとに書き直す）に書く。CLI は数が1以上なら macOS の通知を出さない。`cos alert`／`cos watch` の急ぎの知らせは `alert`（データは `{ id, at, title, body, level, kind, worker, chiefDir }`）で届く。承認待ちが増えた・消えたときも `change` が届く（`GET /api/approvals` を取り直す） |
 
 - API が返す項目の `links` には `url` が足されている。`file:` のリンクは `/api/items/:id/links/:n`、それ以外は `href` と同じ。画面は `url` を開く（ブラウザは http のページから `file:` を開けないため）。
+- 手元のファイルのリンクには `file` も足されている。`{ view: "ok" \| "big" \| "dir" \| "missing" \| "other", size? }`（`big` は画面に出せる上限 5MB を超えたもの）。画面は `ok` なら「開く」、ほかは「大きすぎて画面では出せません」などの案内を出し、`reveal` が `true` なら「Finder で開く」の押しボタンを添える（`missing` と別の Mac の項目には出さない）。既定のアプリでファイルを開く API は作らない（`.app`・`.command` などを動かせてしまう）。
 - **手元のファイルのリンク**: `.html`／`.htm` は HTML として表示する。CSP の `sandbox` に `allow-same-origin` を付けないので、その文書のオリジンは受け箱と別（`null`）になる。図のための JS は動くが、受け箱の API の応答は読めず、`POST` は `Origin` の検査で断られる（403）。相対パスの画像・CSS・スクリプトは読めない（その URL は API に無い）ので、1ファイルで完結する HTML を前提にする。
 - 画面は、手元のファイルのリンク（`.html`・`.md` の表示＝`view.html`・そのほかのテキスト）を、もう片方のホスト名の URL で開く（画面が `127.0.0.1:<port>` なら `localhost:<port>`、`localhost:<port>` なら `127.0.0.1:<port>`）。同じサーバーだがオリジンが別なので、アプリ（PWA）の窓の中ではなくブラウザの別タブで開く。サーバーはどちらの `Host` も受ける。外部の `http(s)` のリンクは、もともと別オリジンなのでそのまま。
 - 誤りは `{ "error": "文" }` と HTTP の状態で返す。400＝入力が違う・404＝無い・409＝もう済んでいる。

@@ -86,7 +86,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   INBOX_DEFAULT_PORT, InboxError, KIND_LABEL, SERVICE_LABEL, STALE_ASK_DAYS,
   ackItem, answerItem, answerLabel, linkDerived, unlinkDerived, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
-  messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
+  messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, selfTestReveal, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
   briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
   binOnPath, clearWebNotify, macNotifyCommand, postWebAlert, webNotifyActive,
@@ -6023,6 +6023,7 @@ async function selfTest() {
   selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
   selfTestInbox(assert);
+  await selfTestReveal(assert);
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
   selfTestBrief(assert);
