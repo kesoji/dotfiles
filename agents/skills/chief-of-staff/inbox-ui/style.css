@@ -567,6 +567,10 @@ main > .chiefs[hidden] { display: none; }
 .mn-next { grid-column: 1 / -1; display: flex; gap: 8px; align-items: baseline; min-width: 0; padding-left: 4px; font-size: 12px; color: var(--sub); }
 .mn-next .k { flex: none; }
 .mn-next .nt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+/* 未読の読むだけが残る行: 2行目の頭に、吹き出しの未読の行（.row.unread）と同じ青丸。2件以上なら数も */
+.udot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); align-self: center; }
+.mn-next .un-n { flex: none; margin-left: -4px; color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+.mn-next.unread .nt { font-weight: 650; }
 /* 番で目立ち方を変える: あなたの番＝橙の枠と地・CoS が未読＝点線の枠・完了と静か＝薄く */
 .mn[data-turn="you"] { border-color: color-mix(in srgb, var(--ask) 45%, var(--line)); background: var(--mn-you-bg); }
 .mn[data-turn="you"] .mn-turn { color: #fff; background: var(--ask); }

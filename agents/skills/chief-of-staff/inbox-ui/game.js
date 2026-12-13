@@ -8,7 +8,8 @@
 // （広い幅は左から右・中くらいは「あなた」を上に置いて CoS から右へ・狭い幅は上から下）。
 // 図は描き直しのたびに作り直さない。行（li）は指示の id ごとに覚えて使い回し、中身が変わった行だけ差し替える（入力中の文字・フォーカス・開いた吹き出しを失わない）。
 // 線の状態: あなたの番の指示へ＝橙、作業中の札がある指示へ＝流れる破線、CoS が未読の指示へ＝点線、完了・静か＝薄い線。あなた → CoS の線は見張りの有無と、あなたの番の件数。
-// 凡例（札の色）は図の下に1か所だけ。色・大きさ・動きは style.css の「ステータス画面」「構成図」の変数とクラスで差し替える。
+// 未読の読むだけ（返事の要らない知らせ）が残る指示の行は、2行目の頭に吹き出しと同じ青丸（2件以上なら数も）を出す。読むと消える。「あなたの番」の数には入れない。
+// 凡例（札の色・未読の青丸）は図の下に1か所だけ。色・大きさ・動きは style.css の「ステータス画面」「構成図」の変数とクラスで差し替える。
 // app.js の関数（h・ago・when・chiefTag・workerKind・workerTitle・workerStateText・staleDays・setFilter・state・repliesOf・stateOf・msgTurn・reconcile・row・CARD_OF・touch・cardSig・rowSig・compose・aboutMark・derivedKids・load・save）を使う。
 'use strict';
 
@@ -36,9 +37,10 @@ function workerChip(c, w, big = false) {
   }, h('i', { class: 'led', 'aria-hidden': 'true' }), h('b', { class: 'wc-name', text: name }), word ? h('span', { class: 'wc-state', text: word }) : null);
   return btn;
 }
-// 凡例（図の下に1か所）: 札の色
-const lbLegend = () => h('p', { class: 'legend lb-legend', 'aria-label': '作業セッションの札の凡例' },
-  W_KINDS.map((k) => h('span', { class: `lg-i k-${k}` }, h('i', { class: 'led', 'aria-hidden': 'true' }), KIND_STATUS_JA[k])));
+// 凡例（図の下に1か所）: 札の色（札があるとき）・未読の読むだけの青丸（青丸の出た行があるとき）
+const lbLegend = (workers, unread) => h('p', { class: 'legend lb-legend', 'aria-label': '構成図の凡例' },
+  workers ? W_KINDS.map((k) => h('span', { class: `lg-i k-${k}` }, h('i', { class: 'led', 'aria-hidden': 'true' }), KIND_STATUS_JA[k])) : null,
+  unread ? h('span', { class: 'lg-i lg-unread' }, h('i', { class: 'udot', 'aria-hidden': 'true' }), '未読の読むだけ') : null);
 
 // 返事待ちの件数を玉（pip）で。多いほど色が強くなる（data-level）
 const PIP_MAX = 8;
@@ -116,11 +118,14 @@ function workerHomes(chiefs) {
 const homesOf = (id) => (state.homes ? state.homes.homes.get(id) || [] : []);
 // 行の番（目立ち方・札の文字）: you・''（CoS が未読）・cos・done・quiet・withdrawn
 const nodeTurn = (m) => (m.status === 'withdrawn' ? 'withdrawn' : msgTurn(m));
-// 完了・静かな指示（畳んでよい）。あなたの番・CoS が未読・作業中は畳まない。完了は、締めの報告が未読のうちは畳まない。
-// 最後の出来事が 24 時間より前なら、未読の読むだけが残っていても畳む（読まずに置いた古い知らせで、ここを埋めない）
+// 未読の読むだけ（まだ読んでいないもの。既読になって薄くなっている途中のものは数えない）
+const unreadOf = (m) => { const t = state.threads.get(m.id); return t ? t.unread.filter((x) => x.status === 'open') : []; };
+// 完了・静かな指示（畳んでよい）。あなたの番・CoS が未読・作業中・未読の読むだけが残るものは畳まない（畳むと残っていると分からない）。
+// 完了は、締めの報告が薄くなって消えるまで畳まない。それ以外は、最後の出来事が 24 時間より前なら畳む
 function msgSettled(m) {
   const t = state.threads.get(m.id);
   if (t && t.focus.length) return false;
+  if (unreadOf(m).length) return false;
   if (m.status === 'open' || msgStage(m).stage === 2) return false;
   if (m.status === 'withdrawn') return true;
   const s = stateOf(m);
@@ -153,7 +158,8 @@ function msgNode(m) {
   const turn = nodeTurn(m);
   const t = state.threads.get(m.id);
   const you = Boolean(t && t.focus.length);
-  const next = !you && t && t.unread.length ? t.unread[0] : null;
+  const fresh = unreadOf(m);
+  const next = !you && t && t.unread.length ? fresh[0] || t.unread[0] : null;
   const text = String(m.body || m.title || '').split('\n').find((s) => s.trim()) || m.title;
   const full = String(m.body || m.title || '');
   const el = h('div', { class: 'mn', 'data-turn': turn, 'data-pkey': `m:${m.id}`, onclick: (e) => { if (e.target.closest('.wchip, a')) return; wpop.toggle(el, `m:${m.id}`); } },
@@ -166,14 +172,17 @@ function msgNode(m) {
         h('span', { class: 'pv', text }))),
     homesOf(m.id).length ? h('span', { class: 'mn-ws' }, homesOf(m.id).map(({ c, w }) => workerChip(c, w))) : null,
     h('span', { class: 'mn-meta' }, stepsBar(), h('span', { class: 'age' })),
-    next ? h('span', { class: 'mn-next' }, h('span', { class: 'k', text: KIND_JA.tell }), h('span', { class: 'nt', text: next.title })) : null);
+    next ? h('span', { class: `mn-next${fresh.length ? ' unread' : ''}`, title: fresh.length ? `未読の読むだけ ${fresh.length} 件（押すと吹き出しで読める）` : null },
+      fresh.length ? h('i', { class: 'udot', 'aria-label': `未読 ${fresh.length} 件` }) : null,
+      fresh.length > 1 ? h('b', { class: 'un-n', 'aria-hidden': 'true', text: String(fresh.length) }) : null,
+      h('span', { class: 'k', text: KIND_JA.tell }), h('span', { class: 'nt', text: next.title })) : null);
   return el;
 }
 const msgNodeSig = (m) => {
   const t = state.threads.get(m.id);
   const you = Boolean(t && t.focus.length);
   return JSON.stringify([m.id, m.body, m.title, nodeTurn(m), (m.images || []).length, m.todoLine || null, m.inReplyTo || null, m.inReplyTo ? state.items.find((y) => y.id === m.inReplyTo)?.title ?? null : null, you,
-    !you && t && t.unread.length ? [t.unread[0].id, t.unread[0].title] : null,
+    !you && t && t.unread.length ? [t.unread.map((x) => [x.id, x.title, x.status])] : null,
     homesOf(m.id).map(({ c, w }) => [wpopKey(c, w), w.label, w.title, workerKind(w), w.reportPending != null, staleDays(w), workerStateText(w)])]);
 };
 // 描き直さずに変えるところ: 経過・段階のバー
@@ -345,10 +354,12 @@ function paintChiefMap(slot, chiefs, waitOf) {
   for (const [id, li] of lb.lis) if (!lb.used.has(id)) { li.remove(); lb.lis.delete(id); }
   placeKids(map, [map.children[0], map.children[1], lb.you, lb.tier]);
   map.lbLinks = links;
-  // 凡例（札がどこにも無ければ出さない）
+  // 凡例（札も青丸もどこにも無ければ出さない）
   const anyWorker = chiefs.some((c) => (c.workers || []).length);
-  if (anyWorker && !lb.legend) lb.legend = lbLegend();
-  placeKids(slot, [map, anyWorker ? lb.legend : null].filter(Boolean));
+  const anyUnread = Boolean(map.querySelector('.mn-next.unread'));
+  const legendSig = `${anyWorker}/${anyUnread}`;
+  if (lb.legendSig !== legendSig) { lb.legend = anyWorker || anyUnread ? lbLegend(anyWorker, anyUnread) : null; lb.legendSig = legendSig; }
+  placeKids(slot, [map, lb.legend].filter(Boolean));
   if (lbResize && !slot.lbObserved) { lbResize.observe(slot); slot.lbObserved = true; }
   drawWires();
 }
