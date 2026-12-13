@@ -218,6 +218,8 @@ function briefCard(item, today) {
   return d;
 }
 
+const MORNING_FROM_HOUR = 5; // 「おはよう」のカードを出し始める時刻
+
 function helloCard(target, today) {
   const hour = new Date().getHours();
   const early = hour < 9;
@@ -259,7 +261,9 @@ function paintMorning(force = false) {
   const skipped = load(MORNING_SKIP_KEY) === today && !brief && !asked;
   // 全部片付けて、薄くなって消えたまとめ（または読み込んだときにもう片付いていたもの）。「済んだもの」に出るので、ここには何も出さない（「おはよう」も出し直さない）
   const gone = Boolean(brief) && brief.status === 'read' && !state.kept.has(brief.id);
-  const hide = Boolean(state.kind) || skipped || (!state.chiefs.length && !brief) || (gone && !asked);
+  // 夜中（0〜5 時）はまだ「朝」ではないので、「おはよう」を出さない（まとめ・送った「おはよう」があれば出す）
+  const night = new Date().getHours() < MORNING_FROM_HOUR && !brief && !asked;
+  const hide = Boolean(state.kind) || skipped || night || (!state.chiefs.length && !brief) || (gone && !asked);
   const minute = Math.floor(Date.now() / 60000);
   const fbSig = brief ? state.items.filter((m) => m.kind === 'message' && m.briefLine && m.briefLine.item === brief.id).map((m) => [m.id, m.status]) : null;
   const sig = JSON.stringify([hide, today, brief && [brief.id, brief.status, brief.brief, state.kept.has(brief.id)], fbSig, asked && [asked.id, asked.status], target && [target.name, target.watch && target.watch.alive], state.chiefs.map((c) => c.name), morningUi.sending, [...state.busy].filter((k) => k.includes('/')), new Date().getHours() < 9, minute]);
