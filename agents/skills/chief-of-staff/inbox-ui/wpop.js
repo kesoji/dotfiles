@@ -1,4 +1,5 @@
-// 構成図の吹き出し。開くものは2つ（key で分ける）:
+// 構成図の吹き出し。開くものは3つ（key で分ける）:
+//   あなた（you。図の「あなた」の箱を押す）: あなたの番・今日のクリア・連続の内訳と、この7日の棒（game.js の youDetail）。
 //   作業セッション（w:<CoS の dir>#<ID>。札を押す）: その作業セッションに結びついた受け箱の項目を、その場で返事できるように出す。
 //     結びつき: 同じ CoS（chief.dir）で worker がその作業セッションの ID の、未対応の要返事・確認依頼・やること。無ければ「作業セッションの質問」のカード（wq.js）。
 //     カードは app.js の askCard・reviewCard・todoCard・wqCard を inPop 付きで呼んで作る（描き方・答えの送り方は列と同じ。id は付けない・最初から開いて出す）。
@@ -62,6 +63,7 @@ const wpop = (() => {
 
   function paint() {
     if (cur.key.startsWith('m:')) { paintMsg(cur.key.slice(2)); return; }
+    if (cur.key === 'you') { paintYou(); return; }
     el.setAttribute('aria-labelledby', 'wpop-title');
     el.removeAttribute('aria-label');
     const f = findWorker(cur.key.slice(2));
@@ -113,6 +115,20 @@ const wpop = (() => {
       w.reportPath ? h('a', { class: 'wp-full', href: reportHref(c, w), target: '_blank', rel: 'noopener noreferrer', text: '報告書の全文を開く' }) : null,
     ].filter(Boolean));
     sum.hidden = !sum.childElementCount;
+  }
+
+  // あなたの吹き出し（図の「あなた」の箱を押す）: 番の数・今日のクリア・連続の内訳と、この7日の棒（game.js の youDetail）
+  function paintYou() {
+    el.setAttribute('aria-labelledby', 'wpop-title');
+    el.removeAttribute('aria-label');
+    head.replaceChildren(h('div', { class: 'wp-titles' }, h('h3', { id: 'wpop-title', class: 'wp-title', text: 'あなた' })), closeBtn());
+    sumSig = '';
+    sum.replaceChildren(...youDetail());
+    sum.hidden = false;
+    notice.hidden = true;
+    list.hidden = true;
+    footSig = '';
+    foot.replaceChildren();
   }
 
   // 指示の吹き出し

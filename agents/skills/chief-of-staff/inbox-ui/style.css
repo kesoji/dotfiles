@@ -448,10 +448,24 @@ main > .chiefs[hidden] { display: none; }
 .flame { width: 11px; height: 14px; background: var(--st-flame); border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; clip-path: polygon(50% 0, 85% 40%, 100% 70%, 80% 100%, 20% 100%, 0 70%, 15% 40%); }
 .streak.zero { color: var(--sub); }
 .streak.zero .flame { background: var(--st-sleep); }
-.week { display: inline-flex; align-items: flex-end; gap: 2px; height: 18px; }
-.week i { width: 6px; height: var(--h); border-radius: 2px; background: color-mix(in srgb, var(--st-star) 60%, var(--card)); }
-.week i.today { background: var(--st-star); }
-.week i.none { background: var(--st-track); }
+.flame.off { background: var(--st-sleep); }
+/* あなたの吹き出し（wpop の key 'you'・game.js の youDetail）: ラベル付きの内訳と、この7日の棒 */
+.yd { display: grid; gap: 8px; margin: 0; }
+.yd-row { display: grid; grid-template-columns: 16px auto 1fr; align-items: baseline; column-gap: 8px; }
+.yd-row > i { align-self: start; margin-top: 4px; } /* 注が折り返しても、印は1行目に揃える */
+.yd dt { white-space: nowrap; color: var(--sub); }
+.yd dd { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.yd dd b { font-size: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.yd-note { font-size: 11.5px; color: var(--sub); }
+.yd-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--st-pip); }
+.yd-dot.zero { background: var(--ok); }
+.yd-week { margin: 4px 0 0; }
+.yd-week figcaption { font-size: 11.5px; color: var(--sub); margin-bottom: 4px; }
+.yd-bars { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.yd-bars li { display: grid; grid-template-rows: auto 44px auto; justify-items: center; align-items: end; gap: 2px; font-size: 11px; color: var(--sub); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.yd-bars i { width: 14px; height: var(--h); border-radius: 3px; background: color-mix(in srgb, var(--st-star) 60%, var(--card)); }
+.yd-bars i.today { background: var(--st-star); }
+.yd-bars i.none { background: var(--st-track); }
 
 /* ───── 構成図（game.js の paintChiefMap）: あなた → CoS（ロードバランサー）→ 送った指示（派生の木。作業セッションは行の右の札） ─────
    ノードは HTML、線は .lb-wires（SVG）。向きは #chief-map の幅で決まる:
@@ -461,7 +475,7 @@ main > .chiefs[hidden] { display: none; }
    向きは --lb-up（あなた → CoS）・--lb-down（CoS → 指示）の h／v で game.js の drawWires に伝える。親 → 派生した指示の線はいつも縦（--mt-trunk）。
    色・大きさ・線・動きはこの変数で差し替える。線の動き（流れ・点滅）は prefers-reduced-motion: no-preference のときだけ */
 :root {
-  --lb-you-w: 150px;              /* あなたのノードの幅（広い幅） */
+  --lb-you-w: 116px;              /* あなたのノードの幅（広い幅） */
   --lb-chief-w: 224px;            /* CoS のノードの幅 */
   --lb-gap-you: 64px;             /* あなた ↔ CoS の間（線のラベルが入る） */
   --lb-gap-tree: 44px;            /* CoS ↔ 指示の木の間 */
@@ -491,11 +505,16 @@ main > .chiefs[hidden] { display: none; }
 .lb-branch { display: grid; grid-template-columns: var(--lb-chief-w) minmax(0, 1fr); column-gap: var(--lb-gap-tree); align-items: start; min-width: 0; }
 
 /* あなた */
-.lb-you { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 8px 12px; border-radius: 10px; border-width: 1.5px; border-color: var(--ink); }
+/* 箱は数と短い印だけ（ラベル・7日の棒は押すと開く吹き出し）。どの幅でも折り返さない。
+   広い幅は 2 段（あなた 番の数／★クリア 連続）。2 段目は 1 行の高さで切り、入らない印は後ろ（連続 → クリア）から行ごと落とす */
+.lb-you { display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 6px 10px; border-radius: 10px; border-width: 1.5px; border-color: var(--ink); font: inherit; color: inherit; text-align: left; cursor: pointer; white-space: nowrap; }
+.lb-you:hover, .lb-you.wp-src { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 12%, transparent); }
+.pl-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .pl-name { font-weight: 650; }
-.you-turn b { font-size: 15px; font-variant-numeric: tabular-nums; color: var(--st-pip); }
-.you-turn.zero { color: var(--sub); }
-.you-turn.zero b { color: var(--ok); }
+.you-turn { font-size: 15px; font-variant-numeric: tabular-nums; color: var(--st-pip); }
+.you-turn.zero { color: var(--ok); }
+.pl-nums { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; height: 22px; overflow: hidden; }
+.pl-nums > span { flex: none; gap: 4px; }
 
 /* CoS（ロードバランサー） */
 .lb-chief { width: var(--lb-chief-w); max-width: 100%; padding: 7px 10px 8px; border-radius: 10px; border: 1.5px solid var(--lb-wire-on); font-size: 12.5px; }
@@ -591,14 +610,13 @@ main > .chiefs[hidden] { display: none; }
 /* 中くらいの幅: あなたを上に横長で置き、その下に CoS | 指示の木。あなた → CoS は縦の幹から */
 @container lbmap (max-width: 1100px) {
   .lb { --lb-up: v; grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
-  .lb-you { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 14px; justify-self: start; }
+  .lb-you { flex-direction: row; align-items: center; gap: 12px; justify-self: start; }
   .lb-tier { padding-left: var(--lb-indent); }
   .lb { --lb-chief-w: 200px; --lb-gap-tree: 36px; }
 }
 /* 狭い幅: 上から下へ。あなた → 字下げした CoS → さらに字下げした指示の木 */
 @container lbmap (max-width: 720px) {
   .lb { --lb-down: v; }
-  .lb-you { justify-self: stretch; }
   .lb-branch { grid-template-columns: minmax(0, 1fr); row-gap: 10px; }
   .lb-chief { width: 100%; }
   .mt { padding-left: var(--lb-indent); }

@@ -245,7 +245,9 @@ function branchOf(c) {
     fold.addEventListener('toggle', () => {
       save(MSG_FOLD_KEY, fold.open ? '1' : '0');
       for (const x of lb.branches.values()) if (x.fold !== fold && x.fold.open !== fold.open) x.fold.open = fold.open; // どの CoS の畳みも同じに
-      drawWires();
+      // 中の木は render（paintChiefMap）が組み立てる・外す。開いたらすぐ出し、閉じたら線の組からも外す（次の取り直しを待たない）。
+      // どの CoS の畳みも一緒に toggle が来るので、1回にまとめる
+      if (!lb.foldPending) { lb.foldPending = true; requestAnimationFrame(() => { lb.foldPending = false; if (typeof render === 'function') render(); else drawWires(); }); }
     });
     b = {
       head: h('div', { class: 'mt-head' }),
@@ -287,6 +289,7 @@ function paintChiefMap(slot, chiefs, waitOf) {
   const s = playerStats(state.items, state.todos);
   const total = waits.reduce((a, b) => a + b, 0);
   const youSig = JSON.stringify([total, s.today, s.answered, s.todo, s.brief, s.streak, s.week]);
+  lb.youTotal = total;
   if (lb.youSig !== youSig) { const y = youNode(total); if (lb.you) lb.you.replaceWith(y); lb.you = y; lb.youSig = youSig; }
   const minute = Math.floor(Date.now() / 60000);
   const target = compose.target();
@@ -366,6 +369,15 @@ function wirePath(a, b, vert, trunk) {
     : `M${f(x1)} ${f(y1)}H${f(mx - r)}Q${f(mx)} ${f(y1)} ${f(mx)} ${f(y1 + s * r)}V${f(y2 - s * r)}Q${f(mx)} ${f(y2)} ${f(mx + r)} ${f(y2)}H${f(x2)}`;
   return { d, lx: (mx + x2) / 2, ly: y2 };
 }
+// 画面に見えている要素か。閉じた details の中身は content-visibility: hidden で隠れるだけなので、getClientRects は箱を返し続ける
+// （それで測ると、畳んだ行の位置に線が残る）。checkVisibility はそれも隠れているとみなす。無いブラウザでは閉じた details の中かを見る。
+function shown(el) {
+  if (!el.isConnected || !el.getClientRects().length) return false;
+  if (typeof el.checkVisibility === 'function') return el.checkVisibility();
+  for (let d = el.parentElement && el.parentElement.closest('details:not([open])'); d; d = d.parentElement && d.parentElement.closest('details:not([open])'))
+    if (![...d.children].some((k) => k.tagName === 'SUMMARY' && k.contains(el))) return false;
+  return true;
+}
 function drawWires(map = lb.map) {
   if (!map || !map.isConnected || !map.lbLinks) return;
   const box = map.getBoundingClientRect();
@@ -382,7 +394,7 @@ function drawWires(map = lb.map) {
   const tags = [];
   const want = [];
   for (const L of [...map.lbLinks].sort((p, q) => p.z - q.z)) { // 目立たせたい線を上に重ねる
-    if (!(L.from instanceof Element) || !(L.to instanceof Element) || !L.from.isConnected || !L.to.isConnected || !L.to.getClientRects().length || !L.from.getClientRects().length) continue; // 畳んだ中・隠れた行
+    if (!(L.from instanceof Element) || !(L.to instanceof Element) || !shown(L.from) || !shown(L.to)) continue; // 畳んだ中・隠れた行
     const p = wirePath(at(L.from), at(L.to), vert[L.dir], trunk[L.dir]);
     want.push({ cls: `wire ${L.cls}`, d: p.d });
     if (L.label) tags.push(h('span', { class: 'lb-label', 'data-level': L.label.level, title: L.label.title, style: `left:${p.lx.toFixed(1)}px;top:${p.ly.toFixed(1)}px`, text: L.label.text }));
@@ -437,20 +449,39 @@ function playerStats(items, todos, today = dayOf(new Date().toISOString())) {
 }
 let lastClears = null;
 // 図の根元の「あなた」。あなたの番（返事待ち）の合計・今日のクリア・連続日数・この7日
+// 箱は数を主役に、短い印だけ（あなた・番の数・★クリア・連続）。ラベル付きの内訳と7日の棒は、押すと開く吹き出し（wpop の key 'you'・youDetail）に出す。
+// 文字は折り返さない。箱が細くて入らないときは、2段目の後ろ（連続 → クリア）から行ごと落とす（style.css の .pl-nums）
 function youNode(total) {
   const s = playerStats(state.items, state.todos);
-  const clear = h('span', { class: 'clear', title: `今日片付けた: 答えた項目 ${s.answered}・済にした TODO ${s.todo}・今朝のまとめの行 ${s.brief}` },
-    h('i', { class: 'star', 'aria-hidden': 'true' }), '今日のクリア ', h('b', { text: String(s.today) }));
+  const said = `あなた: あなたの番 ${total} 件・今日のクリア ${s.today}・連続 ${s.streak} 日`;
+  const clear = h('span', { class: 'clear' }, h('i', { class: 'star', 'aria-hidden': 'true' }), h('b', { text: String(s.today) }));
   if (lastClears !== null && s.today > lastClears) { clear.classList.add('bump'); setTimeout(() => clear.classList.remove('bump'), 900); }
   lastClears = s.today;
-  return h('div', { class: 'lb-node lb-you player', role: 'group', 'aria-label': 'あなた' },
-    h('span', { class: 'pl-name', text: 'あなた' }),
-    h('span', { class: `you-turn${total ? '' : ' zero'}`, title: `あなたの番（要返事・確認依頼・やること・作業セッションの質問）の合計 ${total} 件` }, 'あなたの番 ', h('b', { text: String(total) })),
-    clear,
-    h('span', { class: `streak${s.streak ? '' : ' zero'}`, title: s.streak ? `片付けた日が ${s.streak} 日続いています${s.today ? '' : '（今日はまだ）'}` : '今日なにか片付けると 1 日目' },
-      h('i', { class: 'flame', 'aria-hidden': 'true' }), '連続 ', h('b', { text: String(s.streak) }), ' 日'),
-    h('span', { class: 'week', title: `この7日: ${s.week.map((x) => `${Number(x.day.slice(5, 7))}/${Number(x.day.slice(8))} ${x.n}`).join('・')}`, role: 'img', 'aria-label': `この7日の片付け ${s.week.map((x) => x.n).join('・')}` },
-      s.week.map((x, i) => h('i', { class: x.n ? (i === 6 ? 'today' : '') : 'none', style: `--h:${x.n ? Math.max(18, Math.round((x.n / s.best) * 100)) : 8}%` }))));
+  const btn = h('button', { class: 'lb-node lb-you player', type: 'button', 'data-pkey': 'you', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
+    'aria-label': `${said}。押すと内訳`, title: `${said}（押すと内訳）`, onclick: () => wpop.toggle(btn, 'you') },
+    h('span', { class: 'pl-top' }, h('span', { class: 'pl-name', text: 'あなた' }), h('b', { class: `you-turn${total ? '' : ' zero'}`, text: String(total) })),
+    h('span', { class: 'pl-nums', 'aria-hidden': 'true' }, clear,
+      h('span', { class: `streak${s.streak ? '' : ' zero'}` }, h('i', { class: 'flame', 'aria-hidden': 'true' }), h('b', { text: String(s.streak) }))));
+  return btn;
+}
+// 吹き出しの中身（ラベル付きの内訳と、この7日の棒）
+function youDetail() {
+  const s = playerStats(state.items, state.todos);
+  const total = lb.youTotal || 0;
+  const row = (icon, label, value, note) => h('div', { class: 'yd-row' }, icon, h('dt', { text: label }), h('dd', {}, h('b', { text: value }), note ? h('span', { class: 'yd-note', text: note }) : null));
+  const md = (d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8))}`;
+  return [
+    h('dl', { class: 'yd' },
+      row(h('i', { class: `yd-dot${total ? '' : ' zero'}`, 'aria-hidden': 'true' }), 'あなたの番', `${total} 件`, '要返事・確認依頼・やること・作業セッションの質問'),
+      row(h('i', { class: 'star', 'aria-hidden': 'true' }), '今日のクリア', String(s.today), `答えた項目 ${s.answered}・済にした TODO ${s.todo}・今朝のまとめの行 ${s.brief}`),
+      row(h('i', { class: `flame${s.streak ? '' : ' off'}`, 'aria-hidden': 'true' }), '連続', `${s.streak} 日`, s.streak ? (s.today ? '' : '今日はまだ') : '今日なにか片付けると 1 日目')),
+    h('figure', { class: 'yd-week' },
+      h('figcaption', { text: 'この7日の片付け' }),
+      h('ol', { class: 'yd-bars' }, s.week.map((x, i) => h('li', { 'aria-label': `${md(x.day)} ${x.n}` },
+        h('span', { class: 'yd-n', text: String(x.n), 'aria-hidden': 'true' }),
+        h('i', { class: x.n ? (i === 6 ? 'today' : '') : 'none', style: `--h:${x.n ? Math.max(10, Math.round((x.n / s.best) * 100)) : 4}%`, 'aria-hidden': 'true' }),
+        h('span', { class: 'yd-d', text: i === 6 ? '今日' : md(x.day), 'aria-hidden': 'true' }))))),
+  ];
 }
 
 
