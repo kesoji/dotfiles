@@ -2124,10 +2124,12 @@ export const SERVICE_LABEL = 'local.cos-inbox';
 
 // LaunchAgent の plist。node と cos.mjs は渡されたパスのまま書く（symlink 経由＝dotfiles を更新したら、サービスを再起動すれば新しい版になる）。
 // RunAtLoad でログイン時に起動し、KeepAlive で落ちても起こし直す（ポートが使われているときは ThrottleInterval ごとに試し直し、理由がログに残る）。
-export function servicePlist({ label = SERVICE_LABEL, node, script, port = INBOX_DEFAULT_PORT, log, home, inboxDir: dir = null }) {
+// launchd の既定の PATH は /usr/bin:/bin:/usr/sbin:/sbin だけで、サーバーが呼ぶ gh や tokenCommand の op が見つからないので、pathEnv（install したシェルの PATH）を書く。
+export function servicePlist({ label = SERVICE_LABEL, node, script, port = INBOX_DEFAULT_PORT, log, home, inboxDir: dir = null, pathEnv = null }) {
   const x = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const str = (s) => `<string>${x(s)}</string>`;
-  const env = dir ? `  <key>EnvironmentVariables</key>\n  <dict>\n    <key>COS_INBOX_DIR</key>\n    ${str(dir)}\n  </dict>\n` : '';
+  const vars = [['PATH', servicePath(pathEnv)], ['COS_INBOX_DIR', dir]].filter(([, v]) => v);
+  const env = vars.length ? `  <key>EnvironmentVariables</key>\n  <dict>\n${vars.map(([k, v]) => `    <key>${k}</key>\n    ${str(v)}\n`).join('')}  </dict>\n` : '';
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -2155,6 +2157,11 @@ ${env}  <key>WorkingDirectory</key>
 </dict>
 </plist>
 `;
+}
+
+// plist に書く PATH。絶対パスの要素だけを、順番を保って重複なく残す（相対の要素はサーバーの作業ディレクトリ次第で別の場所を指すので落とす）。
+export function servicePath(pathEnv) {
+  return [...new Set(String(pathEnv ?? '').split(':').filter((d) => isAbsolute(d)))].join(':');
 }
 
 // PATH の最初の node（symlink をたどらない＝node を上げても plist を書き直さなくてよい）。無ければ null。
@@ -2459,6 +2466,11 @@ export function selfTestInbox(assert) {
   assert(/<key>RunAtLoad<\/key>\s*<true\/>/.test(pl) && /<key>KeepAlive<\/key>\s*<true\/>/.test(pl) && pl.split('/h/Library/Logs/cos-inbox.log').length === 3 && !pl.includes('EnvironmentVariables'), 'inbox service: RunAtLoad・KeepAlive・ログ');
   const pl2 = servicePlist({ node: '/n/a&b/node', script: '/s', log: '/l', home: '/h', inboxDir: '/tmp/<x>' });
   assert(pl2.includes('/n/a&amp;b/node') && pl2.includes('<key>COS_INBOX_DIR</key>\n    <string>/tmp/&lt;x&gt;</string>'), 'inbox service: XML のエスケープ・受け箱の差し替え');
+  assert(servicePath('/a:rel::.:/b&c:/a') === '/a:/b&c' && servicePath('') === '' && servicePath(undefined) === '', 'inbox service: PATH は絶対パスだけ・重複なし');
+  const pl3 = servicePlist({ node: '/n', script: '/s', log: '/l', home: '/h', pathEnv: '/a:rel:/b&c:/a' });
+  assert(pl3.includes('<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/a:/b&amp;c</string>\n  </dict>') && !pl3.includes('COS_INBOX_DIR'), 'inbox service: PATH を入れる');
+  const pl4 = servicePlist({ node: '/n', script: '/s', log: '/l', home: '/h', pathEnv: '/a', inboxDir: '/x' });
+  assert(pl4.includes('<dict>\n    <key>PATH</key>\n    <string>/a</string>\n    <key>COS_INBOX_DIR</key>\n    <string>/x</string>\n  </dict>'), 'inbox service: PATH と受け箱の差し替えを両方入れる');
   assert(nodeOnPath('rel:/a:/b', (f) => f === '/b/node') === '/b/node' && nodeOnPath('/a', () => false) === null && nodeOnPath('', () => true) === null, 'inbox service: PATH の node');
 
   // 置き場所（一時ディレクトリ）: 作る・置き換える・答える・既読・取り下げ・API

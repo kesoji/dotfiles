@@ -5178,6 +5178,7 @@ function serviceCtx(opt = {}) {
     script: join(home, '.claude', 'skills', 'chief-of-staff', 'scripts', 'cos.mjs'),
     node: nodeOnPath(process.env.PATH) ?? process.execPath,
     inboxDir: process.env.COS_INBOX_DIR ? inboxDir() : null,
+    pathEnv: process.env.PATH,
   };
 }
 
@@ -5235,7 +5236,7 @@ function cmdInboxService(argv) {
   if (!['install', 'uninstall', 'status', 'plist'].includes(sub)) throw new UsageError(usage);
   const { opt } = parseArgs(rest, []);
   const S = serviceCtx(opt);
-  const xml = servicePlist({ node: S.node, script: S.script, port: S.port, log: S.log, home: S.home, inboxDir: S.inboxDir });
+  const xml = servicePlist({ node: S.node, script: S.script, port: S.port, log: S.log, home: S.home, inboxDir: S.inboxDir, pathEnv: S.pathEnv });
   if (sub === 'plist') {
     process.stdout.write(xml);
     return;
