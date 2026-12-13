@@ -1234,7 +1234,7 @@ function render() {
   const waitOf = (name) => open.filter((x) => WAIT_KINDS.includes(x.kind) && x.chief.name === name).length + wqN(name);
   compose.update();
   paintChiefMap($('chief-map'), [...cards, ...missing], waitOf);
-  paintChiefLists($('chief-lists'), cards); // 課題リスト・タスクリスト（lists.js）
+  paintChiefLists($('chief-lists'), state.filter ? cards[0] : null); // 課題リスト・タスクリスト（lists.js）。CoS を1つに絞ったときだけ、見出しの右に
   if (!$('compose-slot').firstChild) $('compose-slot').append(compose.form, ...compose.extra);
   $('sec-chiefs').hidden = !state.chiefs.length && !roots.length;
   $('compose-box').hidden = !state.chiefs.length;

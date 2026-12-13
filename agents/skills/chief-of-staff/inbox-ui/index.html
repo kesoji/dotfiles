@@ -31,13 +31,15 @@
   <section id="sec-morning" class="morning" aria-label="今朝のまとめ" hidden></section>
 
   <section id="sec-chiefs" class="chiefs" hidden>
+    <!-- 見出しの行。右に、CoS を1つに絞ったときだけその CoS の課題リスト・タスクリストを小さなチップで並べる（lists.js）。「全部」とリストの無い CoS では隠れる -->
+    <div class="chiefs-head">
     <h2>CoS の状況と指示</h2>
+    <div class="cl" id="chief-lists" hidden></div>
+    </div>
     <!-- 構成図（あなた → CoS → 送った指示の木。指示の入力欄もこの中）と、その右の「あなたの番」（side.js）。広い幅は横に並べ、狭い幅は図の下に回す（style.css の @container chiefs） -->
     <div class="split" id="split">
     <div class="split-main">
     <div class="lb-wrap" id="chief-map"></div>
-    <!-- CoS ごとの課題リスト・タスクリスト（lists.js）。リンクとサマリだけ。リストを持つ CoS が無ければ隠れる -->
-    <div class="cl" id="chief-lists" hidden></div>
     <!-- 指示の使い方。入力欄（compose-box）は構成図の宛先の CoS の木の頭へ動く（game.js）。記録された CoS が無いあいだは compose-park に置く -->
     <details class="howto" id="howto">
       <summary>指示の書き方と見方</summary>
