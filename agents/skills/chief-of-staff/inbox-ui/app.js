@@ -13,7 +13,7 @@ const state = {
   kind: (() => { const k = urlView().kind ?? load('cos-inbox-kind'); return FILTER_KINDS.includes(k) ? k : ''; })(), // 種類の絞り込み（CoS の絞り込みとは独立。両方が効く。URL は ?kind=）
   drafts: new Map(), // id → { choice, text, rejecting }（描き直しても書きかけを失わない）
   openRows: new Set(), // この画面で開いた1行の項目（読むだけ・済んだもの）の id。既読になって行が作り直されても開いたまま保つ（読み直すまで）
-  kept: new Set(), // この画面で開いて既読にした「読むだけ」（読んでいる最中に消さない）
+  kept: new Set(), // 既読になって、薄くなっている途中の「読むだけ」（fade.js の makeFader が出し入れする。消えるまで列・スレッドに残す）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
   openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string' && !x.startsWith('thread:')) : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id・`msg:指示の id`＝送った指示の行）。localStorage に覚える
   threads: new Map(), // 指示の id → スレッド（thread.js の buildThreads。render のたびに作り直す）
@@ -502,10 +502,11 @@ function row(item, compact = false) {
   el.addEventListener('toggle', () => {
     if (el.open) state.openRows.add(item.id); else state.openRows.delete(item.id);
     const cur = state.items.find((x) => x.id === item.id);
-    if (el.open && cur && cur.kind === 'tell' && cur.status === 'open') {
-      state.kept.add(item.id);
-      act(item.id, 'read');
-    }
+    if (!cur || cur.kind !== 'tell') return;
+    // 開いた: 読んでいる（既読になったあと、消えるまでのあいだはゆっくり薄くなる）・閉じた: そこから速めに薄くなって消える（fade.js）
+    if (el.open && (cur.status === 'open' || fader.has(item.id))) fader.read(item.id);
+    else if (!el.open) fader.away(item.id);
+    if (el.open && cur.status === 'open') act(item.id, 'read');
   });
   return el;
 }
@@ -1090,6 +1091,7 @@ function touch(el, item) {
     const ai = el.querySelector('.answer-imgs');
     const imgs = closedKind ? item.answer?.images || [] : [];
     if (ai && ai.dataset.n !== String(imgs.length)) { ai.dataset.n = String(imgs.length); ai.replaceChildren(...(imgs.length ? [sentThumbs({ images: imgs })] : [])); }
+    fader.paintEl(el, item.id); // 既読になって消えるまでの薄さ（fade.js）
   }
 }
 
@@ -1121,8 +1123,16 @@ function reconcile(container, items, make, sigOf, touchOf = touch) {
 const cardSig = (x) => JSON.stringify([x.id, x.title, x.body, x.options, x.recommend, x.freeText, x.links, x.worker, x.chief.name, x.replyTo, x.repo, x.todoLine]);
 const rowSig = (x) => JSON.stringify([x.id, x.title, x.body, x.links, x.worker, x.chief.name, x.replyTo, x.repo]);
 
+// 既読の読むだけを、薄くしてから消す（fade.js）。消えたら開いていた印も捨てて描き直す（「済んだもの」には閉じて出る）
+const fader = makeFader({
+  kept: state.kept,
+  elOf: (id) => { const el = document.getElementById(`item-${id}`); return el && el.matches('details.row') ? el : null; },
+  onDrop: (id) => { state.openRows.delete(id); render(); },
+});
+
 function render() {
   const all = state.items;
+  fader.scan(all); // この画面で開かないまま既読になった読むだけ（CLI・ほかの端末・スレッドの続き）も、薄くし始める
   const open = all.filter((x) => x.status === 'open');
   // 絞り込みに出す CoS: 記録されている CoS（指示の宛先になる）と、未対応の項目を持つ CoS
   const chiefs = chiefOrder(new Set([...state.chiefs.map((c) => c.name), ...all.filter((x) => x.status === 'open' || state.kept.has(x.id)).map((x) => x.chief.name)]));

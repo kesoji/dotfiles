@@ -2487,6 +2487,22 @@ export function selfTestInbox(assert) {
       assert(['---', '***', '___', '- - -', '  ----'].every((x) => mdOf(`a\n\n${x}\n\nb`) === '<p>a</p><hr><p>b</p>'), 'md: ---・***・___ だけの行は横線');
       assert(!mdOf('| a | b |\n|---|---|\n| 1 | 2 |').includes('<hr>') && mdOf('| a | b |\n|---|---|\n| 1 | 2 |').includes('<th>'), 'md: 表の区切りの行は横線にしない');
       assert(mdOf('> 引用\n> 二行目\n\n本文') === '<blockquote><p>引用<br>二行目</p></blockquote><p>本文</p>', 'md: > は引用');
+
+      // 既読の読むだけを薄くしてから消す（inbox-ui/fade.js の fadeTrack。画面と同じ関数を読んで試す）
+      const { FADE, fadeTrack } = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/fade.js', import.meta.url)), 'utf8')}\nreturn { FADE, fadeTrack };`)();
+      const near = (a, b) => Math.abs(a - b) < 1e-9;
+      const r0 = fadeTrack({ phase: 'reading', at: 0 }, 0);
+      const rHalf = fadeTrack({ phase: 'reading', at: 0 }, FADE.readMs / 2);
+      const rLong = fadeTrack({ phase: 'reading', at: 0 }, FADE.readMs * 10);
+      assert(r0.opacity === 1 && near(rHalf.opacity, 1 - (1 - FADE.readMin) / 2) && rLong.opacity === FADE.readMin && rLong.ms === 0 && !rLong.done, `fade: 読んでいるあいだは readMin までゆっくり薄くなり、消えない ${JSON.stringify([r0, rHalf, rLong])}`);
+      const aMid = fadeTrack({ phase: 'away', at: 0, from: 0.8 }, FADE.awayMs / 2);
+      const aEnd = fadeTrack({ phase: 'away', at: 0, from: 0.8 }, FADE.awayMs);
+      assert(near(aMid.opacity, 0.4) && !aMid.done && near(aMid.ms, FADE.awayMs / 2) && aEnd.opacity === 0 && aEnd.done, `fade: 焦点が外れたら、その時の濃さから awayMs で 0 になって消える ${JSON.stringify([aMid, aEnd])}`);
+      assert(fadeTrack({ phase: 'away', at: 0 }, 0).opacity === 1, 'fade: 開かずに既読になったもの（from なし）は濃さ 1 から');
+      const rr0 = fadeTrack({ phase: 'reading', at: 0 }, 0, true);
+      const ra = fadeTrack({ phase: 'away', at: 0, from: 1 }, FADE.awayMs / 2, true);
+      assert(rr0.opacity === FADE.readMin && rr0.ms === 0 && ra.opacity === FADE.awayDim && !ra.done && fadeTrack({ phase: 'away', at: 0 }, FADE.awayMs, true).done, 'fade: 動かさない設定では、薄い濃さのまま置いてから消す');
+      assert(FADE.readMin >= 0.5 && FADE.awayMs >= 20000 && FADE.awayMs <= 30000, 'fade: 読んでいるあいだは読めないほど薄くしない・外れてから 20〜30 秒で消える');
     }
 
     // 画面のファイルは uiDir の中だけ

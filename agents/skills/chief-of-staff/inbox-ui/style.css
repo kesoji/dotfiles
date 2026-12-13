@@ -215,6 +215,8 @@ textarea.auto, .reply textarea.auto { min-height: 0; max-height: 14em; resize: n
 .row > summary .age, .row > summary .state { color: var(--sub); font-size: 12.5px; white-space: nowrap; }
 .row.unread > summary .t { font-weight: 650; }
 .row.unread > summary::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); align-self: center; }
+/* 既読になって消えるまでの読むだけ（fade.js が不透明度を動かす）。焦点が外れて消えていく途中は、状態の欄に一言 */
+.row[data-fade="away"] > summary .state::after { content: "・まもなく消えます"; }
 .row .inner { padding: 2px 14px 12px; }
 .row .answer { margin: 6px 0 0; padding: 6px 10px; background: var(--code); border-radius: 6px; overflow-wrap: anywhere; white-space: pre-wrap; }
 
