@@ -212,6 +212,15 @@ export function chiefSlug(name) {
   return (s.replace(/^cos-(?=.)/, '').slice(0, 12).replace(/-+$/, '')) || 'cos';
 }
 
+// 項目を作った時刻・答えた時刻に使う時計。同じプロセスの中では、前に配った時刻より必ず 1 ミリ秒以上あとを返す。
+// スレッドの並び（inbox-ui/thread.js の threadLog・threadState。画面も同じ関数）は createdAt と answer.at で決まり、
+// 同じミリ秒に続けて作ると並びがファイル名（id の乱数）しだいで揺れるため。nowMs を渡した呼び出し（自己テストの固定時刻）は使わない。
+let lastStampMs = 0;
+export function stampMs(nowMs = Date.now()) {
+  lastStampMs = Math.max(nowMs, lastStampMs + 1);
+  return lastStampMs;
+}
+
 // 20261125-1612-main-a3f（ローカルの日時・CoS の短い名前・乱数3桁）
 export function makeId(nowMs, chiefName, rand = Math.random) {
   const d = new Date(nowMs);
@@ -221,7 +230,7 @@ export function makeId(nowMs, chiefName, rand = Math.random) {
 }
 
 // 入力を確かめて項目にする（書き込まない）。
-export function buildItem(input, { nowMs = Date.now(), rand = Math.random } = {}) {
+export function buildItem(input, { nowMs = stampMs(), rand = Math.random } = {}) {
   const kind = input.kind;
   if (!Object.hasOwn(KIND_ORDER, kind)) throw new InboxError(400, `kind は ask・review・todo・tell・brief のどれかです: ${kind}`);
   const title = String(input.title ?? '').trim();
@@ -372,7 +381,7 @@ function briefLine(l, id) {
 }
 
 // CoS が書いた JSON（{ todo: [...], read: [...], reply: [...], since?, weekend?, summary? }。段は sections: { … } の中でもよい）→ 項目の brief。
-export function buildBrief(input, { nowMs = Date.now() } = {}) {
+export function buildBrief(input, { nowMs = stampMs() } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InboxError(400, 'まとめ（brief）は JSON のオブジェクトです（{ "todo": [...], "read": [...], "reply": [...] }）');
   const nested = input.sections && typeof input.sections === 'object' && !Array.isArray(input.sections);
   const src = nested ? input.sections : input;
@@ -563,7 +572,7 @@ export const briefLinePrefix = (b) => `今朝のまとめ「${b.text}」（${BRI
 // derivedFrom は、ある指示の途中から派生させた指示のときの、派生元の指示（スレッドの頭）の id。derivedBy は誰が決めたか（'user'＝画面の「派生させる」・'chief'＝cos inbox link）。
 // 派生した指示はそれ自体が新しいスレッドの頭（replyTo は持たない）。
 export const DERIVED_BY = ['user', 'chief'];
-export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null, intent = null, briefLine = null, derivedFrom = null, derivedBy = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
+export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null, intent = null, briefLine = null, derivedFrom = null, derivedBy = null }, { nowMs = stampMs(), rand = Math.random } = {}) {
   if (derivedFrom && replyTo) throw new InboxError(400, '続きの指示（replyTo）は派生（derivedFrom）にできません（派生は新しいスレッドの頭）');
   if (derivedFrom && !DERIVED_BY.includes(derivedBy)) throw new InboxError(400, `派生を決めた人（derivedBy）が違います: ${derivedBy}`);
   if (!chief?.dir || !chief?.name) throw new InboxError(400, '宛先の CoS（chief.name・chief.dir）がありません');
@@ -625,7 +634,7 @@ export function applyAck(item, nowIso = new Date().toISOString()) {
 
 // 返事を付ける（ask・review・todo）。choice は ask なら選択肢の key（自由記述だけなら null）、review なら approve / reject、todo なら done / cannot。
 // imageCount は答えに添えた画像の枚数（ファイルは answerItem が書く）。自由記述の要返事は、文が無くても画像があれば返せる。差し戻し・できないには、画像があっても文が要る。
-export function applyAnswer(item, { choice = null, text = null, via = 'cli', imageCount = 0 } = {}, nowIso = new Date().toISOString()) {
+export function applyAnswer(item, { choice = null, text = null, via = 'cli', imageCount = 0 } = {}, nowIso = new Date(stampMs()).toISOString()) {
   if (item.kind === 'message') throw new InboxError(400, `${item.id} はユーザーからの指示です（CoS は cos inbox ack で既読にし、返事は cos ask / tell --reply-to で出す）`);
   if (item.kind === 'tell') throw new InboxError(400, `${item.id} は読むだけの項目です（返事はできません。既読にします）`);
   if (item.status !== 'open') throw new InboxError(409, `${item.id} はもう「${STATUS_LABEL[item.status] ?? item.status}」です`);

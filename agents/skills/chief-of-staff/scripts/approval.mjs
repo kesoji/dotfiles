@@ -428,12 +428,12 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
     const base = { session_id: sid, cwd: '/r/hub', transcript_path: '/t', permission_mode: 'default' };
     assert(approvalHook({ ...base, hook_event_name: 'PostToolUse' }, deps()) === 'none' && !existsSync(approvalsDir(inbox)), 'approval: 承認待ちが無ければ消すフックは何もしない');
     assert(approvalHook({ ...base, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'touch hello.txt && echo ok', description: 'x' } }, deps()) === 'req', 'approval: PermissionRequest は控える');
-    assert(listApprovals(inbox).length === 0, 'approval: 控えだけでは受け箱に出さない');
+    assert(listApprovals(inbox, { nowMs: T }).length === 0, 'approval: 控えだけでは受け箱に出さない');
     assert(approvalHook({ ...base, hook_event_name: 'Notification', notification_type: 'idle_prompt', message: 'x' }, deps()) === 'none', 'approval: permission_prompt 以外の Notification は見ない');
     T += 6000;
     const stamp0 = approvalsStamp(inbox);
     assert(approvalHook({ ...base, hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'Claude needs your permission to use Bash' }, deps()) === 'approval', 'approval: permission_prompt で出す');
-    let list = listApprovals(inbox);
+    let list = listApprovals(inbox, { nowMs: T });
     assert(list.length === 1 && list[0].tool.name === 'Bash' && list[0].tool.input.command === 'touch hello.txt && echo ok' && list[0].screen.options.length === 4 && list[0].canAnswer
       && list[0].pane === 'w1:p3' && list[0].label === 'CoS hub' && list[0].role === 'CoS' && list[0].title === '承認待ち（hub · CoS hub）' && list[0].summary === 'Bash: touch hello.txt && echo ok', `approval: 承認待ちの中身 ${JSON.stringify(list[0])}`);
     assert(approvalsStamp(inbox) !== stamp0, 'approval: 出したら stamp が変わる（サーバーが画面に知らせる）');
@@ -453,7 +453,7 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
     agent = { ...agent, agent_status: 'working' };
     calls.length = 0;
     const gone = await chooseApproval(inbox, sid, { key: '1', fingerprint: fp }, { herdrFor, unnotify: (g) => removed.push(g) });
-    assert(gone.status === 409 && gone.json.gone && !calls.some((c) => c.includes('send-keys')) && listApprovals(inbox).length === 0 && removed.includes(`cos-approval-${sid}`), 'approval: もう承認の画面でなければ送らずに消す（予備の通知も消す）');
+    assert(gone.status === 409 && gone.json.gone && !calls.some((c) => c.includes('send-keys')) && listApprovals(inbox, { nowMs: T }).length === 0 && removed.includes(`cos-approval-${sid}`), 'approval: もう承認の画面でなければ送らずに消す（予備の通知も消す）');
     // もう一度出して、今度は送る
     agent = { ...agent, agent_status: 'blocked' };
     approvalHook({ ...base, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'touch hello.txt && echo ok' } }, deps());
@@ -466,31 +466,31 @@ export async function selfTestApproval(assert, { mkdtempSync, tmpdir }) {
     approvalHook({ ...base, hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'm' }, deps());
     calls.length = 0;
     const ok = await chooseApproval(inbox, sid, { key: '4', fingerprint: fp }, { herdrFor });
-    assert(ok.status === 200 && ok.json.sent === '4' && ok.json.label === 'No' && calls.includes('pane send-keys w1:p3 4') && listApprovals(inbox).length === 0, `approval: 選んだ番号だけをそのペインに送る ${JSON.stringify([ok, calls])}`);
+    assert(ok.status === 200 && ok.json.sent === '4' && ok.json.label === 'No' && calls.includes('pane send-keys w1:p3 4') && listApprovals(inbox, { nowMs: T }).length === 0, `approval: 選んだ番号だけをそのペインに送る ${JSON.stringify([ok, calls])}`);
     // 消すフック
     approvalHook({ ...base, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'ls' } }, deps());
     approvalHook({ ...base, hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'm' }, deps());
-    assert(approvalHook({ ...base, hook_event_name: 'PostToolUse', tool_name: 'Bash' }, deps({ startMs: T - 1 })) === 'none' && listApprovals(inbox).length === 1, 'approval: フックが始まった時刻より後に書かれた承認待ちは消さない');
+    assert(approvalHook({ ...base, hook_event_name: 'PostToolUse', tool_name: 'Bash' }, deps({ startMs: T - 1 })) === 'none' && listApprovals(inbox, { nowMs: T }).length === 1, 'approval: フックが始まった時刻より後に書かれた承認待ちは消さない');
     T += 1000;
-    assert(approvalHook({ ...base, hook_event_name: 'PostToolUse', tool_name: 'Bash' }, deps()) === 'cleared' && listApprovals(inbox).length === 0 && !existsSync(reqFileOf(inbox, sid)), 'approval: PostToolUse で消える（控えも）');
+    assert(approvalHook({ ...base, hook_event_name: 'PostToolUse', tool_name: 'Bash' }, deps()) === 'cleared' && listApprovals(inbox, { nowMs: T }).length === 0 && !existsSync(reqFileOf(inbox, sid)), 'approval: PostToolUse で消える（控えも）');
     for (const e of ['UserPromptSubmit', 'Stop', 'SessionEnd', 'PostToolUseFailure']) {
       approvalHook({ ...base, hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'm' }, deps());
       T += 1000;
-      assert(approvalHook({ ...base, hook_event_name: e }, deps()) === 'cleared' && listApprovals(inbox).length === 0, `approval: ${e} で消える`);
+      assert(approvalHook({ ...base, hook_event_name: e }, deps()) === 'cleared' && listApprovals(inbox, { nowMs: T }).length === 0, `approval: ${e} で消える`);
     }
     approvalHook({ ...base, session_id: 'other-session', hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'm' }, deps());
     T += 1000;
     approvalHook({ ...base, hook_event_name: 'Stop' }, deps());
-    assert(listApprovals(inbox).length === 1, 'approval: 別のセッションの承認待ちは消さない');
+    assert(listApprovals(inbox, { nowMs: T }).length === 1, 'approval: 別のセッションの承認待ちは消さない');
     // herdr の外のセッション: 出すが返事はできない
     const out = { ...deps(), env: {}, herdr: null };
     approvalHook({ ...base, session_id: 'nopane', hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'Claude needs your permission' }, out);
-    const np = listApprovals(inbox).find((x) => x.id === 'nopane');
+    const np = listApprovals(inbox, { nowMs: T }).find((x) => x.id === 'nopane');
     assert(np && !np.canAnswer && np.summary === 'Claude needs your permission' && (await chooseApproval(inbox, 'nopane', { key: '1' }, { herdrFor })).status === 400, 'approval: herdr の外のセッションは出すが返事できない');
     // 見回り: ペインがもう承認の画面でないものを消す
     agent = { ...agent, agent_session: { value: 'other-session' }, agent_status: 'idle' };
-    assert(await sweepApprovals(inbox, { herdrFor, nowMs: T }) === 1 && listApprovals(inbox).map((x) => x.id).join() === 'nopane', 'approval: 見回りで済んだものを消す（ペインの無いものは残す）');
-    assert(await sweepApprovals(inbox, { herdrFor, nowMs: T + APPROVAL_TTL_MS + 1 }) === 1 && listApprovals(inbox).length === 0, 'approval: ペインの無いものは 1 日で捨てる');
+    assert(await sweepApprovals(inbox, { herdrFor, nowMs: T }) === 1 && listApprovals(inbox, { nowMs: T }).map((x) => x.id).join() === 'nopane', 'approval: 見回りで済んだものを消す（ペインの無いものは残す）');
+    assert(await sweepApprovals(inbox, { herdrFor, nowMs: T + APPROVAL_TTL_MS + 1 }) === 1 && listApprovals(inbox, { nowMs: T }).length === 0, 'approval: ペインの無いものは 1 日で捨てる');
     // 画面からの要求か
     const hosts = new Set(['127.0.0.1:7788']);
     assert(fromBrowser({ origin: 'http://127.0.0.1:7788', 'sec-fetch-site': 'same-origin' }, hosts) && !fromBrowser({}, hosts) && !fromBrowser({ origin: 'http://127.0.0.1:7788' }, hosts) && !fromBrowser({ origin: 'http://evil', 'sec-fetch-site': 'same-origin' }, hosts), 'approval: 画面（同じ origin の fetch）からの要求だけを受ける');
