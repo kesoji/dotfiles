@@ -99,7 +99,7 @@ import { runApprovalHook, selfTestApproval } from './approval.mjs';
 import { readRemotes, remotesFile, selfTestRemote } from './remote.mjs';
 import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
 import {
-  ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, makeItemsCache, openListItems, publicLists, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
+  ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, makeItemsCache, openListItems, publicLists, linkLabel, listItems as listListItems, refProblem, parseItemLists, selfTestIssueLists, showItem, spawnGate,
 } from './issuelist.mjs';
 export { resolveTodoPath };
 
@@ -1996,8 +1996,9 @@ function cmdSpawn(argv) {
   requireHerdr();
   const ctx = repoCtx();
   // 能動的な仕事の関所: issueLists のある CoS では、課題に紐づける（--issue）か、受け身の仕事の理由（--reactive）が要る。
-  const gate = spawnGate(ctx.cfg.issueLists, opt, { exists: (l, ref) => localRefMissing(l, ref, localDay(Date.now())) });
+  const gate = spawnGate(ctx.cfg.issueLists, opt, { exists: (l, ref) => refProblem(l, ref, localDay(Date.now())) });
   if (gate.error) die(gate.error);
+  if (gate.warning) console.error(`注意: ${gate.warning}`);
   const R = repoFor(ctx, opt.repo);
   // 開いている PR との重なりは裏で調べ始め、最後に知らせる（cos.json の openPrCheck: false で見ない）
   const openPr = ctx.cfg.openPrCheck !== false ? startOpenPrCheck(brief, R.main) : null;
@@ -6399,6 +6400,9 @@ async function selfTest() {
         && handleApi(d, 'GET', '/api/lists/file', q('to=/nowhere&list=issue:mine')).status === 404
         && handleApi(d, 'GET', '/api/lists/file', { chiefs, query: new URLSearchParams(`to=${encodeURIComponent(d)}&list=issue:mine`) }).status === 404
         && handleApi(d, 'POST', '/api/lists/file', q('')).status === 405, 'lists api: 設定に無いもの・知らない CoS は出さない');
+      const rq = { chiefs, listFile: (c, key) => (key === 'issue:roadmap' ? { text: '# 未完了だけ\n' } : null), query: new URLSearchParams(`to=${encodeURIComponent(d)}&list=issue:roadmap`) };
+      const rr = handleApi(d, 'GET', '/api/lists/file', rq);
+      assert(rr.status === 200 && rr.text === '# 未完了だけ\n' && rr.type.startsWith('text/plain'), 'lists api: roadmap は listFile が渡す中身（未完了だけ）を出す');
     } finally {
       rmSync(d, { recursive: true, force: true });
     }
@@ -7185,9 +7189,9 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos issue lists [--json]                  この CoS の課題リスト（cos.json の issueLists）の id・type・何を載せるか。cos task … はタスクリスト（taskLists と todoFiles）で同じ
   cos issue fields <リスト>                 そのリストに書く項目（型・必須・選択肢・既定値・絞り込みで固定の値）
   cos issue list <リスト> [--open] [--limit N] [--json]   項目の一覧（ref つき）
-  cos issue show <リスト> <ref> [--json]     1件の中身（ref は URL・ID・番号・TODO の行の id）
+  cos issue show <リスト> <ref> [--json]     1件の中身（ref は URL・ID・番号・TODO の行の id・ROADMAP の ID）
   cos issue add <リスト> --title T [--field 名=値 ...] [--body TEXT | --body-file F] [--dry-run] [--no-commit]
-                                            足す。fields に照らして必須・型・選択肢を書く前に検査し、足りなければ書かずに終了コード 1。出力は作った項目の ref
+                                            足す。fields に照らして必須・型・選択肢を書く前に検査し、足りなければ書かずに終了コード 1。出力は作った項目の ref（roadmap のリストは読むだけで足せない）
   cos issue check [<リスト>]                設定の自己検証（課題とタスクの両方）: 形・置き場所に届くか・notion は DB の実物の列と fields が合うか。ずれがあれば終了コード 1
   cos task lists | fields | list | show | add | check   タスクリストで同じ
   cos root [--sub]                          この場所の CoS のディレクトリ（cos.json を上へ探す）。--sub は最上位からの相対

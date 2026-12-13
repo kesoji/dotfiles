@@ -1,6 +1,6 @@
 // 「CoS の状況と指示」の見出しの右の、課題リスト・タスクリストのチップ（#chief-lists）と、押すと出る一覧の吹き出し（#lpop）。
 // CoS を1つに絞ったとき（?cos=名前）だけ、その CoS の cos.json の issueLists・taskLists（todoFiles の todo も）を並べる。「全部」のときは出さない。
-//   1つのチップ: 種類のしるし（Notion／GitHub／Markdown）・id・課題かタスクか・未完了の件数（サーバーが間を置いて数えたもの。
+//   1つのチップ: 種類のしるし（Notion／GitHub／Markdown／ROADMAP）・id・課題かタスクか・未完了の件数（サーバーが間を置いて数えたもの。
 //   数えられなければ出さない）。description・置き場所・件数を数えた時刻はホバーで出す。
 //   押すと、その場に未完了の一覧（GET /api/lists/items。開いたときに取る）を吹き出しで出す。もう一度押す・Esc・外側で閉じる。
 //   吹き出しの作りと操作は構成図の吹き出し（wpop.js）とそろえる: popover="auto"、広い幅は押したチップの下（anchor positioning）、
@@ -17,6 +17,7 @@ const clKey = (c, l) => `${String(c.dir || '').replace(/\/+$/, '')}|${l.kind}:${
 
 function clWhere(l) {
   if (l.type === 'local-md') return l.file ? `ファイル ${l.file}${l.fromTodoFiles ? '（todoFiles）' : ''}` : '';
+  if (l.type === 'roadmap') return l.file ? `ファイル ${l.file}（開くと閉じていない項目だけ）` : '';
   if (l.type === 'github') return l.where || '';
   return l.filter && l.filter.length ? `絞り込み: ${l.filter.join('・')}` : '';
 }
@@ -35,8 +36,8 @@ function clTitle(l) {
   return [l.description, clWhere(l), count, '押すと未完了の一覧'].filter(Boolean).join('\n');
 }
 
-// 元の場所（今までのチップの行き先）。local-md は画面がファイルの中身を出す
-const clHref = (c, l) => (l.type === 'local-md' ? `/api/lists/file?to=${encodeURIComponent(c.dir)}&list=${encodeURIComponent(`${l.kind}:${l.id}`)}` : l.url);
+// 元の場所（今までのチップの行き先）。local-md は画面がファイルの中身を出す（roadmap は閉じていない項目だけ）
+const clHref = (c, l) => (l.type === 'local-md' || l.type === 'roadmap' ? `/api/lists/file?to=${encodeURIComponent(c.dir)}&list=${encodeURIComponent(`${l.kind}:${l.id}`)}` : l.url);
 
 function clChip(c, l) {
   const key = clKey(c, l);
@@ -116,13 +117,14 @@ function lpRow(it, type) {
     ...(it.labels || []).map(lpLabel),
     ...lpProps(it),
     it.assignees && it.assignees.length ? h('span', { class: 'lp-who', title: '担当', text: `@${it.assignees.join(' @')}` }) : null,
+    it.section ? h('span', { class: 'lp-prop', title: 'セクション' }, h('span', { class: 'lp-pn', text: '節' }), it.section) : null,
     it.milestone ? h('span', { class: 'lp-prop', title: 'マイルストーン' }, h('span', { class: 'lp-pn', text: 'MS' }), it.milestone) : null,
     it.note ? h('span', { class: 'lp-note', title: it.note, text: it.note }) : null,
     it.updatedAt ? h('span', { class: 'lp-upd', title: `更新 ${new Date(it.updatedAt).toLocaleString()}`, text: `更新 ${ago(it.updatedAt)}` }) : null,
   ].filter(Boolean);
   const titleKids = [
     st ? h('span', { class: 'lp-st', text: st }) : null,
-    it.number != null ? h('span', { class: 'lp-num', text: `#${it.number}` }) : null,
+    it.number != null ? h('span', { class: 'lp-num', text: `#${it.number}` }) : it.key ? h('span', { class: 'lp-num', text: it.key }) : null,
     h('span', { class: 'lp-t', text: it.title || '(題なし)' }),
   ];
   const head = it.url

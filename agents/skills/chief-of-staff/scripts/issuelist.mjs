@@ -2,8 +2,9 @@
 // `cos spawn` の関所（能動的な仕事は課題に紐づける）が使う。
 //
 // リストの形（issueLists・taskLists の1要素。共通）:
-//   { id, type: "local-md" | "notion" | "github", description, fields: [...], notes?, rules?,
+//   { id, type: "local-md" | "notion" | "github" | "roadmap", description, fields: [...], notes?, rules?,
 //     local-md: file
+//     roadmap:  file（ROADMAP.md。読むだけ・fields は持たない。書式は下の「ROADMAP.md」）
 //     notion:   database（ID か URL）か dataSource（データソースの ID）・tokenCommand か tokenEnv・filter?・closed?
 //     github:   repo（owner/name）・labels? }
 // fields の1要素: { name, type, required?, options?, default?, property?（notion の列の名前・既定は name）, as?, description? }
@@ -28,12 +29,12 @@ import {
   TodoError, addTodoToFile, dueState, findTodo, readTodoFile, resolveTodoPath, sortTodos, todoLine,
 } from './todofile.mjs';
 
-export const LIST_TYPES = ['local-md', 'notion', 'github'];
+export const LIST_TYPES = ['local-md', 'notion', 'github', 'roadmap'];
 export const FIELD_TYPES = ['title', 'text', 'select', 'multi_select', 'status', 'date', 'number', 'checkbox', 'url', 'email', 'people', 'relation'];
 const MULTI = new Set(['multi_select', 'people', 'relation']);
 const qj = (a) => a.map((x) => `「${x}」`).join(' '); // 選択肢の名前に「・」があっても紛れないよう、1つずつ「」で囲む
 const CHOICE = new Set(['select', 'multi_select', 'status']);
-const AS_BY_TYPE = { 'local-md': ['due', 'note'], github: ['body', 'label', 'assignee'], notion: [] };
+const AS_BY_TYPE = { 'local-md': ['due', 'note'], github: ['body', 'label', 'assignee'], notion: [], roadmap: [] };
 const NOTION_VERSION = '2025-09-03';
 const COUNT_CAP = 1000; // 画面の件数を数える上限（notion は 100 件ずつ引くので 10 回まで）。超えたら「1000+」
 const KIND_WORD = { issue: '課題', task: 'タスク' };
@@ -92,7 +93,12 @@ function parseList(raw, kind, { base, home }) {
   list.count = raw.count !== false;
   if (raw.rules != null && (typeof raw.rules !== 'string' || !raw.rules.trim())) throw new Error(`${where}: rules は文字列（使い分けを決めた共有ドキュメントの URL かファイルのパス）`);
   list.rules = raw.rules == null ? null : /^https?:\/\//.test(raw.rules.trim()) ? raw.rules.trim() : resolveTodoPath(raw.rules.trim(), base, home);
-  if (raw.type === 'local-md') {
+  if (raw.type === 'roadmap') {
+    if (typeof raw.file !== 'string' || !raw.file) throw new Error(`${where}: roadmap には file（ROADMAP.md のパス）が要ります`);
+    if (raw.fields != null) throw new Error(`${where}: roadmap は読むだけなので fields は書けません（足すのはリポジトリの手順で。rules に書く）`);
+    list.file = resolveTodoPath(raw.file, base, home);
+    list.fileText = raw.file;
+  } else if (raw.type === 'local-md') {
     if (typeof raw.file !== 'string' || !raw.file) throw new Error(`${where}: local-md には file（Markdown のファイル）が要ります`);
     list.file = resolveTodoPath(raw.file, base, home);
     list.fileText = raw.file;
@@ -298,6 +304,10 @@ export function parseRef(list, ref) {
     const id = notionId(s);
     return id ? { ref: id } : { error: `Notion のページの ID か URL ではありません: ${s}` };
   }
+  if (list.type === 'roadmap') {
+    const m = s.match(/^m(\d+)-(\d+)$/i);
+    return m ? { ref: `M${m[1]}-${m[2]}` } : { error: `ROADMAP の ID（例 M12-269）ではありません: ${s}` };
+  }
   if (list.type === 'github') {
     const m = s.match(/^#?(\d+)$/) ?? s.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)/);
     if (!m) return { error: `GitHub の issue の番号か URL ではありません: ${s}` };
@@ -311,7 +321,8 @@ export function parseRef(list, ref) {
 // ───────── cos spawn の関所（純関数） ─────────
 // issueLists がある CoS では、--issue <listId>:<ref> か --reactive "<理由>" のどちらかが要る。
 // 返すもの: { link: null }（関所なし）・{ link: { issue: { list, ref } } }・{ link: { reactive } }・{ error }。
-// exists(list, ref) は local-md の行があるかを見る（通信の要らないものだけ。無ければ { error }）。
+// exists(list, ref) は local-md・roadmap の行があるかを見る（通信の要らないものだけ）。返すのは null（ある）・文（無い＝止める）・
+// { warning }（あるが閉じている＝立てて注意を返す）。cos.mjs は refProblem を渡す。
 export function spawnGate(issueLists, opt, { exists = null } = {}) {
   const hasIssue = opt.issue != null;
   const hasReactive = opt.reactive != null;
@@ -341,11 +352,13 @@ export function spawnGate(issueLists, opt, { exists = null } = {}) {
   if (!list) return { error: `課題リスト「${listId}」はありません。課題リスト:\n${lines}` };
   const r = parseRef(list, s.slice(i + 1));
   if (r.error) return { error: `--issue ${s}: ${r.error}` };
-  if (exists && list.type === 'local-md') {
+  let warning;
+  if (exists && (list.type === 'local-md' || list.type === 'roadmap')) {
     const e = exists(list, r.ref);
-    if (e) return { error: `--issue ${s}: ${e}（cos issue list ${list.id} で見直す）` };
+    if (typeof e === 'string' && e) return { error: `--issue ${s}: ${e}（cos issue list ${list.id} で見直す）` };
+    if (e?.warning) warning = `--issue ${s}: ${e.warning}`;
   }
-  return { link: { issue: { list: list.id, type: list.type, ref: r.ref } } };
+  return { link: { issue: { list: list.id, type: list.type, ref: r.ref } }, ...(warning ? { warning } : {}) };
 }
 
 // 台帳の1件の紐づけを1語で（cos status・cos retro collect）。
@@ -353,6 +366,108 @@ export function linkLabel(w) {
   if (w.issue) return `課題 ${w.issue.list}:${w.issue.type === 'notion' ? w.issue.ref.replaceAll('-', '').slice(0, 8) : w.issue.ref}`;
   if (w.reactive) return `受け身: ${w.reactive}`;
   return null;
+}
+
+// ───────── ROADMAP.md（type: roadmap・読むだけ） ─────────
+// 書式（リポジトリの check-roadmap が守らせているもの）:
+//   項目の行: `- [S] M<数>-<数> 本文`。S は ' ' 未着手・'~' 進行中・'?' 確認待ち・'x' 完了。
+//   続く字下げの行（`  進捗: …`・`  待ち: …` など）はその項目の補足。字下げの無い行・空行で終わる。
+//   `## Now` / `## Next` / `## Later` / `## Done` がセクション（見出しの最初の語で見る）。`### ` はその中の小見出し（マイルストーン）。
+//   閉じたもの = [x] か、## Done の下の項目。
+
+const RM_ITEM = /^- \[([ ~?xX])\] (M\d+-\d+)(?:\s+(.*))?$/;
+const RM_STATUS = { ' ': '未着手', '~': '進行中', '?': '確認待ち', x: '完了' };
+
+// 純関数（文字列から）。返すもの: { items: [{ id, status, title, section, sub, notes, raw, lineNo, closed }], sections, dups, bad }
+export function parseRoadmap(text) {
+  const items = [];
+  const sections = [];
+  const bad = [];
+  let section = null;
+  let sub = null;
+  let cur = null;
+  String(text ?? '').split(/\r?\n/).forEach((line, i) => {
+    const h2 = line.match(/^## +(.+)$/);
+    if (h2) {
+      section = h2[1].trim().split(/[\s（(:：]/)[0];
+      sections.push(section);
+      sub = null;
+      cur = null;
+      return;
+    }
+    const h3 = line.match(/^### +(.+)$/);
+    if (h3) {
+      sub = h3[1].trim();
+      cur = null;
+      return;
+    }
+    const m = line.match(RM_ITEM);
+    if (m) {
+      const status = m[1] === 'X' ? 'x' : m[1];
+      cur = { id: m[2], status, title: (m[3] ?? '').trim(), section, sub, notes: [], raw: line, lineNo: i + 1, closed: status === 'x' || section === 'Done' };
+      items.push(cur);
+      return;
+    }
+    if (/^- \[/.test(line)) {
+      bad.push({ lineNo: i + 1, line });
+      cur = null;
+      return;
+    }
+    if (cur && /^\s+\S/.test(line)) cur.notes.push(line);
+    else cur = null;
+  });
+  const seen = new Set();
+  const dups = [];
+  for (const t of items) {
+    if (seen.has(t.id) && !dups.includes(t.id)) dups.push(t.id);
+    seen.add(t.id);
+  }
+  // 同じ ID が重なったら最初の行を使う（find が最初を返す）
+  return { items, sections, dups, bad };
+}
+
+export function readRoadmap(file, read = (f) => readFileSync(f, 'utf8')) {
+  return parseRoadmap(read(file));
+}
+
+function roadmapGuard(list, fn) {
+  try {
+    return fn();
+  } catch (e) {
+    if (e?.code) throw new ListError(`${list.id}: ${list.file} が読めません（${e.code}）`);
+    throw e;
+  }
+}
+
+function roadmapItem(t) {
+  const note = t.notes.map((n) => n.trim()).join(' ');
+  return {
+    ref: t.id, key: t.id, title: t.title, closed: t.closed, state: RM_STATUS[t.status], due: null,
+    section: t.section ?? null, milestone: t.sub ?? null, note: note || null, line: t.lineNo, fields: roadmapFields(t),
+  };
+}
+
+function roadmapFields(t) {
+  return { state: RM_STATUS[t.status], section: t.section ?? '', milestone: t.sub ?? '', note: t.notes.map((n) => n.trim()).join(' ') };
+}
+
+// 画面の「開く」で出す中身（純関数）: 閉じていない項目だけを、セクションごとに補足つきで。
+export function roadmapOpenText(rm, name = 'ROADMAP.md') {
+  const open = rm.items.filter((t) => !t.closed);
+  const L = [`# ${name} の閉じていない項目（${open.length} 件・全 ${rm.items.length} 件）`, '', '閉じた項目（[x]・## Done の下）は出していません。全部はファイルで見る。'];
+  let sec;
+  let sub;
+  for (const t of open) {
+    if (t.section !== sec) {
+      L.push('', `## ${t.section ?? '（見出しなし）'}`);
+      sec = t.section;
+      sub = undefined;
+    }
+    if (t.sub && t.sub !== sub) L.push('', `### ${t.sub}`);
+    sub = t.sub;
+    L.push(t.raw, ...t.notes);
+  }
+  return `${L.join('\n')}\n`;
 }
 
 // ───────── 外との通信 ─────────
@@ -680,6 +795,8 @@ function todoGuard(fn) {
 //   notion: state（closed の項目か status の値）・due（最初の date の start）・updatedAt・props・other（notionItem）
 //   local-md: state（done か todofile の dueState: overdue today startable future noted anytime unreadable）・due（書いてある期日の文字）・
 //     dueDate（読めた期日 YYYY-MM-DD）・note（補足）
+//   roadmap: key（ID・画面の行の頭に出す）・state（未着手・進行中・確認待ち・完了）・section（Now など）・milestone（### の小見出し）・
+//     note（字下げの補足を1行に）・line（ファイルの何行目か）
 function githubItem(x) {
   return {
     ref: String(x.number), number: x.number, url: x.url, title: x.title, closed: x.state !== 'OPEN', state: String(x.state ?? '').toLowerCase() || null, due: null,
@@ -715,7 +832,7 @@ async function ghAsync(io, args, what) {
 
 // 種類ごとの一覧の取り出し方（list・--json・画面の一覧が使う）。新しい種類は、ここに1つ足す:
 //   page(list, { open, limit }, io) → Promise<{ items: [1件の形], more（limit より多いか）, total?（未完了の件数が分かるなら）}>
-//   1件の形の共通部分（画面の行が使う）: ref・url?・title・closed・state（状態の1語か null）・due（期日・無ければ null）・
+//   1件の形の共通部分（画面の行が使う）: ref・url?・key?（行の頭に出す短い ID）・title・closed・state（状態の1語か null）・due（期日・無ければ null）・
 //   updatedAt?・fields（{ 名前: 1行の文字 }。CLI の表示）。種類だけのもの（labels・assignees・milestone・number・props・other・note など）は
 //   足してよい。画面（inbox-ui/lists.js の lpRow）は、あるものだけを出す。
 //   並びは種類の側で決める（期日の近い順→更新の新しい順なら sortListItems）。open: true なら未完了だけ。
@@ -735,6 +852,13 @@ const ITEM_SOURCES = {
       for (const l of list.labels) args.push('--label', l);
       const got = JSON.parse(await ghAsync(io, args, list.id)).map(githubItem);
       return { items: sortListItems(got.slice(0, limit)), more: got.length > limit };
+    },
+  },
+  roadmap: {
+    // ファイルの順（Now が先頭）。閉じたもの（[x]・## Done の下）は open で外す
+    async page(list, { open, limit }) {
+      const all = roadmapGuard(list, () => readRoadmap(list.file)).items.filter((t) => !open || !t.closed);
+      return { items: all.slice(0, limit).map(roadmapItem), more: all.length > limit, total: all.length };
     },
   },
   notion: {
@@ -772,6 +896,11 @@ export async function listItems(list, opts = {}, io = defaultIo()) {
 export async function showItem(list, ref, io = defaultIo()) {
   const r = parseRef(list, ref);
   if (r.error) throw new ListError(r.error);
+  if (list.type === 'roadmap') {
+    const t = roadmapGuard(list, () => readRoadmap(list.file)).items.find((x) => x.id === r.ref);
+    if (!t) throw new ListError(`${list.id}: ${r.ref} は ${basename(list.file)} にありません`);
+    return { ref: t.id, title: t.title, closed: t.closed, fields: { ...roadmapFields(t), note: '', line: `${basename(list.file)}:${t.lineNo}` }, body: [t.raw, ...t.notes].join('\n') };
+  }
   if (list.type === 'local-md') {
     const today = todayOf(io);
     const t = todoGuard(() => findTodo(readTodoFile(list.file, today), r.ref));
@@ -791,6 +920,7 @@ export async function showItem(list, ref, io = defaultIo()) {
 
 // 書く前に通信の要らない検査を済ませてから書く。errors があれば ListError（書かない）。返すもの: { ref, url?, title }。
 export async function addItem(list, { title, body, pairs }, { dryRun = false, commit = true } = {}, io = defaultIo()) {
+  if (list.type === 'roadmap') throw new ListError(`${list.id} には書けません（roadmap は読むだけ）。${basename(list.file)} への追加はリポジトリの手順で${list.rules ? `（${list.rules}）` : ''}`);
   const input = validateInput(list, { title, body, pairs });
   if (list.type === 'local-md') {
     try {
@@ -849,7 +979,19 @@ export async function checkList(list, io = defaultIo()) {
   const info = [];
   if (list.rules && !/^https?:\/\//.test(list.rules) && !existsSync(list.rules)) errors.push(`rules（使い分けのドキュメント）のファイルがありません: ${list.rules}`);
   try {
-    if (list.type === 'local-md') {
+    if (list.type === 'roadmap') {
+      if (!existsSync(list.file)) errors.push(`ファイルがありません: ${list.file}`);
+      else {
+        const rm = roadmapGuard(list, () => readRoadmap(list.file));
+        const open = rm.items.filter((t) => !t.closed);
+        const by = (st) => open.filter((t) => t.status === st).length;
+        info.push(`${list.file}・項目 ${rm.items.length}（未完了 ${open.length}: 未着手 ${by(' ')}・進行中 ${by('~')}・確認待ち ${by('?')}）`);
+        if (!rm.items.length) errors.push('項目の行（- [ ] M1-1 …）が1つも読めません（書式か file を確かめる）');
+        for (const sec of ['Now', 'Next', 'Later']) if (!rm.sections.includes(sec)) warnings.push(`## ${sec} の見出しがありません`);
+        if (rm.dups.length) warnings.push(`ID が重なっています: ${rm.dups.slice(0, 10).join('・')}${rm.dups.length > 10 ? ` ほか ${rm.dups.length - 10}` : ''}（show・spawn は最初の行を使う）`);
+        if (rm.bad.length) warnings.push(`項目の形で読めない行が ${rm.bad.length} 行あります（${rm.bad.slice(0, 3).map((b) => `${b.lineNo} 行目`).join('・')}。- [ ] M1-1 本文 の形）`);
+      }
+    } else if (list.type === 'local-md') {
       if (!existsSync(list.file)) errors.push(`ファイルがありません: ${list.file}`);
       else {
         const todos = todoGuard(() => readTodoFile(list.file, todayOf(io)));
@@ -896,7 +1038,7 @@ export async function checkList(list, io = defaultIo()) {
 
 const COUNT_TTL_MS = 10 * 60_000;
 
-// 「開く」の行き先（純関数）。local-md は画面の API（/api/lists/file）で中身を出すので、ここでは null。
+// 「開く」の行き先（純関数）。local-md・roadmap は画面の API（/api/lists/file）で中身を出すので、ここでは null。
 export function listLink(list) {
   if (list.url) return list.url;
   if (list.type === 'github') {
@@ -908,6 +1050,7 @@ export function listLink(list) {
 }
 
 async function countOpen(list, io) {
+  if (list.type === 'roadmap') return { n: roadmapGuard(list, () => readRoadmap(list.file)).items.filter((t) => !t.closed).length, open: true };
   if (list.type === 'local-md') {
     return { n: readTodoFile(list.file, todayOf(io)).filter((t) => !t.done).length, open: true };
   }
@@ -960,7 +1103,7 @@ export function makeCountCache({ ttlMs = COUNT_TTL_MS } = {}) {
   };
 }
 
-const TYPE_MARK = { notion: 'Notion', github: 'GitHub', 'local-md': 'Markdown' };
+const TYPE_MARK = { notion: 'Notion', github: 'GitHub', 'local-md': 'Markdown', roadmap: 'ROADMAP' };
 
 // その CoS の課題リスト・タスクリストを、画面に出す形で（GET /api/chiefs の lists）。
 // 設定が無ければ空・読めなければ { error }。local-md はファイルの名前だけ（中身は /api/lists/file）。
@@ -993,7 +1136,7 @@ export function publicLists(chiefDir, { home, io = defaultIo(), cache = null, no
         kind: l.kind, id: l.id, type: l.type, typeLabel: TYPE_MARK[l.type], description: l.description, url: listLink(l),
         filter: Object.keys(l.filter ?? {}).map((k) => l.fields.find((f) => f.name === k)?.property ?? k),
       };
-      if (l.type === 'local-md') out.file = basename(l.file);
+      if (l.type === 'local-md' || l.type === 'roadmap') out.file = basename(l.file);
       if (l.type === 'github') out.where = `${l.repo}${l.labels.length ? ` ・ ${l.labels.join(', ')}` : ''}`;
       if (l.fromTodoFiles) out.fromTodoFiles = true;
       if (l.count && cache) {
@@ -1067,17 +1210,36 @@ export async function openListItems(chiefDir, listKey, { home, io = defaultIo(),
 }
 
 // 画面の「開く」で中身を出してよい local-md のファイル（その CoS の設定にあるものだけ）。listKey は "<kind>:<id>"。
+// 返すのはファイルのパス（中身をそのまま出す）か、roadmap なら { text }（未完了の項目だけ。全部は数千行あるので軽くする）か null。
 export function listFileFor(chiefDir, listKey, { home, read = (f) => readFileSync(f, 'utf8') } = {}) {
   try {
     const cfg = JSON.parse(read(join(chiefDir, '.claude', 'cos.json')));
     const [kind, id] = String(listKey ?? '').split(':');
     if (!['issue', 'task'].includes(kind)) return null;
     const lists = parseItemLists(kind === 'issue' ? cfg.issueLists : cfg.taskLists, kind, { base: chiefDir, home, todoFiles: cfg.todoFiles });
-    const l = lists.find((x) => x.id === id && x.type === 'local-md');
+    const l = lists.find((x) => x.id === id && (x.type === 'local-md' || x.type === 'roadmap'));
+    if (l?.type === 'roadmap') return { text: roadmapOpenText(readRoadmap(l.file, read), basename(l.file)) };
     return l ? l.file : null;
   } catch {
     return null;
   }
+}
+
+// --issue の行があるか（cos spawn の関所の exists・通信なし）。local-md と roadmap だけ見る（ほかは null）。
+// 無ければ文・閉じた roadmap の項目なら { warning }・あれば null。
+export function refProblem(list, ref, today) {
+  if (list.type === 'local-md') return localRefMissing(list, ref, today);
+  if (list.type !== 'roadmap') return null;
+  let rm;
+  try {
+    rm = readRoadmap(list.file);
+  } catch (e) {
+    return `${basename(list.file)} が読めません（${e.code ?? e.message}）`;
+  }
+  const t = rm.items.find((x) => x.id === ref);
+  if (!t) return `${ref} は ${basename(list.file)} にありません`;
+  if (t.closed) return { warning: `${ref} は閉じた項目です（[${t.status}]・${t.section ?? '見出しなし'}）。続きの仕事なら新しい ID を足すかを確かめる` };
+  return null;
 }
 
 // local-md の行があるか（cos spawn の関所用・通信なし）。無ければ文・あれば null。
@@ -1094,6 +1256,11 @@ export function fieldsText(list) {
   const L = [`${list.id}（${KIND_WORD[list.kind]}・${list.type}）: ${list.description}`];
   if (list.rules) L.push(`  使い分け: ${list.rules}（載せる前に読む。description より優先）`);
   if (list.type === 'local-md') L.push(`  ファイル: ${list.file}`);
+  if (list.type === 'roadmap') {
+    L.push(`  ファイル: ${list.file}（読むだけ。cos ${list.kind} add では足せない＝リポジトリの手順で足す）`);
+    L.push(`  ref: 項目の ID（例 M12-269）。状態は [ ] 未着手・[~] 進行中・[?] 確認待ち・[x] 完了（## Done の下と [x] は閉じたもの）`);
+    return L.join('\n');
+  }
   if (list.type === 'github') L.push(`  リポジトリ: ${list.repo}${list.labels.length ? `・ラベル ${list.labels.join(',')}（add で付く）` : ''}`);
   if (list.type === 'notion') L.push(`  Notion: ${list.dataSource ? `データソース ${list.dataSource}` : `DB ${list.database}`}`);
   for (const [k, v] of Object.entries(list.filter ?? {})) L.push(`  絞り込み: ${k} = ${[].concat(v).join(',')}（add で必ず入る）`);
@@ -1401,6 +1568,67 @@ export async function selfTestIssueLists(assert) {
     assert((await openListItems(dir, 'issue:nope', { home, read })).status === 404 && (await openListItems(dir, 'corp', { home, read })).status === 404, 'api: 無いリストは 404');
     const allPub = JSON.stringify([o1, ov2, ol, og, oe]);
     assert(!allPub.includes('TOKENVALUE') && !allPub.includes('op read') && !allPub.includes(dir), 'api: トークン・コマンド・手元のパスを出さない');
+    // roadmap（ROADMAP.md を読むだけの課題リスト）
+    const rmFile = join(dir, 'ROADMAP.md');
+    writeFileSync(rmFile, [
+      '# ROADMAP', '', '## 記法', '', '- 各タスクは1行: `- [STATUS] ID タイトル`', '',
+      '## Now（直近）', '- [~] M12-269 一覧の画面の作り直し', '  進捗: 段1', '  待ち: ユーザー', '- [x] M23-89 済んだもの', '- [?] M4-63 開始前の通知', '  待ち: 本番',
+      '', '## Next', '- [ ] M8-408 画像の表示', '- [ ] bad line', '', '## Later（将来）', '### M10 — 版の管理', '- [ ] M10-1 版を残す', '',
+      '## Done（完了）', '- [x] M10-91 取り込みの直し', '- [ ] M1-5 Done に残った未チェック', '- [ ] M8-408 重なり', '',
+    ].join('\n'));
+    writeFileSync(join(dir, 'CLAUDE.md'), '# 決まり\n');
+    const [rm] = P([{ id: 'roadmap', type: 'roadmap', file: 'ROADMAP.md', description: 'ROADMAP', rules: 'CLAUDE.md' }], 'issue', { base: dir });
+    assert(rm.file === rmFile && rm.fields.length === 0, `roadmap: file は cos.json から ${rm.file}`);
+    throws(() => P([{ id: 'r', type: 'roadmap', description: 'x' }]), /roadmap には file/, 'roadmap: file が要る');
+    throws(() => P([{ id: 'r', type: 'roadmap', file: 'R.md', description: 'x', fields: [] }]), /fields は書けません/, 'roadmap: fields は書けない（読むだけ）');
+    const prm = parseRoadmap(readFileSync(rmFile, 'utf8'));
+    assert(prm.items.length === 8 && prm.sections.join() === '記法,Now,Next,Later,Done' && prm.dups.join() === 'M8-408' && prm.bad.length === 1, `roadmap: 読む ${JSON.stringify({ n: prm.items.length, s: prm.sections, d: prm.dups, b: prm.bad })}`);
+    const it269 = prm.items[0];
+    assert(it269.id === 'M12-269' && it269.status === '~' && it269.section === 'Now' && it269.notes.length === 2 && !it269.closed, `roadmap: 項目と補足 ${JSON.stringify(it269)}`);
+    assert(prm.items.find((t) => t.id === 'M10-1').sub === 'M10 — 版の管理' && prm.items.find((t) => t.id === 'M1-5').closed && prm.items.find((t) => t.id === 'M23-89').closed, 'roadmap: 小見出し・Done の下と [x] は閉じたもの');
+    assert(parseRef(rm, 'm12-269').ref === 'M12-269' && parseRef(rm, '#3').error && parseRef(rm, 'M12').error, 'roadmap: ref は ID（小文字も受ける）');
+    const rl = await listItems(rm, { open: true }, lio);
+    assert(rl.map((t) => t.ref).join() === 'M12-269,M4-63,M8-408,M10-1' && rl[1].fields.state === '確認待ち', `roadmap: list --open ${rl.map((t) => t.ref)}`);
+    assert((await listItems(rm, {}, lio)).length === 8, 'roadmap: list は全部');
+    const rs = await showItem(rm, 'M12-269', lio);
+    assert(rs.title === '一覧の画面の作り直し' && rs.fields.line === 'ROADMAP.md:8' && rs.body === '- [~] M12-269 一覧の画面の作り直し\n  進捗: 段1\n  待ち: ユーザー' && !rs.closed, `roadmap: show は行と補足 ${JSON.stringify(rs)}`);
+    let rmShow = null;
+    try { await showItem(rm, 'M99-1', lio); } catch (e) { rmShow = e; }
+    assert(rmShow instanceof ListError && /M99-1 は ROADMAP.md にありません/.test(rmShow.message), 'roadmap: 無い ID は止める');
+    const rmBefore = readFileSync(rmFile, 'utf8');
+    let rmAdd = null;
+    try { await addItem(rm, { title: 'x', pairs: [] }, {}, lio); } catch (e) { rmAdd = e; }
+    assert(rmAdd instanceof ListError && /読むだけ/.test(rmAdd.message) && /CLAUDE\.md/.test(rmAdd.message) && readFileSync(rmFile, 'utf8') === rmBefore, `roadmap: add は断って書かない（rules を案内）${rmAdd?.message}`);
+    const rex = (l, r) => refProblem(l, r, '2026-12-12');
+    const rg = spawnGate([rm], { issue: 'roadmap:m12-269' }, { exists: rex });
+    assert(rg.link.issue.ref === 'M12-269' && rg.link.issue.type === 'roadmap' && !rg.warning && linkLabel(rg.link) === '課題 roadmap:M12-269', `gate: roadmap の ID があれば通す ${JSON.stringify(rg)}`);
+    assert(/M99-1 は ROADMAP.md にありません/.test(spawnGate([rm], { issue: 'roadmap:M99-1' }, { exists: rex }).error), 'gate: roadmap に無い ID は止める');
+    const rgc = spawnGate([rm], { issue: 'roadmap:M10-91' }, { exists: rex });
+    assert(rgc.link && /閉じた項目/.test(rgc.warning), `gate: 閉じた項目は通して注意 ${JSON.stringify(rgc)}`);
+    assert(refProblem(ghl, '1', '2026-12-12') === null && /その行はありません/.test(refProblem(loc, 'ffffffff', '2026-12-12')), 'gate: refProblem は local-md も見る・github は見ない');
+    const rck = await checkList(rm, lio);
+    assert(!rck.errors.length && /項目 8（未完了 4: 未着手 2・進行中 1・確認待ち 1）/.test(rck.info[0]) && rck.warnings.some((w) => /M8-408/.test(w)) && rck.warnings.some((w) => /読めない行が 1 行/.test(w)), `roadmap: check ${JSON.stringify(rck)}`);
+    const rck2 = await checkList({ ...rm, file: join(dir, 'none.md'), rules: null }, lio);
+    assert(rck2.errors.length === 1 && /ファイルがありません/.test(rck2.errors[0]), 'roadmap: check はファイルの欠けを出す');
+    const rck3 = await checkList({ ...rm, file: join(dir, 'TODO.md'), rules: null }, lio);
+    assert(rck3.errors.some((e) => /1つも読めません/.test(e)), 'roadmap: check は項目が読めなければずれ');
+    const rmCfg = JSON.stringify({ issueLists: [{ id: 'roadmap', type: 'roadmap', file: 'ROADMAP.md', description: 'ROADMAP' }] });
+    const rread = (f) => (f.endsWith('cos.json') ? rmCfg : readFileSync(f, 'utf8'));
+    const rcache = makeCountCache();
+    let rd = 0;
+    publicLists(dir, { home, io: lio, cache: { get: (l, i, n) => rcache.get(l, i, n, () => rd++) }, read: rread });
+    await new Promise((ok) => { const t = setInterval(() => { if (rd >= 1) { clearInterval(t); ok(); } }, 5); });
+    const rpub = publicLists(dir, { home, io: lio, cache: rcache, read: rread }).lists[0];
+    assert(rpub.type === 'roadmap' && rpub.typeLabel === 'ROADMAP' && rpub.file === 'ROADMAP.md' && rpub.count === 4 && rpub.countOpen && rpub.url === null, `ui: roadmap は閉じていない項目の数 ${JSON.stringify(rpub)}`);
+    const rtext = listFileFor(dir, 'issue:roadmap', { home, read: rread });
+    assert(rtext && typeof rtext.text === 'string' && rtext.text.includes('- [~] M12-269 一覧の画面の作り直し\n  進捗: 段1') && rtext.text.includes('### M10 — 版の管理') && !rtext.text.includes('M10-91') && !rtext.text.includes('M23-89') && /閉じていない項目（4 件・全 8 件）/.test(rtext.text), `ui: roadmap を開くと閉じていない項目だけ ${rtext?.text}`);
+    assert(/読むだけ/.test(fieldsText(rm)) && /M12-269/.test(fieldsText(rm)), 'fields: roadmap は読むだけと ref の形を出す');
+    const rpage = await listItemsPage(rm, { open: true, limit: 2 }, lio);
+    assert(rpage.items.length === 2 && rpage.more && rpage.total === 4 && rpage.items[0].key === 'M12-269' && rpage.items[0].state === '進行中' && rpage.items[0].section === 'Now'
+      && rpage.items[0].note === '進捗: 段1 待ち: ユーザー' && rpage.items[0].due === null && rpage.items[0].line === 8, `roadmap: 一覧の1件の形（ITEM_SOURCES） ${JSON.stringify(rpage)}`);
+    const ro = await openListItems(dir, 'issue:roadmap', { home, io: lio, read: rread });
+    assert(ro.status === 200 && ro.json.list.type === 'roadmap' && ro.json.list.typeLabel === 'ROADMAP' && ro.json.list.open && ro.json.total === 4 && ro.json.items.map((x) => x.key).join() === 'M12-269,M4-63,M8-408,M10-1'
+      && ro.json.items[3].milestone === 'M10 — 版の管理' && !JSON.stringify(ro.json).includes(dir), `api: roadmap は閉じていない項目をファイルの順に ${JSON.stringify(ro.json)}`);
     assert(listFileFor(dir, 'issue:mine', { home, read }) === file && listFileFor(dir, 'task:todo', { home, read }) === join(dir, 'TODO.md') && listFileFor(dir, 'issue:corp', { home, read }) === null && listFileFor(dir, 'issue:../x', { home, read }) === null, 'ui: 中身を出してよいのはその CoS の local-md のファイルだけ');
   } finally {
     rmSync(dir, { recursive: true, force: true });

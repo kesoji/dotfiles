@@ -1545,6 +1545,8 @@ export function handleApi(dir, method, pathname, {
       const chief = chiefs().find((c) => sameDir(c.dir, query.get('to')));
       const file = chief && listFile ? listFile(chief, query.get('list')) : null;
       if (!file) throw new InboxError(404, 'そのリストのファイルはありません');
+      // roadmap は listFile が中身（未完了の項目だけ）を { text } で渡す
+      if (typeof file === 'object' && typeof file.text === 'string') return { status: 200, text: file.text, type: 'text/plain; charset=utf-8' };
       let text;
       try {
         text = readFileSync(file, 'utf8');

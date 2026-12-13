@@ -1084,7 +1084,7 @@ button.cl-chip:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .cl-type { flex: none; padding: 0 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; background: var(--code); color: var(--sub); }
 .cl-type[data-type="notion"] { color: var(--ink); }
 .cl-type[data-type="github"] { color: var(--review); }
-.cl-type[data-type="local-md"] { color: var(--todo); }
+.cl-type[data-type="local-md"], .cl-type[data-type="roadmap"] { color: var(--todo); }
 .cl-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cl-kind { flex: none; color: var(--sub); font-size: 11px; }
 .cl-count { flex: none; color: var(--sub); font-size: 11px; font-variant-numeric: tabular-nums; }
