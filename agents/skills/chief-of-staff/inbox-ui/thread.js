@@ -96,3 +96,41 @@ function threadState(root, items, nowMs) {
   if (nowMs != null && nowMs - Date.parse(last.at) > QUIET_MS) return { turn: 'quiet', why: 'old-tell', item: last.item, at: last.at };
   return { turn: 'cos', why: 'tell', item: last.item, at: last.at };
 }
+
+// ───── 指示の派生（derivedFrom）の森 ─────
+// 画面（スレッドの「派生元」「ここから派生」と、つながりの木）と自己テストが同じこの関数を使う。DOM に触らない。
+// deriveForest(items) → { parentOf, children, roots, nodes }
+//   nodes     スレッドの頭の指示（message・replyTo なし）。古い順
+//   parentOf  指示の id → 派生元の指示の id
+//   children  指示の id → 派生した指示（古い順）
+//   roots     派生元を持たない指示（古い順）
+// 派生元が受け箱に無い・スレッドの頭でない・輪になっている指示は、根として扱う（古い項目・壊れた項目でも木が崩れないように）。
+function deriveForest(items) {
+  const nodes = items.filter((x) => x.kind === 'message' && !x.replyTo)
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const byId = new Map(nodes.map((x) => [x.id, x]));
+  const parentOf = new Map();
+  for (const x of nodes) if (x.derivedFrom && x.derivedFrom !== x.id && byId.has(x.derivedFrom)) parentOf.set(x.id, x.derivedFrom);
+  for (const x of nodes) { // 輪を切る（輪の中で、たどり始めた指示の派生元を外す）
+    const seen = new Set([x.id]);
+    for (let p = parentOf.get(x.id); p; p = parentOf.get(p)) {
+      if (seen.has(p)) { parentOf.delete(x.id); break; }
+      seen.add(p);
+    }
+  }
+  const children = new Map();
+  for (const x of nodes) {
+    const p = parentOf.get(x.id);
+    if (!p) continue;
+    if (!children.has(p)) children.set(p, []);
+    children.get(p).push(x);
+  }
+  return { nodes, parentOf, children, roots: nodes.filter((x) => !parentOf.has(x.id)) };
+}
+
+// 木の中に、sinceMs 以降に送った指示が1つでもある根（古い順）。つながりの木の面が「今日」「今週」で絞るのに使う。
+// 木は丸ごと出す（前の週の派生元から今週枝分かれしたものも、根からつながって見えるように）。
+function forestSince(forest, sinceMs) {
+  const recent = (x) => Date.parse(x.createdAt) >= sinceMs || (forest.children.get(x.id) || []).some(recent);
+  return forest.roots.filter(recent);
+}

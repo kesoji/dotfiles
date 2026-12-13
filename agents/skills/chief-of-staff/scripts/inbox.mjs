@@ -501,7 +501,12 @@ export const workerAnswerPrefix = (worker) => `作業セッション ${worker} �
 export const MESSAGE_INTENTS = ['morning'];
 // briefLine は、今朝のまとめの行から FB を送ったときの、その行（{ item, line, section, text, slack? }。briefLineRef の形）。本文の頭に briefLinePrefix が付く。
 export const briefLinePrefix = (b) => `今朝のまとめ「${b.text}」（${BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section}）について: `;
-export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null, intent = null, briefLine = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
+// derivedFrom は、ある指示の途中から派生させた指示のときの、派生元の指示（スレッドの頭）の id。derivedBy は誰が決めたか（'user'＝画面の「派生させる」・'chief'＝cos inbox link）。
+// 派生した指示はそれ自体が新しいスレッドの頭（replyTo は持たない）。
+export const DERIVED_BY = ['user', 'chief'];
+export function buildMessage({ chief, text, worker = null, id = null, imageCount = 0, todoLine = null, replyTo = null, inReplyTo = null, intent = null, briefLine = null, derivedFrom = null, derivedBy = null }, { nowMs = Date.now(), rand = Math.random } = {}) {
+  if (derivedFrom && replyTo) throw new InboxError(400, '続きの指示（replyTo）は派生（derivedFrom）にできません（派生は新しいスレッドの頭）');
+  if (derivedFrom && !DERIVED_BY.includes(derivedBy)) throw new InboxError(400, `派生を決めた人（derivedBy）が違います: ${derivedBy}`);
   if (!chief?.dir || !chief?.name) throw new InboxError(400, '宛先の CoS（chief.name・chief.dir）がありません');
   if (intent != null && !MESSAGE_INTENTS.includes(intent)) throw new InboxError(400, `指示の印（intent）が違います: ${intent}（${MESSAGE_INTENTS.join('・')}）`);
   if (worker != null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(String(worker))) throw new InboxError(400, `作業セッションの ID が不正です: ${worker}`);
@@ -532,6 +537,7 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
     // スレッドに属さない項目への返事（カードからの質問・読むだけへの返事）は replyTo を持たず inReplyTo だけを持つ（この指示が新しいスレッドの頭になる）
     ...(replyTo ? { replyTo: String(replyTo) } : {}),
     ...(inReplyTo && inReplyTo !== replyTo ? { inReplyTo: String(inReplyTo) } : {}),
+    ...(derivedFrom ? { derivedFrom: String(derivedFrom), derivedBy } : {}),
     ...(intent ? { intent } : {}),
     ...(briefLine ? { briefLine: { item: String(briefLine.item), line: String(briefLine.line), section: String(briefLine.section), text: String(briefLine.text), ...(briefLine.slack ? { slack: String(briefLine.slack) } : {}), ...(briefLine.channel ? { channel: String(briefLine.channel) } : {}), ...(briefLine.link ? { link: String(briefLine.link) } : {}) } } : {}),
   };
@@ -654,6 +660,13 @@ export function messageEvent(item, items = null) {
     const t = (items || []).find((x) => x.id === item.inReplyTo);
     if (t) { ev.inReplyToTitle = t.title; ev.inReplyToKind = t.kind; ev.inReplyToStatus = t.status; }
   }
+  // 派生した指示（derivedFrom 付き）には、派生元の指示の題と本文を添える（元の件とは別のスレッドとして進めるため）
+  if (item.derivedFrom) {
+    ev.derivedFrom = item.derivedFrom;
+    ev.derivedBy = item.derivedBy ?? null;
+    const src = (items || []).find((x) => x.id === item.derivedFrom);
+    if (src) { ev.derivedFromTitle = src.title; ev.derivedFromText = src.body; }
+  }
   return ev;
 }
 
@@ -730,7 +743,7 @@ export function threadHint(items, chiefDir, what, nowMs = Date.now()) {
 // 画面のスレッドの関数（inbox-ui/thread.js）を読む。画面と同じ判定を CLI でも使うため。
 let threadLib = null;
 export function threadFns() {
-  if (!threadLib) threadLib = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/thread.js', import.meta.url)), 'utf8')}\nreturn { buildThreads, threadLog, answerText, threadState };`)();
+  if (!threadLib) threadLib = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/thread.js', import.meta.url)), 'utf8')}\nreturn { buildThreads, threadLog, answerText, threadState, deriveForest, forestSince };`)();
   return threadLib;
 }
 
@@ -796,7 +809,7 @@ export function staleReviewTargets(stale, items, chiefDir, workers) {
 }
 
 // 項目の形を読み分ける。形を変えたら v を上げ、ここで古い形を新しい形に直す。
-// kind "message"・"todo" と replyTo・repo は足しただけ（前からある項目の読み方は変わらない）ので v は 1 のまま。
+// kind "message"・"todo" と replyTo・repo・derivedFrom は足しただけ（前からある項目の読み方は変わらない）ので v は 1 のまま。
 // v を上げるのは、前からある項目の読み方が変わるときだけ（上げると、古い版は新しい項目を全部読み飛ばす）。
 export function upgradeItem(j) {
   if (!j || typeof j !== 'object') throw new InboxError(400, '項目が JSON のオブジェクトではありません');
@@ -1052,11 +1065,14 @@ export function createItem(dir, input, opts = {}) {
 // スレッドに属さない CoS の項目（要返事・確認依頼・やること・読むだけ。取り下げたものは除く）の id なら、replyTo は持たず inReplyTo だけを持つ
 // （答えずに送る質問・読むだけへの返事。この指示が新しいスレッドの頭になる）。相手の項目は、同じ CoS が出したものだけ。答えの扱い（status）は変えない。
 const LOOSE_REPLY_KINDS = ['ask', 'review', 'todo', 'tell'];
-export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null, replyTo = null, intent = null, briefLine = null }, opts = {}) {
+export function createMessage(dir, { chief, text, worker = null, images = null, todoLine = null, replyTo = null, intent = null, briefLine = null, derivedFrom = null }, opts = {}) {
   const imgs = decodeImages(images);
+  if (replyTo && derivedFrom) throw new InboxError(400, '返事（replyTo）と派生（derivedFrom）は一緒に使えません（派生は新しいスレッドの頭）');
   return withInboxLock(dir, () => {
     let root = null;
     let inReplyTo = null;
+    // 派生（画面の「派生させる」）: 派生元はスレッドの中の指示（頭でも続きの指示でも。頭に寄せる）で、宛先と同じ CoS のものだけ
+    const src = derivedFrom ? deriveSource(dir, String(derivedFrom), chief.dir) : null;
     if (replyTo) {
       const target = getItem(dir, String(replyTo));
       root = target.kind === 'message' ? (target.replyTo ? getItem(dir, target.replyTo) : target) : (target.replyTo ? getItem(dir, target.replyTo) : null);
@@ -1070,7 +1086,7 @@ export function createMessage(dir, { chief, text, worker = null, images = null, 
       inReplyTo = target.id;
     }
     const bl = briefLine ? briefLineRef(dir, briefLine, chief.dir) : null;
-    const mk = (o) => buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine, replyTo: root?.id ?? null, inReplyTo, intent, briefLine: bl }, o);
+    const mk = (o) => buildMessage({ chief, text, worker, imageCount: imgs.length, todoLine, replyTo: root?.id ?? null, inReplyTo, intent, briefLine: bl, derivedFrom: src?.id ?? null, derivedBy: src ? 'user' : null }, o);
     let item = mk(opts);
     for (let i = 0; existsSync(join(dir, `${item.id}.json`)); i++) {
       if (i > 20) throw new InboxError(409, `受け箱に ${item.id} がもうあります`);
@@ -1095,6 +1111,78 @@ export function ackItem(dir, id, { chiefDir = null } = {}) {
   return mutate(dir, id, (x) => {
     if (chiefDir && !sameDir(x.chief?.dir, chiefDir)) throw new InboxError(400, `${x.id} は別の CoS（${x.chief?.name}）宛てです（それでも既読にするなら --force）`);
     return applyAck(x);
+  });
+}
+
+// ───── 指示の派生（derivedFrom）: 指示どうしを、派生元 → 派生した指示 の木（森）につなぐ ─────
+
+// 派生元にできる指示を返す（スレッドの頭の message。続きの指示の id なら頭に寄せる）。宛先（chiefDir）と同じ CoS のものだけ。
+export function deriveSource(dir, id, chiefDir) {
+  if (splitRemoteId(id)) throw new InboxError(400, `${id} は別の Mac の指示です（派生元にできるのは、この受け箱の指示だけ）`);
+  let src = getItem(dir, id);
+  if (src.kind === 'message' && src.replyTo) src = getItem(dir, src.replyTo);
+  if (src.kind !== 'message') throw new InboxError(400, `${src.id} は指示ではありません（派生元にできるのはユーザーの指示だけ）`);
+  if (chiefDir && !sameDir(src.chief?.dir, chiefDir)) throw new InboxError(400, `${src.id} は別の CoS（${src.chief?.name}）宛ての指示です（派生元は同じ CoS の指示だけ）`);
+  return src;
+}
+const splitRemoteId = (id) => /^@/.test(String(id ?? ''));
+
+// child を from につないだら輪になるか（from から派生元をたどって child に着く）。items は受け箱の全項目。
+export function deriveLoops(items, childId, fromId) {
+  const byId = new Map(items.map((x) => [x.id, x]));
+  const seen = new Set();
+  for (let cur = fromId; cur; cur = byId.get(cur)?.derivedFrom) {
+    if (cur === childId) return true;
+    if (seen.has(cur)) return true; // 前からある輪（手で書き換えたなど）にもつながせない
+    seen.add(cur);
+  }
+  return false;
+}
+
+// CoS が派生につなぐ（cos inbox link <id> --derived-from <元の id>）。chiefDir を渡すと、その CoS 宛ての指示だけ。
+// 続きの指示（replyTo 付き）なら、元のスレッドから外して派生にする（外す前の replyTo・inReplyTo を movedFrom に残し、unlink で戻す）。
+// その場合 fromId を省くと、元のスレッドの頭を派生元にする。輪になるつなぎ方は 400。
+export function linkDerived(dir, id, fromId = null, { chiefDir = null, nowIso = new Date().toISOString() } = {}) {
+  if (splitRemoteId(id) || splitRemoteId(fromId)) throw new InboxError(400, '別の Mac の指示はつなげません（その Mac の CoS がつなぐ）');
+  return withInboxLock(dir, () => {
+    const cur = getItem(dir, id);
+    if (cur.kind !== 'message') throw new InboxError(400, `${cur.id} は指示ではありません（つなげるのはユーザーの指示だけ）`);
+    if (chiefDir && !sameDir(cur.chief?.dir, chiefDir)) throw new InboxError(400, `${cur.id} は別の CoS（${cur.chief?.name}）宛ての指示です`);
+    const from = fromId ?? cur.replyTo ?? null;
+    if (!from) throw new InboxError(400, '派生元（--derived-from <指示の id>）が要ります');
+    const src = deriveSource(dir, String(from), cur.chief?.dir);
+    if (src.id === cur.id) throw new InboxError(400, '自分自身からは派生できません');
+    if (deriveLoops(listItems(dir).items, cur.id, src.id)) throw new InboxError(400, `${src.id} は ${cur.id} から派生した指示です（輪になるのでつなげません）`);
+    const next = { ...cur, derivedFrom: src.id, derivedBy: 'chief', derivedAt: nowIso };
+    if (cur.replyTo) {
+      next.movedFrom = { replyTo: cur.replyTo, ...(cur.inReplyTo ? { inReplyTo: cur.inReplyTo } : {}) };
+      delete next.replyTo;
+      delete next.inReplyTo;
+    }
+    writeItem(dir, next);
+    return next;
+  });
+}
+
+// 派生のつながりを外す（画面の「外す」・cos inbox unlink）。スレッドから外して派生にした続きの指示は、元のスレッドに戻す（元の頭がもう無ければ戻さない）。
+// chiefDir を渡すと、その CoS 宛ての指示だけ。派生でない指示は 400。
+export function unlinkDerived(dir, id, { chiefDir = null } = {}) {
+  if (splitRemoteId(id)) throw new InboxError(400, '別の Mac の指示のつながりは、ここでは外せません');
+  return mutate(dir, id, (cur) => {
+    if (cur.kind !== 'message' || !cur.derivedFrom) throw new InboxError(400, `${cur.id} は派生した指示ではありません`);
+    if (chiefDir && !sameDir(cur.chief?.dir, chiefDir)) throw new InboxError(400, `${cur.id} は別の CoS（${cur.chief?.name}）宛ての指示です`);
+    const next = { ...cur };
+    delete next.derivedFrom;
+    delete next.derivedBy;
+    delete next.derivedAt;
+    if (cur.movedFrom) {
+      delete next.movedFrom;
+      if (existsSync(itemFile(dir, cur.movedFrom.replyTo))) {
+        next.replyTo = cur.movedFrom.replyTo;
+        if (cur.movedFrom.inReplyTo) next.inReplyTo = cur.movedFrom.inReplyTo;
+      }
+    }
+    return next;
   });
 }
 
@@ -1279,13 +1367,14 @@ function closedAt(x) {
 //   GET  /api/items/:id/links/:n          項目のリンクが指す手元のファイルの中身（項目に書かれたファイルだけ。.html は sandbox 付きの HTML、写真は画像、ほかはテキスト）
 //   POST /api/items/:id/answer  { choice, text, images? }   ask は選択肢の key、review は approve / reject、todo は done / cannot。images は POST /api/messages と同じ形
 //   POST /api/items/:id/read
+//   POST /api/items/:id/unlink            派生した指示のつながり（derivedFrom）を外す（CoS がつないだもの・ユーザーが派生させたもの）
 //   POST /api/items/:id/lines/:lineId  { choice }   今朝のまとめの行を片付ける（done・later・drop）・戻す（undo）。TODO の行に紐づけば、その行も済にする／戻す
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示・課題リストとタスクリストのリンクとサマリ＝lists）
 //   GET  /api/chiefs/report?to=<dir>&worker=<ID>   作業セッションの報告書の中身（その CoS の台帳にある、片付いていない作業セッションの報告書だけ＝reportFile が決める）
 //   GET  /api/lists/file?to=<dir>&list=<kind>:<id>   課題リスト・タスクリストの local-md の中身（その CoS の cos.json にあるファイルだけ）
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
 //   GET  /api/items/:id/answer-images/:n  答えに添えた画像（同じく <受け箱>/files/ の中のものだけ）
-//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine? }   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
+//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine?, derivedFrom? }   derivedFrom＝派生元の指示の id（「派生させる」。replyTo とは一緒に使えない）   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
 //   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）。
@@ -1383,7 +1472,7 @@ export function handleApi(dir, method, pathname, {
         if (!file) throw new InboxError(400, `${chief.name} の TODO ファイルではありません: ${body.todoLine.file ?? '(なし)'}`);
         todoLine = todoLineRef([file], String(body.todoLine.id ?? ''), today);
       }
-      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null, images: body?.images ?? null, todoLine, replyTo: body?.replyTo || null, intent: body?.intent || null, briefLine: body?.briefLine ?? null })) };
+      return { status: 200, json: publicItem(createMessage(dir, { chief, text: body?.text, worker: body?.worker || null, images: body?.images ?? null, todoLine, replyTo: body?.replyTo || null, intent: body?.intent || null, briefLine: body?.briefLine ?? null, derivedFrom: body?.derivedFrom || null })) };
     }
     if (seg[0] !== 'api' || seg[1] !== 'items') throw new InboxError(404, 'そういう API はありません');
     if (seg.length === 2 && method === 'GET') {
@@ -1446,6 +1535,7 @@ export function handleApi(dir, method, pathname, {
       return { status: 200, json: publicItem(done) };
     }
     if (seg.length === 4 && method === 'POST' && seg[3] === 'read') return { status: 200, json: publicItem(readItem(dir, id)) };
+    if (seg.length === 4 && method === 'POST' && seg[3] === 'unlink') return { status: 200, json: publicItem(unlinkDerived(dir, id)) };
     throw new InboxError(seg.length >= 3 ? 405 : 404, 'そういう API はありません');
   } catch (e) {
     if (e instanceof InboxError || e instanceof TodoError) return { status: e.status, json: { error: e.message } };
@@ -2460,6 +2550,51 @@ export function selfTestInbox(assert) {
         assert(replyTarget(dir, f3.id, dA).id === m4.id, 'inbox followup: replyTarget は頭の指示を返す');
         for (const x of [f1, f2, f3]) ackItem(dir, x.id);
         readItem(dir, rr.id);
+
+        // 指示の派生（derivedFrom）: 画面の「派生させる」で作る・CoS が link でつなぐ（続きの指示はスレッドから外す）・unlink で外す（戻す）・輪は断る
+        const { deriveForest, forestSince } = threadFns();
+        const g0 = capi('POST', '/api/messages', { body: { to: dA, text: '検索を速くしたい' } }).json;
+        const g1r = capi('POST', '/api/messages', { body: { to: dA, text: 'ついでに索引の掃除も', derivedFrom: g0.id } });
+        const g1 = g1r.json;
+        assert(g1r.status === 200 && g1.derivedFrom === g0.id && g1.derivedBy === 'user' && !('replyTo' in g1) && g1.status === 'open', `derive: 「派生させる」は派生元を持つ新しいスレッドの頭になる ${JSON.stringify(g1)}`);
+        const gf = capi('POST', '/api/messages', { body: { to: dA, text: '速さの目標は 100ms', replyTo: g0.id } }).json;
+        const g2 = capi('POST', '/api/messages', { body: { to: dA, text: '派生の派生', derivedFrom: gf.id } }).json;
+        assert(g2.derivedFrom === g0.id, 'derive: 続きの指示から派生させても、派生元はスレッドの頭に寄る');
+        const g3 = capi('POST', '/api/messages', { body: { to: dA, text: '派生の派生の派生', derivedFrom: g1.id } }).json;
+        assert(g3.derivedFrom === g1.id && !buildThreads(itemsNow(), {}).inThread.has(g1.id) && !threadLog(itemsNow(), g0.id).some((x) => x.id === g1.id), 'derive: 派生した指示は元のスレッドに入らない（状態・締めは別）');
+        assert(capi('POST', '/api/messages', { body: { to: dB, text: 'x', derivedFrom: g0.id } }).status === 400
+          && capi('POST', '/api/messages', { body: { to: dA, text: 'x', derivedFrom: g0.id, replyTo: g0.id } }).status === 400
+          && capi('POST', '/api/messages', { body: { to: dA, text: 'x', derivedFrom: lo.id } }).status === 400
+          && capi('POST', '/api/messages', { body: { to: dA, text: 'x', derivedFrom: 'zzz-none' } }).status === 404
+          && capi('POST', '/api/messages', { body: { to: dA, text: 'x', derivedFrom: '@home:m1' } }).status === 400, 'derive: 別の CoS 宛て・返事と一緒・指示でない・無い・別の Mac の派生元は断る');
+        const gev = messageEvent(getItem(dir, g1.id), itemsNow());
+        assert(gev.derivedFrom === g0.id && gev.derivedBy === 'user' && gev.derivedFromTitle === g0.title && gev.derivedFromText === g0.body && !('replyTo' in gev), `derive: 見張りの出来事に派生元が付く ${JSON.stringify(gev)}`);
+        assert(!('derivedFrom' in messageEvent(g0, itemsNow())), 'derive: 派生でない指示の出来事は変わらない');
+        // CoS がつなぐ: 続きの指示（gf）は元のスレッドから外して派生に。--derived-from を省けば元のスレッドの頭
+        const gl = linkDerived(dir, gf.id, null, { chiefDir: dA });
+        assert(gl.derivedFrom === g0.id && gl.derivedBy === 'chief' && gl.derivedAt && !('replyTo' in gl) && gl.movedFrom?.replyTo === g0.id && !threadLog(itemsNow(), g0.id).some((x) => x.id === gf.id), `derive link: 続きの指示をスレッドから外して派生にする ${JSON.stringify(gl)}`);
+        assert(replyTarget(dir, gf.id, dA).id === gf.id, 'derive link: 外した指示への --reply-to は、その指示を頭にした新しいスレッドになる');
+        const gn = capi('POST', '/api/messages', { body: { to: dA, text: '関係ない思いつき' } }).json;
+        assert(linkDerived(dir, gn.id, g3.id, { chiefDir: dA }).derivedFrom === g3.id, 'derive link: 新しい指示を、派生の派生の下につなぐ');
+        assert(throws(() => linkDerived(dir, g0.id, gn.id, { chiefDir: dA }), 400) && throws(() => linkDerived(dir, g1.id, g1.id, { chiefDir: dA }), 400), 'derive link: 輪になる・自分自身へのつなぎ方は断る');
+        assert(deriveLoops(itemsNow(), g0.id, gn.id) && !deriveLoops(itemsNow(), gn.id, g0.id), 'derive: 輪の判定');
+        assert(throws(() => linkDerived(dir, gn.id, g0.id, { chiefDir: dB }), 400) && throws(() => linkDerived(dir, gn.id, null, { chiefDir: dA }), 400) && throws(() => linkDerived(dir, rr.id, g0.id, { chiefDir: dA }), 400)
+          && throws(() => linkDerived(dir, '@home:m1', g0.id, {}), 400), 'derive link: 別の CoS の指示・派生元なし・指示でない・別の Mac の指示は断る');
+        const gx = capi('POST', '/api/messages', { body: { to: dB, text: 'B への指示' } }).json;
+        assert(throws(() => linkDerived(dir, gn.id, gx.id, { chiefDir: dA }), 400), 'derive link: 派生元は同じ CoS の指示だけ');
+        // 森: g0 → g1 → g3 → gn、g0 → g2、g0 → gf
+        const F = deriveForest(itemsNow());
+        assert(F.parentOf.get(g1.id) === g0.id && F.children.get(g0.id).map((x) => x.id).sort().join() === [g1.id, g2.id, gf.id].sort().join() && F.children.get(g3.id)[0].id === gn.id && F.roots.some((x) => x.id === g0.id) && !F.roots.some((x) => x.id === g1.id) && !F.nodes.some((x) => x.replyTo), `derive forest: 派生元 → 派生した指示の木 ${JSON.stringify([...F.parentOf])}`);
+        const cyc = [{ id: 'c1', kind: 'message', createdAt: '1', derivedFrom: 'c2' }, { id: 'c2', kind: 'message', createdAt: '2', derivedFrom: 'c1' }, { id: 'c3', kind: 'message', createdAt: '3', derivedFrom: 'nope' }, { id: 'c4', kind: 'tell', createdAt: '4' }];
+        const FC = deriveForest(cyc);
+        assert(FC.roots.map((x) => x.id).join() === 'c1,c3' && FC.parentOf.get('c2') === 'c1' && FC.nodes.length === 3, `derive forest: 輪・無い派生元でも崩れない ${JSON.stringify(FC.roots.map((x) => x.id))}`);
+        const old = [{ id: 'o1', kind: 'message', createdAt: '2026-01-01T00:00:00Z' }, { id: 'o2', kind: 'message', createdAt: '2026-01-09T00:00:00Z', derivedFrom: 'o1' }, { id: 'o3', kind: 'message', createdAt: '2026-01-02T00:00:00Z' }];
+        assert(forestSince(deriveForest(old), Date.parse('2026-01-08T00:00:00Z')).map((x) => x.id).join() === 'o1', 'derive forest: 期間の中に派生がある木は、古い根から丸ごと出す');
+        // 外す: CoS がつないだもの（API・ユーザーの「外す」）。スレッドから外した続きの指示は元のスレッドに戻る
+        const ur = capi('POST', `/api/items/${gf.id}/unlink`, {});
+        assert(ur.status === 200 && !('derivedFrom' in ur.json) && !('derivedBy' in ur.json) && !('movedFrom' in ur.json) && ur.json.replyTo === g0.id && threadLog(itemsNow(), g0.id).some((x) => x.id === gf.id), `derive unlink: 外すと元のスレッドの続きに戻る ${JSON.stringify(ur.json)}`);
+        assert(!('derivedFrom' in unlinkDerived(dir, g1.id, { chiefDir: dA })) && capi('POST', `/api/items/${g1.id}/unlink`, {}).status === 400 && throws(() => unlinkDerived(dir, gn.id, { chiefDir: dB }), 400), 'derive unlink: ユーザーが派生させたものも外せる・派生でない指示・別の CoS は断る');
+        assert(F.nodes.length > 0 && deriveForest(itemsNow()).roots.some((x) => x.id === g1.id), 'derive unlink: 外した指示は根になる');
       }
 
       // Markdown（inbox-ui/md.js。最小の DOM の代わりを用意して、画面と同じ関数を読んで試す）

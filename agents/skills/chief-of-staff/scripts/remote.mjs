@@ -71,7 +71,7 @@ export const remoteChiefName = (remote, name) => `${name}@${remote}`;
 
 // ───────── 向こうの API の応答 → 手元の画面の形（純関数） ─────────
 
-const ITEM_REF_KEYS = ['replyTo', 'inReplyTo', 'supersedes', 'supersededBy'];
+const ITEM_REF_KEYS = ['replyTo', 'inReplyTo', 'supersedes', 'supersededBy', 'derivedFrom'];
 
 function relink(url, id) {
   return typeof url === 'string' && url.startsWith('/api/items/') ? url.replace(/^\/api\/items\/[^/]+\//, `/api/items/${encodeURIComponent(id)}/`) : url;
@@ -182,13 +182,13 @@ export function planForward(method, pathname, query, body) {
   if (seg[0] !== 'api') return null;
   const enc = encodeURIComponent;
   const bad = (status, error) => ({ status, error });
-  // 項目: GET /api/items/:id[/links|images|answer-images/:n]・POST /api/items/:id/answer|read|lines/:lineId
+  // 項目: GET /api/items/:id[/links|images|answer-images/:n]・POST /api/items/:id/answer|read|unlink|lines/:lineId
   if (seg[1] === 'items' && seg.length >= 3) {
     const r = splitRemote(seg[2]);
     if (!r) return null;
     const rest = seg.slice(3);
     const okGet = method === 'GET' && (rest.length === 0 || (rest.length === 2 && ['links', 'images', 'answer-images'].includes(rest[0]) && /^\d{1,3}$/.test(rest[1])));
-    const okPost = method === 'POST' && ((rest.length === 1 && ['answer', 'read'].includes(rest[0])) || (rest.length === 2 && rest[0] === 'lines'));
+    const okPost = method === 'POST' && ((rest.length === 1 && ['answer', 'read', 'unlink'].includes(rest[0])) || (rest.length === 2 && rest[0] === 'lines'));
     if (!okGet && !okPost) return bad(404, 'そういう API はありません（別の Mac の項目）');
     return { remote: r.name, method, path: `/api/items/${[r.key, ...rest].map(enc).join('/')}`, query: null, body: method === 'POST' ? body ?? {} : null, kind: rest.length === 0 || method === 'POST' ? 'item' : 'raw' };
   }
@@ -209,8 +209,8 @@ export function planForward(method, pathname, query, body) {
     if (!r) return null;
     const b = { ...body, to: r.key };
     if (isMsg) {
-      // 返事の相手・まとめの行は、同じ Mac の項目だけ（手元の項目を向こうの CoS へは送れない）
-      for (const [get, set] of [[() => b.replyTo, (v) => { b.replyTo = v; }], [() => b.briefLine?.item, (v) => { b.briefLine = { ...b.briefLine, item: v }; }]]) {
+      // 返事の相手・まとめの行・派生元は、同じ Mac の項目だけ（手元の項目を向こうの CoS へは送れない）
+      for (const [get, set] of [[() => b.replyTo, (v) => { b.replyTo = v; }], [() => b.briefLine?.item, (v) => { b.briefLine = { ...b.briefLine, item: v }; }], [() => b.derivedFrom, (v) => { b.derivedFrom = v; }]]) {
         const v = get();
         if (!v) continue;
         const x = splitRemote(v);
@@ -459,6 +459,9 @@ export async function selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSyn
     assert(planForward('POST', '/api/items/%40home-mac%3Ai1/withdraw', q, {}).status === 404 && planForward('GET', '/api/items/%40home-mac%3Ai1/links/..%2F..', q, null).status === 404, 'remote: 決まった形でない呼び出しは中継しない');
     const pm = planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: '@home-mac:m1', briefLine: { item: '@home-mac:b1', line: 'read-1' } });
     assert(pm.body.to === '/d' && pm.body.replyTo === 'm1' && pm.body.briefLine.item === 'b1' && pm.path === '/api/messages', 'remote: 指示の宛先・返事の相手の印を外す');
+    const pd = planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', derivedFrom: '@home-mac:m1' });
+    assert(pd.body.derivedFrom === 'm1' && planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', derivedFrom: 'local-1' }).status === 400, 'remote: 派生元も同じ Mac の指示だけ・印を外して中継する');
+    assert(remoteItem('home-mac', { id: 'd1', kind: 'message', derivedFrom: 'm1', derivedBy: 'chief' }).derivedFrom === '@home-mac:m1' && planForward('POST', '/api/items/%40home-mac%3Ad1/unlink', q, {}).path === '/api/items/d1/unlink', 'remote: 派生元に印を付ける・外すは向こうへ中継する');
     assert(planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: 'local-1' }).status === 400 && planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: '@other:m1' }).status === 400, 'remote: 手元・別の Mac の項目への返事を向こうの CoS へは送らない');
     const pr = planForward('GET', '/api/chiefs/report', new URLSearchParams({ to: '@home-mac:/d', worker: 'w1', extra: 'http://evil' }), null);
     assert(pr.path === '/api/chiefs/report' && String(pr.query) === 'to=%2Fd&worker=w1', 'remote: 報告書は to・worker だけを渡す');

@@ -55,6 +55,8 @@
     </div>
     <div class="list rows" id="list-msg" hidden></div>
     <details class="msg-fold" id="msg-fold" hidden><summary id="msg-fold-sum"></summary><div class="list rows" id="list-msg-old"></div></details>
+    <!-- 指示のつながり（派生の木。app.js の paintDeriveTree）。この7日に派生が無ければ隠れる -->
+    <details class="msg-fold msg-tree" id="msg-tree" hidden><summary>指示のつながり <span id="msg-tree-n"></span></summary><div id="msg-tree-body"></div></details>
     </div>
     <aside class="yt" id="yt" aria-label="あなたの番（今日やること・返事待ち・ほかの TODO）" hidden></aside>
     </div>

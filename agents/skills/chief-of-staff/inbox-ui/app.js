@@ -16,6 +16,8 @@ const state = {
   kept: new Set(), // 既読になって、薄くなっている途中の「読むだけ」（fade.js の makeFader が出し入れする。消えるまで列・スレッドに残す）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
   openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string' && !x.startsWith('thread:')) : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id・`msg:指示の id`＝送った指示の行）。localStorage に覚える
+  derive: null, // 指示の派生の森（thread.js の deriveForest。render のたびに作り直す）
+  treeRange: load('cos-inbox-tree-range') === 'today' ? 'today' : 'week', // つながりの木の期間（今日・この7日）
   threads: new Map(), // 指示の id → スレッド（thread.js の buildThreads。render のたびに作り直す）
   busy: new Set(),
   chiefs: [], // GET /api/chiefs（記録されている CoS と状況）
@@ -109,10 +111,10 @@ function refresh() { // 全件を取り直す。取り直している最中に�
       state.items = j.items;
       state.counts = j.counts;
       state.staleAskDays = j.staleAskDays ?? 3;
+      approvals.update(ap ? ap.approvals || [] : []); // 承認待ちのカード（通知はフックが terminal-notifier で出す）。render の前に入れる（タブの題と favicon の件数に足すため）
       render();
       webNotify.scan(state.items, workerQuestions(state.chiefs, state.items)); // 新しく届いた手の要るものを通知する（notify.js）
       webNotify.openFromUrl(); // ?item=<id>（terminal-notifier の通知から開いた）
-      approvals.update(ap ? ap.approvals || [] : []); // 承認待ちのカード（通知はフックが terminal-notifier で出す）
     } catch (e) {
       showError(`受け箱を読めません: ${e.message}`);
     } finally {
@@ -724,7 +726,7 @@ function msgRow(item) {
   const parts = []; // [要素, 項目の id]（touchMsg が経過・既読の印を進める）
   const part = (el, x) => { parts.push([el, x.id]); return el; };
   const key = `msg:${item.id}`;
-  const tl = h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, aboutMark(item), item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, h('span', { class: 'pv', text: item.body || item.title }));
+  const tl = h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, aboutMark(item), deriveMark(item), deriveCount(item), item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, h('span', { class: 'pv', text: item.body || item.title }));
   if (pvMeasure) pvMeasure.observe(tl);
   const det = h('details', { class: 'row msg', open: state.openCards.has(key) },
     h('summary', {},
@@ -737,8 +739,10 @@ function msgRow(item) {
     h('div', { class: 'inner' },
       h('p', { class: 'body plain', text: item.body || item.title }),
       sentThumbs(item),
+      deriveBlock(item),
       threadTimeline(item.id),
-      t && (t.focus.length || t.unread.length) ? null : h('p', { class: 'reply-line' }, replyButton(item)))); // 下に項目が出ていれば、そちらの「返事する」1つにする
+      // 下に項目が出ていれば、「返事する」はそちらの1つにする。「派生させる」は指示の行にだけ付く
+      h('p', { class: 'reply-line' }, t && (t.focus.length || t.unread.length) ? null : replyButton(item), deriveButton(item))));
   det.addEventListener('toggle', () => {
     if (det.open === state.openCards.has(key)) return;
     if (det.open) state.openCards.add(key); else state.openCards.delete(key);
@@ -757,6 +761,88 @@ function aboutMark(item) {
   const x = state.items.find((y) => y.id === item.inReplyTo);
   return h('span', { class: 'todo-mark about-mark', title: `${x ? KIND_JA[x.kind] || x.kind : '項目'}「${x ? x.title : item.inReplyTo}」への返事`, text: `↩ ${x ? x.title : item.inReplyTo}` });
 }
+// ───── 指示の派生（derivedFrom。thread.js の deriveForest） ─────
+// 指示の途中で出た「ついでにこれも」は、「派生させる」で元の指示から枝分かれした新しいスレッドにする（状態・締めは元と別）。
+// CoS が cos inbox link でつないだものには「CoS がつないだ」と出し、ユーザーが外せる（POST /api/items/:id/unlink）。
+const msgById = (id) => state.items.find((y) => y.id === id && y.kind === 'message');
+const derivedKids = (id) => (state.derive ? state.derive.children.get(id) || [] : []);
+function deriveButton(item) {
+  return h('button', { class: 'btn reply-btn derive-btn', type: 'button', text: '派生させる', title: 'この指示から枝分かれした別の件として、その場で書いて送る', onclick: () => openDeriveModal(item) });
+}
+function openDeriveModal(root) {
+  const quote = h('blockquote', { class: 'rm-quote' }, h('p', { class: 'rm-qhead' }, 'あなたの指示', `「${root.title}」`));
+  openMessageModal({
+    key: `derive:${root.id}`, heading: '派生させる', chief: root.chief, note: `「${root.title}」から派生`, quote,
+    placeholder: '別の件として書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ）', label: '派生させる指示', extra: { derivedFrom: root.id },
+  });
+}
+// 頭の行の題の前: 派生元の題（押すと行が開き、中の「派生元」から飛べる）
+function deriveMark(item) {
+  if (!item.derivedFrom) return null;
+  const src = msgById(item.derivedFrom);
+  return h('span', { class: 'todo-mark derive-mark', title: `「${src ? src.title : item.derivedFrom}」から派生${item.derivedBy === 'chief' ? '（CoS がつないだ）' : ''}`, text: `⤷ ${src ? src.title : item.derivedFrom}` });
+}
+// 頭の行の題の後ろ: ここから派生した指示の数
+function deriveCount(item) {
+  const n = derivedKids(item.id).length;
+  return n ? h('span', { class: 'derive-n', title: `ここから派生した指示 ${n} 件`, text: `⑂${n}` }) : null;
+}
+const jumpBtn = (x) => h('button', { class: 'link-btn', type: 'button', text: x.title, title: '押すとその指示へ', onclick: () => jumpToTalk(x.id) });
+// 行を開いた中: 派生元（CoS がつないだなら印と「外す」）と、ここから派生した指示
+function deriveBlock(item) {
+  const kids = derivedKids(item.id);
+  const src = item.derivedFrom ? msgById(item.derivedFrom) : null;
+  if (!item.derivedFrom && !kids.length) return null;
+  return h('div', { class: 'derive-line' },
+    item.derivedFrom ? h('p', {}, '派生元: ', src ? jumpBtn(src) : h('span', { text: item.derivedFrom }),
+      item.derivedBy === 'chief' ? h('span', { class: 'derive-by', text: 'CoS がつないだ' }) : null,
+      h('button', { class: 'btn reply-btn', type: 'button', text: '外す', title: item.movedFrom ? '派生のつながりを外し、元のスレッドの続きに戻す' : '派生のつながりを外す（別の新しい指示になる）', onclick: () => act(item.id, 'unlink') })) : null,
+    kids.length ? h('p', {}, `ここから派生 ${kids.length} 件: `, kids.flatMap((k, i) => [i ? '・' : null, jumpBtn(k)])) : null);
+}
+
+// ───── 指示のつながりの木（送った指示の下に畳んで置く。今日・この7日の指示を、派生で枝分かれした木で並べる） ─────
+const TURN_JA = { you: 'あなたの番', cos: 'CoS の番', done: '完了', quiet: '静か' };
+function nodeTurn(m) {
+  if (!repliesOf(m.id).length) return 'cos';
+  return stateOf(m).turn;
+}
+function treeNode(m, showChief) {
+  const turn = nodeTurn(m);
+  const kids = derivedKids(m.id);
+  return h('li', {},
+    h('button', { class: 'dt-node', type: 'button', 'data-turn': turn, title: '押すとその指示へ', onclick: () => jumpToTalk(m.id) },
+      h('span', { class: 'dt-turn', text: TURN_JA[turn] || turn }),
+      h('span', { class: 'dt-t', text: m.title }),
+      m.derivedBy === 'chief' ? h('span', { class: 'derive-by', text: 'CoS がつないだ' }) : null,
+      showChief ? chiefTag(m.chief.name) : null,
+      h('span', { class: 'dt-at', text: when(m.createdAt) })),
+    kids.length ? h('ul', {}, kids.map((k) => treeNode(k, showChief))) : null);
+}
+let treeSig = '';
+function paintDeriveTree(seen) {
+  const box = $('msg-tree');
+  const F = state.derive;
+  const range = state.treeRange === 'today' ? 'today' : 'week';
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  const since = range === 'today' ? d.getTime() : d.getTime() - 6 * 86400000;
+  const weekSince = d.getTime() - 6 * 86400000;
+  const branched = (r) => derivedKids(r.id).length > 0;
+  const weekRoots = forestSince(F, weekSince).filter(seen);
+  // 派生が1つも無ければ、送った指示の一覧と同じものになるので出さない
+  box.hidden = !weekRoots.some(branched);
+  if (box.hidden) return;
+  const roots = forestSince(F, since).filter(seen).reverse(); // 新しい木を上に
+  const showChief = !state.filter;
+  const sig = JSON.stringify([range, showChief, roots.map((r) => r.id), F.nodes.map((m) => [m.id, m.title, m.derivedFrom || null, m.derivedBy || null, nodeTurn(m), when(m.createdAt)])]);
+  $('msg-tree-n').textContent = `${weekRoots.filter(branched).length}`;
+  if (sig === treeSig) return;
+  treeSig = sig;
+  const pick = (r, label) => h('button', { class: 'chip', type: 'button', 'aria-pressed': String(range === r), text: label, onclick: () => { state.treeRange = r; save('cos-inbox-tree-range', r); render(); } });
+  $('msg-tree-body').replaceChildren(
+    h('div', { class: 'dt-range' }, pick('today', '今日'), pick('week', 'この7日')),
+    roots.length ? h('ul', { class: 'dtree' }, roots.map((r) => treeNode(r, showChief))) : h('p', { class: 'col-none', text: 'なし' }));
+}
+
 // いまの番の1行が指す項目が、行の下にカードか1行で出ているか（出ていれば番の1行は出さない＝同じ題を2回並べない）
 function shownBelow(item, t) {
   const s = stateOf(item);
@@ -775,7 +861,7 @@ function touchMsg(el, item) {
     if (x) touch(pe, x);
   }
 }
-const msgSig = (x) => { const t = state.threads.get(x.id); return JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, x.inReplyTo || null, x.inReplyTo ? state.items.find((y) => y.id === x.inReplyTo)?.title ?? null : null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.body, r.status, r.answer, r.closes || false]), t ? [t.focus.map(cardSig), t.unread.map(rowSig)] : null, nowText(x), msgTurn(x)]); };
+const msgSig = (x) => { const t = state.threads.get(x.id); return JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, x.inReplyTo || null, x.inReplyTo ? state.items.find((y) => y.id === x.inReplyTo)?.title ?? null : null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.body, r.status, r.answer, r.closes || false]), t ? [t.focus.map(cardSig), t.unread.map(rowSig)] : null, nowText(x), msgTurn(x), x.derivedFrom || null, x.derivedBy || null, x.derivedFrom ? msgById(x.derivedFrom)?.title ?? null : null, derivedKids(x.id).map((k) => [k.id, k.title])]); };
 
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };
 const workerStatusText = (w) => (w.state !== 'running' ? w.state : (WORKER_STATUS[w.status] || w.status || '?'));
@@ -1183,7 +1269,7 @@ function render() {
     k === 'tfile' && tfDueN ? h('span', { class: 'due-n', title: '期日が今日か、過ぎている TODO', text: `期日 ${tfDueN}` }) : null,
     h('kbd', { class: 'key', 'aria-hidden': 'true', text: `${KIND_MOD_HINT}${i + 1}` })),
   ]).filter(Boolean));
-  const waiting = c.ask + wqN('') + c.review + nTodo; // 返事待ち＝ユーザーが返すまで残るもの
+  const waiting = c.ask + wqN('') + c.review + nTodo + approvals.list.length; // 返事待ち＝ユーザーが返すまで残るもの（承認待ちも、選ぶまで止まっているので足す）
   document.title = `${waiting ? `(${waiting}) ` : ''}CoS 受け箱`;
   { const fav = $('favicon'); const want = waiting ? 'favicon-alert.svg' : 'favicon.svg'; if (fav && !fav.getAttribute('href').endsWith(want)) fav.setAttribute('href', want); } // 返事待ちがあればタブのアイコンに赤丸
   // アプリ（PWA）のアイコンに、返事待ち（要返事＋確認依頼＋やること）の件数を出す。使えないブラウザでは何もしない。
@@ -1206,6 +1292,7 @@ function render() {
   // スレッド: 指示（message）に replyTo でつながる項目をまとめる。それらは「送った指示」の行の中だけに出し、列には出さない。
   const T = buildThreads(all, { kept: state.kept });
   state.threads = T.byRoot;
+  state.derive = deriveForest(all); // 指示の派生の森（スレッドの「派生元」「ここから派生」と、つながりの木）
   const loose = (x) => !T.inThread.has(x.id);
 
   // CoS の状況と、指示の入力欄・送った指示
@@ -1238,6 +1325,7 @@ function render() {
   $('list-msg').hidden = !msgs.length;
   $('msg-fold').hidden = !quiet.length;
   $('msg-fold-sum').textContent = `完了・静かな指示 ${quietAll.length} 件${quietAll.length > quiet.length ? `（新しい ${quiet.length} 件を出す）` : ''}`;
+  paintDeriveTree(seen);
   $('sec-chiefs').hidden = !state.chiefs.length && !msgs.length && !quiet.length;
   $('compose-box').hidden = !state.chiefs.length;
 
@@ -1332,6 +1420,7 @@ function render() {
 }
 
 // 完了・静かな指示の畳みの開閉は localStorage に覚える
+{ const f = $('msg-tree'); f.open = load('cos-inbox-msg-tree') === '1'; f.addEventListener('toggle', () => save('cos-inbox-msg-tree', f.open ? '1' : '0')); }
 { const f = $('msg-fold'); f.open = load('cos-inbox-msg-fold') === '1'; f.addEventListener('toggle', () => save('cos-inbox-msg-fold', f.open ? '1' : '0')); }
 history.replaceState(null, '', viewUrl()); // 前に選んだ絞り込みで開いたときも URL に出す（再読み込み・戻るの起点）
 connect();

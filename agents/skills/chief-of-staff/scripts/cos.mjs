@@ -85,7 +85,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   INBOX_DEFAULT_PORT, InboxError, KIND_LABEL, SERVICE_LABEL, STALE_ASK_DAYS,
-  ackItem, answerItem, answerLabel, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
+  ackItem, answerItem, answerLabel, linkDerived, unlinkDerived, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
   messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
   briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
@@ -4636,13 +4636,21 @@ function inReplyToHead(ev) {
   const waiting = WAIT_ITEM_KINDS.includes(ev.inReplyToKind) && ev.inReplyToStatus === 'open';
   return `${what}への${waiting ? '質問（ユーザーはこの項目にまだ答えていない。項目は未対応のまま答えを待つので、取り下げや出し直しはしない）' : '返事'}`;
 }
+// 派生した指示（derivedFrom）の案内: どの指示から派生したか。元の件とは別のスレッドとして進める
+function derivedHead(ev) {
+  if (!ev.derivedFrom) return '';
+  const who = ev.derivedBy === 'chief' ? 'CoS がつないだ' : 'ユーザーが「派生させる」で送った';
+  return `（指示 ${ev.derivedFrom}${ev.derivedFromTitle ? `「${ev.derivedFromTitle}」` : ''}から派生した新しい件・${who}。元のスレッドとは別に進め、返事は --reply-to ${ev.id}、締めも別に出す。元の件の文脈は cos inbox show ${ev.derivedFrom}）`;
+}
 function followupHead(ev) {
+  if (ev.derivedFrom) return derivedHead(ev);
   if (!ev.replyTo) return ev.inReplyTo ? `（${inReplyToHead(ev)}。答えは --reply-to ${ev.id} で、この指示を頭にした新しいスレッドになる。項目の本文は cos inbox show ${ev.inReplyTo}）` : '';
   if (WAIT_ITEM_KINDS.includes(ev.inReplyToKind) && ev.inReplyToStatus === 'open') return `（指示 ${ev.replyTo}${ev.replyToTitle ? `「${ev.replyToTitle}」` : ''} のスレッドの、${inReplyToHead(ev)}。答えは --reply-to ${ev.replyTo} で、元のスレッドにつながる）`;
   const target = ev.inReplyTo ? `・返事した相手は ${ev.inReplyToKind ? `${KIND_LABEL[ev.inReplyToKind] ?? ev.inReplyToKind} ` : ''}${ev.inReplyToTitle ? `「${ev.inReplyToTitle}」` : ''}（${ev.inReplyTo}）` : '';
   return `（指示 ${ev.replyTo}${ev.replyToTitle ? `「${ev.replyToTitle}」` : ''} の続き（スレッドへの返事）${target}。返事は --reply-to ${ev.replyTo} で、元のスレッドにつながる）`;
 }
 function followupQuote(ev) {
+  if (ev.derivedFrom && ev.derivedFromText) return `\n派生元の指示の本文:\n${String(ev.derivedFromText).split('\n').map((l) => `> ${l}`).join('\n')}`;
   if (!ev.replyTo || !ev.replyToText) return '';
   return `\n元の指示の本文:\n${String(ev.replyToText).split('\n').map((l) => `> ${l}`).join('\n')}`;
 }
@@ -4752,8 +4760,28 @@ function cmdInbox(argv) {
       console.log(`既読にしました: ${x.id}「${x.title}」（画面に「CoS が読んだ」と出ます。返事は cos ask / review / todo / tell --reply-to ${x.id}）`);
     });
   }
+  if (sub === 'link' || sub === 'unlink') {
+    // 指示の派生（derivedFrom）: 続きの指示や新しい指示が、別の指示の「ついで」だったときに、その指示から派生したものとしてつなぐ・外す。この CoS 宛ての指示だけ
+    const { pos, opt } = parseArgs(rest, []);
+    if (!pos[0] || pos.length > 1 || (sub === 'unlink' && opt['derived-from'])) throw new UsageError(sub === 'link' ? 'cos inbox link <指示の id> [--derived-from <元の指示の id>]（続きの指示なら --derived-from を省くと元のスレッドの頭）' : 'cos inbox unlink <指示の id>');
+    if (process.env.COS_WORKER_ID) die(`指示をつなげるのは CoS だけです（ここは作業セッション ${process.env.COS_WORKER_ID}）`);
+    if ([pos[0], opt['derived-from']].some((v) => String(v ?? '').startsWith('@'))) die('別の Mac の指示はつなげません・外せません（その Mac の CoS が cos inbox link / unlink を打つ）');
+    return inboxGuard(() => {
+      const me = chiefDirSoft() ?? '/';
+      if (sub === 'unlink') {
+        const before = getItem(dir, pos[0]);
+        const x = unlinkDerived(dir, pos[0], { chiefDir: me });
+        console.log(`派生のつながりを外しました: ${x.id}「${x.title}」（派生元だった ${before.derivedFrom}）${x.replyTo ? `。元のスレッド ${x.replyTo} の続きに戻しました` : ''}`);
+        return;
+      }
+      const before = getItem(dir, pos[0]);
+      const x = linkDerived(dir, pos[0], opt['derived-from'] ?? null, { chiefDir: me });
+      const src = getItem(dir, x.derivedFrom);
+      console.log(`つなぎました: ${x.id}「${x.title}」は ${src.id}「${src.title}」から派生した指示です${before.replyTo ? `（スレッド ${before.replyTo} の続きから外し、新しいスレッドの頭にしました。返事は --reply-to ${x.id}。戻すなら cos inbox unlink ${x.id}）` : ''}。画面に「CoS がつないだ」と出て、ユーザーが外せます`);
+    });
+  }
   const { pos, opt } = parseArgs(argv, ['all', 'mine', 'json']);
-  if (pos.length) throw new UsageError('cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | pending-hook | serve [--port N] [--ui-dir DIR] | service (install [--port N]|uninstall|status|plist [--port N])');
+  if (pos.length) throw new UsageError('cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | link <id> [--derived-from <id>] | unlink <id> | pending-hook | serve [--port N] [--ui-dir DIR] | service (install [--port N]|uninstall|status|plist [--port N])');
   const me = chiefDirSoft();
   const { items, skipped } = listItems(dir);
   let rows = sortInbox(items.filter((x) => opt.all || x.status === 'open'));
@@ -4768,7 +4796,7 @@ function cmdInbox(argv) {
     const mine = sameDir(x.chief?.dir, me) ? '★' : ' ';
     const old = isStaleItem(x) ? `・${STALE_ASK_DAYS}日以上` : '';
     const st = x.status === 'open' ? (x.kind === 'message' ? `  → CoS は未読${x.deliveredAt ? '（見張りは渡し済み）' : ''}` : '') : x.kind === 'message' ? `  → ${x.status === 'read' ? 'CoS が読んだ' : x.status}` : `  → ${{ answered: `返事 ${answerText(x)}${x.deliveredAt ? '' : '（CoS に未配達）'}`, read: '既読', withdrawn: `取り下げ${x.supersededBy ? `（${x.supersededBy} に置き換え）` : ''}` }[x.status] ?? x.status}`;
-    console.log(`${mine}[${KIND_LABEL[x.kind] ?? x.kind}] ${x.id}  ${x.kind === 'message' ? 'ユーザー → ' : ''}${x.chief?.name}${x.worker ? ` / ${x.worker}` : ''}・${ago(x.createdAt)}${old}  ${x.title}${st}`);
+    console.log(`${mine}[${KIND_LABEL[x.kind] ?? x.kind}] ${x.id}  ${x.kind === 'message' ? 'ユーザー → ' : ''}${x.chief?.name}${x.worker ? ` / ${x.worker}` : ''}・${ago(x.createdAt)}${old}  ${x.title}${x.derivedFrom ? `（${x.derivedFrom} から派生${x.derivedBy === 'chief' ? '・CoS がつないだ' : ''}）` : ''}${st}`);
   }
   if (rows.length === 0) console.log(opt.all ? '（項目はありません）' : '（未対応の項目はありません）');
   if (skipped.length) console.log(`読めないファイル ${skipped.length} 件: ${skipped.map((s) => `${s.file}（${s.reason}）`).join('・')}`);
@@ -6045,6 +6073,8 @@ async function selfTest() {
   }
   {
     const mev = messageEvent({ id: 'm1', title: '題', body: '題\n本文', createdAt: 'T' });
+    const dev = messageEvent({ id: 'd1', kind: 'message', title: 'ついで', body: 'ついで', createdAt: 'T', derivedFrom: 'm1', derivedBy: 'chief' }, [{ id: 'm1', kind: 'message', title: '元の件', body: '元の件\n詳しく' }]);
+    assert(messageLine(dev).includes('指示 m1「元の件」から派生') && messageLine(dev).includes('CoS がつないだ') && messageLine(dev).includes('--reply-to d1') && messageLine(dev).includes('> 詳しく') && messageStreamLines(dev).includes('から派生'), `inbox: 派生した指示の案内に派生元が出る ${messageLine(dev)}`);
     assert(watchStep({ events: [mev], retroNotify: false, timedOut: false }) === 'events' && alertFor(mev) === null, 'inbox: 指示が届いたら見張りが終わる・鳴らさない');
     assert(messageLine(mev).includes('cos inbox ack m1') && messageLine(mev).includes('--reply-to m1') && !mev.images && !messageLine(mev).includes('画像'), 'inbox: 指示の出来事の案内');
     const root = { id: 'r1', kind: 'message', title: '元の題', body: '元の題\n元の本文' };
@@ -6719,6 +6749,8 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos inbox [--all] [--mine] [--json]       受け箱の一覧（全 CoS。★＝この CoS の項目）
   cos inbox show <id> | read <id>           項目の JSON を出す／読むだけの項目を既読にする
   cos inbox ack <id> [--force]              ユーザーからの指示（cos watch の message）を読んだ印を付ける（この CoS 宛てだけ。画面に「CoS が読んだ」と出る）
+  cos inbox link <id> [--derived-from <id>] 指示を、別の指示から派生した件としてつなぐ（この CoS の指示だけ。続きの指示はスレッドから外して派生にし、--derived-from を省けば元のスレッドの頭から）。画面に「CoS がつないだ」と出て、ユーザーが外せる
+  cos inbox unlink <id>                     派生のつながりを外す（スレッドから外した続きの指示は元のスレッドに戻る）
   cos inbox pending-hook                    UserPromptSubmit のフック用: この CoS の、答えが付いて見張りが未配達の項目があれば知らせる文を出す（無ければ何も出さない）
   cos inbox serve [--port 7788] [--ui-dir DIR]   受け箱の画面を 127.0.0.1 に出す（1つだけ動かす。画面のファイルは --ui-dir で差し替えられる）
   cos inbox service install [--port 7788] | uninstall | status | plist
