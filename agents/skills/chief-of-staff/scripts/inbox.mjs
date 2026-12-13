@@ -1499,6 +1499,8 @@ function closedAt(x) {
 //   GET  /api/chiefs                      記録されている CoS と今の状況（作業セッション・見張り・振り返りの期限・未読の指示・課題リストとタスクリストのリンクとサマリ＝lists）
 //   GET  /api/chiefs/report?to=<dir>&worker=<ID>   作業セッションの報告書の中身（その CoS の台帳にある、片付いていない作業セッションの報告書だけ＝reportFile が決める）
 //   GET  /api/lists/file?to=<dir>&list=<kind>:<id>   課題リスト・タスクリストの local-md の中身（その CoS の cos.json にあるファイルだけ）
+//   GET  /api/lists/items?to=<dir>&list=<kind>:<id>[&fresh=1]   （serveInbox が受ける・非同期）そのリストの未完了の一覧とメタデータ（チップのポップオーバー。読むだけ）。
+//                                         issuelist.mjs の openListItems。fresh=1 で覚えを使わず取り直す
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
 //   GET  /api/items/:id/answer-images/:n  答えに添えた画像（同じく <受け箱>/files/ の中のものだけ）
 //   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine?, derivedFrom? }   derivedFrom＝派生元の指示の id（「派生させる」。replyTo とは一緒に使えない）   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
@@ -1914,7 +1916,7 @@ export function readAllowedHosts(dir) {
 // remotes: 別の Mac の受け箱（() => { remotes: [{ name, url }], error }。remote.mjs の readRemotes）。あれば、その項目・CoS・TODO を混ぜて返し、
 //   印（@<名前>:）の付いた項目・宛先への操作をその受け箱へ中継する（remote.mjs）。remoteOpts は remoteHub への差し替え（自己テスト）。
 // revealBin: 「Finder で開く」に使う open（既定は revealOpener＝macOS の /usr/bin/open。null なら画面に出さない）。runReveal・revealLog は自己テストの差し替え。
-export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, reportFile = null, approvalDeps = {}, sweepMs = 5000, remotes = null, remoteOpts = {}, revealBin = revealOpener(), runReveal = null, revealLog = (s) => console.log(s) }) {
+export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.0.0.1', chiefs = undefined, chiefStatus = null, listFile = null, listItems = null, reportFile = null, approvalDeps = {}, sweepMs = 5000, remotes = null, remoteOpts = {}, revealBin = revealOpener(), runReveal = null, revealLog = (s) => console.log(s) }) {
   const allowed = () => new Set([`127.0.0.1:${server.address().port}`, `localhost:${server.address().port}`, ...readAllowedHosts(dir)]);
   const send = (res, status, body, type, headers = {}) => {
     res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers });
@@ -1988,6 +1990,13 @@ export function serveInbox({ dir, port = INBOX_DEFAULT_PORT, uiDir, host = '127.
           const plan = planForward('GET', url.pathname, url.searchParams, null);
           if (plan?.error) return sendJson(res, plan.status, { error: plan.error });
           if (plan) return forwardOr500(res, hub.forward(plan));
+        }
+        if (url.pathname === '/api/lists/items') {
+          // 課題リスト・タスクリストの未完了の一覧（外の API を待つので非同期。listItems は (CoS 1件, "<kind>:<id>", { fresh }) → Promise<{ status, json }>）
+          const chief = listItems ? (chiefs ?? (() => listChiefs(chiefsDir())))().find((c) => sameDir(c.dir, url.searchParams.get('to'))) : null;
+          if (!chief) return sendJson(res, 404, { error: 'そのリストはありません' });
+          return listItems(chief, url.searchParams.get('list'), { fresh: url.searchParams.get('fresh') === '1' })
+            .then((r) => sendJson(res, r.status, r.json), (e) => sendJson(res, 500, { error: String(e?.message ?? e) }));
         }
         const r = handleApi(dir, 'GET', url.pathname, { query: url.searchParams, chiefs, chiefStatus, listFile, reportFile, reveal: Boolean(revealBin) });
         if (hub && r.status === 200 && r.json && ['/api/items', '/api/chiefs', '/api/todos'].includes(url.pathname) && hub.active()) {
@@ -2219,6 +2228,30 @@ export async function selfTestReveal(assert) {
         ];
         assert(JSON.stringify(st) === JSON.stringify([403, 403, 403, 415, 415, 404, 404, 404, 404, 405]) && ran.length === 0, `reveal serve: Origin なし・よそ・null は 403、JSON でなければ 415、links に無い・URL・無い項目は 404、GET は断る ${JSON.stringify(st)}`);
         ran.push('x'); // 次の周（open の無いサーバー）で増えないことを見る
+      } finally {
+        await new Promise((r) => server.close(r));
+      }
+    }
+    // 課題リスト・タスクリストの一覧（GET /api/lists/items は serveInbox が非同期で受ける）
+    {
+      const seen = [];
+      const C = { name: 'a', dir: '/nonexistent/chief-a' };
+      const listItems = async (c, key, o) => {
+        seen.push([c.dir, key, o.fresh]);
+        if (key === 'issue:boom') throw new Error('こわれた');
+        return { status: key === 'issue:none' ? 404 : 200, json: key === 'issue:none' ? { error: 'ない' } : { list: { id: key }, items: [{ title: 'x' }] } };
+      };
+      const server = serveInbox({ dir, port: 0, uiDir: dir, chiefs: () => [C], listItems, sweepMs: 3_600_000, revealBin: null });
+      await new Promise((r) => server.once('listening', r));
+      try {
+        const origin = `http://127.0.0.1:${server.address().port}`;
+        const get = async (q) => { const r = await fetch(`${origin}/api/lists/items?${q}`); return [r.status, await r.json()]; };
+        const [s1, j1] = await get(`to=${encodeURIComponent(`${C.dir}/`)}&list=issue%3Agh`);
+        assert(s1 === 200 && j1.items[0].title === 'x' && JSON.stringify(seen[0]) === JSON.stringify([C.dir, 'issue:gh', false]), `lists/items serve: その CoS のリストを渡して返す ${JSON.stringify([s1, j1, seen])}`);
+        await get(`to=${encodeURIComponent(C.dir)}&list=task%3Atodo&fresh=1`);
+        assert(seen[1][2] === true, 'lists/items serve: fresh=1 で取り直す');
+        const st = [(await get('to=%2Fother&list=issue%3Agh'))[0], (await get(`to=${encodeURIComponent(C.dir)}&list=issue%3Anone`))[0], (await get(`to=${encodeURIComponent(C.dir)}&list=issue%3Aboom`))[0]];
+        assert(JSON.stringify(st) === '[404,404,500]' && seen.length === 4, `lists/items serve: 知らない CoS は 404（listItems を呼ばない）・無いリストは 404・失敗は 500 ${JSON.stringify(st)}`);
       } finally {
         await new Promise((r) => server.close(r));
       }

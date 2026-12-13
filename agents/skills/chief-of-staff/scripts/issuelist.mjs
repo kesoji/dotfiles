@@ -509,16 +509,66 @@ export function notionPropText(p) {
     case 'checkbox': return p.checkbox ? 'true' : 'false';
     case 'url': return p.url ?? '';
     case 'email': return p.email ?? '';
+    case 'phone_number': return p.phone_number ?? '';
     case 'people': return (p.people ?? []).map((x) => x.name ?? x.id).join(',');
     case 'relation': return (p.relation ?? []).map((x) => x.id.replaceAll('-', '').slice(0, 8)).join(',');
-    case 'formula': return String(p.formula?.[p.formula?.type] ?? '');
+    case 'formula': {
+      const v = p.formula?.[p.formula?.type];
+      return v == null ? '' : p.formula.type === 'date' ? notionPropText({ type: 'date', date: v }) : String(v);
+    }
+    case 'rollup': {
+      const r = p.rollup;
+      if (!r) return '';
+      if (r.type === 'array') return (r.array ?? []).map(notionPropText).filter(Boolean).join(',');
+      return r.type === 'date' ? notionPropText({ type: 'date', date: r.date }) : r[r.type] == null ? '' : String(r[r.type]);
+    }
     case 'unique_id': return p.unique_id ? `${p.unique_id.prefix ? `${p.unique_id.prefix}-` : ''}${p.unique_id.number}` : '';
     case 'created_time': return p.created_time ?? '';
     case 'last_edited_time': return p.last_edited_time ?? '';
+    case 'created_by': return p.created_by?.name ?? '';
+    case 'last_edited_by': return p.last_edited_by?.name ?? '';
     default: return '';
   }
 }
 
+// Notion のプロパティを型どおりの値に（list --json・画面の一覧）。空は null（multi_select・people・relation は空の配列）。
+//   title・rich_text・select・status・url・email → 文字・multi_select → 文字の配列・date → { start, end }・number → 数・checkbox → 真偽・
+//   people → [{ id, name }]（メールは持たない）・relation → [ページの ID]・formula・rollup → 中の型の値（読めなければ文字）
+export function notionPropRead(p) {
+  if (!p) return null;
+  const s = (x) => (x == null || x === '' ? null : x);
+  switch (p.type) {
+    case 'title': case 'rich_text': return s(notionPropText(p));
+    case 'select': return p.select?.name ?? null;
+    case 'status': return p.status?.name ?? null;
+    case 'multi_select': return (p.multi_select ?? []).map((x) => x.name);
+    case 'date': return p.date ? { start: p.date.start, end: p.date.end ?? null } : null;
+    case 'number': return p.number ?? null;
+    case 'checkbox': return Boolean(p.checkbox);
+    case 'url': return s(p.url);
+    case 'email': return s(p.email);
+    case 'phone_number': return s(p.phone_number);
+    case 'people': return (p.people ?? []).map((x) => ({ id: x.id, name: x.name ?? null }));
+    case 'relation': return (p.relation ?? []).map((x) => x.id);
+    case 'formula': {
+      const t = p.formula?.type;
+      const v = p.formula?.[t];
+      return v == null ? null : t === 'date' ? { start: v.start, end: v.end ?? null } : v;
+    }
+    case 'created_time': case 'last_edited_time': return s(p[p.type]);
+    case 'created_by': case 'last_edited_by': return p[p.type] ? { id: p[p.type].id, name: p[p.type].name ?? null } : null;
+    default: return s(notionPropText(p));
+  }
+}
+
+const OTHER_MAX = 30; // fields に無いプロパティを持つ数の上限（画面では折りたたむ）
+const OTHER_TEXT_MAX = 120;
+
+// Notion のページを1件に（list・show・画面の一覧）。
+//   fields: { fields の name: 1行の文字 }（今までどおり・CLI の表示）
+//   props: [{ name, property, type, value（型どおり）, text, role? }]（fields に書いた項目。role は state・due・filter）
+//   other: [{ name, type, text }]（fields に無いプロパティで、値のあるもの）
+//   state: 状態（closed の項目か、fields の最初の status の値）・due: 期日（fields の最初の date の start）・updatedAt: 最後に変えた時刻
 function notionItem(list, page) {
   const props = page.properties ?? {};
   const titleEntry = Object.entries(props).find(([, v]) => v.type === 'title');
@@ -526,7 +576,27 @@ function notionItem(list, page) {
   for (const f of list.fields) if (f.type !== 'title') fields[f.name] = notionPropText(props[f.property]);
   let closed = false;
   if (list.closed) closed = list.closed.values.map(String).includes(fields[list.closed.field]);
-  return { ref: page.id, url: page.url, title: titleEntry ? notionPropText(titleEntry[1]) : '', fields, closed, raw: props };
+  const stateF = list.closed ? list.fields.find((f) => f.name === list.closed.field && f.type !== 'checkbox') : list.fields.find((f) => f.type === 'status');
+  const dueF = list.fields.find((f) => f.type === 'date');
+  const known = new Set(list.fields.map((f) => f.property));
+  const meta = list.fields.filter((f) => f.type !== 'title').map((f) => {
+    const p = props[f.property];
+    const role = f === stateF ? 'state' : f === dueF ? 'due' : list.filter?.[f.name] != null ? 'filter' : undefined;
+    return { name: f.name, property: f.property, type: p?.type ?? notionType(f.type), value: notionPropRead(p), text: notionPropText(p), ...(role ? { role } : {}) };
+  });
+  const other = [];
+  for (const [k, v] of Object.entries(props)) {
+    if (known.has(k) || v.type === 'title' || other.length >= OTHER_MAX) continue;
+    const text = notionPropText(v);
+    if (text === '' || (v.type === 'checkbox' && !v.checkbox)) continue;
+    other.push({ name: k, type: v.type, text: text.length > OTHER_TEXT_MAX ? `${text.slice(0, OTHER_TEXT_MAX)}…` : text });
+  }
+  const st = stateF ? fields[stateF.name] : notionPropText(Object.values(props).find((v) => v.type === 'status'));
+  const due = dueF ? notionPropRead(props[dueF.property])?.start ?? null : null;
+  return {
+    ref: page.id, url: page.url, title: titleEntry ? notionPropText(titleEntry[1]) : '', closed, state: st || null, due, updatedAt: page.last_edited_time ?? null,
+    fields, props: meta, other, raw: props,
+  };
 }
 
 // DB の実物と fields のずれ（純関数）。schema は data_sources の properties（{ 名前: { type, select: { options } … } }）。
@@ -605,35 +675,98 @@ function todoGuard(fn) {
 
 // ───────── リストの操作（type ごと） ─────────
 
-// 項目の一覧。返すもの: [{ ref, url?, title, fields, closed }]
-export async function listItems(list, { open = false, limit = 50 } = {}, io = defaultIo()) {
-  if (list.type === 'local-md') {
-    const today = todayOf(io);
-    return todoGuard(() => sortTodos(readTodoFile(list.file, today), today))
-      .filter((t) => !open || !t.done)
-      .slice(0, limit)
-      .map((t) => ({ ref: t.id, title: t.title, fields: { due: t.readable ? t.dueText : '', state: t.done ? 'done' : dueState(t, today), note: t.note }, closed: t.done }));
-  }
-  if (list.type === 'github') {
-    const args = ['issue', 'list', '-R', list.repo, '--state', open ? 'open' : 'all', '--limit', String(limit), '--json', 'number,title,state,url,labels,assignees'];
-    for (const l of list.labels) args.push('--label', l);
-    return JSON.parse(gh(io, args, list.id)).map((x) => ({
-      ref: String(x.number), url: x.url, title: x.title, closed: x.state !== 'OPEN',
-      fields: { state: x.state, labels: x.labels.map((l) => l.name).join(','), assignees: x.assignees.map((a) => a.login).join(',') },
-    }));
-  }
-  const ds = await dataSourceOf(list, io);
-  const out = [];
-  let cursor;
-  do {
-    const j = await notionApi(list, io, 'POST', `data_sources/${ds}/query`, {
-      page_size: Math.min(100, limit - out.length), filter: notionQueryFilter(list, { open }), start_cursor: cursor,
-      sorts: [{ timestamp: 'created_time', direction: 'descending' }],
-    });
-    for (const p of j.results ?? []) out.push(notionItem(list, p));
-    cursor = j.has_more ? j.next_cursor : null;
-  } while (cursor && out.length < limit);
-  return out;
+// 1件の形（list --json・画面の一覧の行。共通部分は ITEM_SOURCES の上。type ごとに足すもの）:
+//   github: number・state（open／closed）・labels [{ name, color }]・assignees [login]・milestone・updatedAt・createdAt
+//   notion: state（closed の項目か status の値）・due（最初の date の start）・updatedAt・props・other（notionItem）
+//   local-md: state（done か todofile の dueState: overdue today startable future noted anytime unreadable）・due（書いてある期日の文字）・
+//     dueDate（読めた期日 YYYY-MM-DD）・note（補足）
+function githubItem(x) {
+  return {
+    ref: String(x.number), number: x.number, url: x.url, title: x.title, closed: x.state !== 'OPEN', state: String(x.state ?? '').toLowerCase() || null, due: null,
+    labels: (x.labels ?? []).map((l) => ({ name: l.name, color: l.color ?? null })), assignees: (x.assignees ?? []).map((a) => a.login),
+    milestone: x.milestone?.title ?? null, updatedAt: x.updatedAt ?? null, createdAt: x.createdAt ?? null,
+    fields: { state: x.state, labels: (x.labels ?? []).map((l) => l.name).join(','), assignees: (x.assignees ?? []).map((a) => a.login).join(',') },
+  };
+}
+
+function localItem(t, today) {
+  const state = t.done ? 'done' : dueState(t, today);
+  return {
+    ref: t.id, title: t.title, closed: t.done, state, due: t.readable ? t.dueText : null, dueDate: t.due ?? null, note: t.note || null,
+    fields: { due: t.readable ? t.dueText : '', state, note: t.note },
+  };
+}
+
+// 並び（notion・github）: 期日のあるものを先に期日の近い順（過ぎたものが先頭）、次に更新の新しい順。local-md は todofile の sortTodos。
+export function sortListItems(items) {
+  return [...items].sort((a, b) => {
+    const da = a.due ? String(a.due).slice(0, 10) : null;
+    const db = b.due ? String(b.due).slice(0, 10) : null;
+    if (da !== db) return da == null ? 1 : db == null ? -1 : da.localeCompare(db);
+    return String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? ''));
+  });
+}
+
+async function ghAsync(io, args, what) {
+  const r = io.runAsync ? await io.runAsync('gh', args) : io.run('gh', args);
+  if (r.status !== 0) throw new ListError(`${what}: gh ${args.slice(0, 2).join(' ')} が失敗しました: ${String(r.stderr || r.stdout).trim().split('\n')[0].slice(0, 300)}`);
+  return r.stdout;
+}
+
+// 種類ごとの一覧の取り出し方（list・--json・画面の一覧が使う）。新しい種類は、ここに1つ足す:
+//   page(list, { open, limit }, io) → Promise<{ items: [1件の形], more（limit より多いか）, total?（未完了の件数が分かるなら）}>
+//   1件の形の共通部分（画面の行が使う）: ref・url?・title・closed・state（状態の1語か null）・due（期日・無ければ null）・
+//   updatedAt?・fields（{ 名前: 1行の文字 }。CLI の表示）。種類だけのもの（labels・assignees・milestone・number・props・other・note など）は
+//   足してよい。画面（inbox-ui/lists.js の lpRow）は、あるものだけを出す。
+//   並びは種類の側で決める（期日の近い順→更新の新しい順なら sortListItems）。open: true なら未完了だけ。
+const ITEM_SOURCES = {
+  'local-md': {
+    async page(list, { open, limit }, io) {
+      const today = todayOf(io);
+      const all = todoGuard(() => sortTodos(readTodoFile(list.file, today), today)).filter((t) => !open || !t.done);
+      return { items: all.slice(0, limit).map((t) => localItem(t, today)), more: all.length > limit, total: all.length };
+    },
+  },
+  github: {
+    async page(list, { open, limit }, io) {
+      // 更新の新しい順で limit + 1 件（多いかどうかを知るため）
+      const args = ['issue', 'list', '-R', list.repo, '--state', open ? 'open' : 'all', '--limit', String(limit + 1), '--search', 'sort:updated-desc',
+        '--json', 'number,title,state,url,labels,assignees,milestone,updatedAt,createdAt'];
+      for (const l of list.labels) args.push('--label', l);
+      const got = JSON.parse(await ghAsync(io, args, list.id)).map(githubItem);
+      return { items: sortListItems(got.slice(0, limit)), more: got.length > limit };
+    },
+  },
+  notion: {
+    async page(list, { open, limit }, io) {
+      const ds = await dataSourceOf(list, io);
+      // 期日（fields の最初の date）の近い順、次に更新の新しい順。期日の空の行は Notion が後ろに並べる
+      const dueF = list.fields.find((f) => f.type === 'date');
+      const sorts = [...(dueF ? [{ property: dueF.property, direction: 'ascending' }] : []), { timestamp: 'last_edited_time', direction: 'descending' }];
+      const out = [];
+      let cursor;
+      do {
+        const j = await notionApi(list, io, 'POST', `data_sources/${ds}/query`, {
+          page_size: Math.min(100, limit + 1 - out.length), filter: notionQueryFilter(list, { open }), start_cursor: cursor, sorts,
+        });
+        for (const p of j.results ?? []) out.push(notionItem(list, p));
+        cursor = j.has_more ? j.next_cursor : null;
+      } while (cursor && out.length <= limit);
+      return { items: out.slice(0, limit), more: out.length > limit || Boolean(cursor) };
+    },
+  },
+};
+
+// 項目の一覧と、limit より多いか（more）。返すもの: { items: [1件の形], more, total? }。
+export async function listItemsPage(list, { open = false, limit = 50 } = {}, io = defaultIo()) {
+  const src = ITEM_SOURCES[list.type];
+  if (!src) throw new ListError(`${list.id}: 種類 ${list.type} は一覧を出せません`);
+  return src.page(list, { open, limit }, io);
+}
+
+// 項目の一覧（cos issue list）。返すもの: [1件の形]
+export async function listItems(list, opts = {}, io = defaultIo()) {
+  return (await listItemsPage(list, opts, io)).items;
 }
 
 export async function showItem(list, ref, io = defaultIo()) {
@@ -642,11 +775,12 @@ export async function showItem(list, ref, io = defaultIo()) {
   if (list.type === 'local-md') {
     const today = todayOf(io);
     const t = todoGuard(() => findTodo(readTodoFile(list.file, today), r.ref));
-    return { ref: t.id, title: t.title, closed: t.done, fields: { due: t.readable ? t.dueText : '', state: t.done ? 'done' : dueState(t, today), note: t.note, line: t.raw } };
+    const it = localItem(t, today);
+    return { ...it, fields: { ...it.fields, line: t.raw } };
   }
   if (list.type === 'github') {
-    const x = JSON.parse(gh(io, ['issue', 'view', r.ref, '-R', list.repo, '--json', 'number,title,state,url,body,labels,assignees'], list.id));
-    return { ref: String(x.number), url: x.url, title: x.title, closed: x.state !== 'OPEN', body: x.body, fields: { state: x.state, labels: x.labels.map((l) => l.name).join(','), assignees: x.assignees.map((a) => a.login).join(',') } };
+    const x = JSON.parse(gh(io, ['issue', 'view', r.ref, '-R', list.repo, '--json', 'number,title,state,url,body,labels,assignees,milestone,updatedAt,createdAt'], list.id));
+    return { ...githubItem(x), body: x.body };
   }
   const page = await notionApi(list, io, 'GET', `pages/${r.ref}`);
   const it = notionItem(list, page);
@@ -756,7 +890,7 @@ export async function checkList(list, io = defaultIo()) {
 }
 
 // ───────── 受け箱の画面に出すリンクとサマリ ─────────
-// 画面は CoS ごとのリストを「リンクとサマリ」として出す（項目の1件ずつは出さない）。
+// 画面は CoS ごとのリストをチップ（リンクとサマリ）として出し、押すと未完了の一覧（openListItems）を出す。
 // 件数は外の API を画面のたびに叩かないよう、サーバーの中でリストごとに COUNT_TTL_MS だけ覚え、古くなったら裏で数え直す
 // （数え直しのあいだは前の数を出す・失敗したら数を出さずにリンクだけ）。トークン・tokenCommand は出さない。
 
@@ -795,13 +929,20 @@ async function countOpen(list, io) {
   return { n, more: Boolean(cursor), open: Boolean(list.closed) };
 }
 
-// 件数の覚え（キーはリストの中身ごと＝設定を変えたら数え直す）。
+// 覚えのキー（リストの中身ごと＝設定を変えたら取り直す）
+const listCacheKey = (list) => JSON.stringify([list.kind, list.id, list.type, list.file, list.database, list.dataSource, list.repo, list.labels, list.filter, list.closed, list.fields.map((f) => [f.name, f.type, f.property]), list.tokenCommand, list.tokenEnv]);
+
+// 件数の覚え。
 export function makeCountCache({ ttlMs = COUNT_TTL_MS } = {}) {
   const m = new Map();
   return {
+    // 数え終わった値があれば返す（数え直しは始めない。一覧の「ほか n 件」用）
+    peek(list) {
+      return m.get(listCacheKey(list))?.value ?? null;
+    },
     // いま出せる数（無ければ null）を返し、古ければ裏で数え直しを始める。onDone は数え直しが終わったとき（試験用）。
     get(list, io, nowMs = Date.now(), onDone = null) {
-      const key = JSON.stringify([list.kind, list.id, list.type, list.file, list.database, list.dataSource, list.repo, list.labels, list.filter, list.closed, list.tokenCommand, list.tokenEnv]);
+      const key = listCacheKey(list);
       let e = m.get(key);
       if (!e) m.set(key, (e = { at: 0, value: null, error: null, pending: null }));
       if (!e.pending && nowMs - e.at >= ttlMs) {
@@ -823,22 +964,29 @@ const TYPE_MARK = { notion: 'Notion', github: 'GitHub', 'local-md': 'Markdown' }
 
 // その CoS の課題リスト・タスクリストを、画面に出す形で（GET /api/chiefs の lists）。
 // 設定が無ければ空・読めなければ { error }。local-md はファイルの名前だけ（中身は /api/lists/file）。
-export function publicLists(chiefDir, { home, io = defaultIo(), cache = null, nowMs = Date.now(), read = (f) => readFileSync(f, 'utf8') } = {}) {
+function chiefLists(chiefDir, { home, read = (f) => readFileSync(f, 'utf8') } = {}) {
   let cfg;
   try {
     cfg = JSON.parse(read(join(chiefDir, '.claude', 'cos.json')));
   } catch {
     return { lists: [] };
   }
-  let lists;
   try {
-    lists = [
-      ...parseItemLists(cfg.issueLists, 'issue', { base: chiefDir, home }),
-      ...parseItemLists(cfg.taskLists, 'task', { base: chiefDir, home, todoFiles: cfg.todoFiles }),
-    ];
+    return {
+      lists: [
+        ...parseItemLists(cfg.issueLists, 'issue', { base: chiefDir, home }),
+        ...parseItemLists(cfg.taskLists, 'task', { base: chiefDir, home, todoFiles: cfg.todoFiles }),
+      ],
+    };
   } catch (e) {
     return { lists: [], error: `cos.json の ${e.message}` };
   }
+}
+
+export function publicLists(chiefDir, { home, io = defaultIo(), cache = null, nowMs = Date.now(), read = (f) => readFileSync(f, 'utf8') } = {}) {
+  const got = chiefLists(chiefDir, { home, read });
+  if (got.error) return { lists: [], error: got.error };
+  const { lists } = got;
   return {
     lists: lists.map((l) => {
       const out = {
@@ -856,6 +1004,66 @@ export function publicLists(chiefDir, { home, io = defaultIo(), cache = null, no
       return out;
     }),
   };
+}
+
+// ───────── 受け箱の画面の一覧（チップを押すと出るポップオーバー・GET /api/lists/items） ─────────
+// 開いたときに取る（件数のように裏で回し続けない）。同じリストを ITEMS_TTL_MS のあいだは覚えたものを返し、取っている途中なら同じ取得を待つ。
+// 取るのは未完了の上から ITEMS_LIMIT 件だけ（notion は1回の問い合わせ・github は1回の gh）。重い DB・count: false のリストも、
+// 押したときに同じ1回だけ取る（件数を数えないので「ほか n 件」の n は出さず「ほかにもあります」）。
+// 読むだけ（書き換えない）。トークン・tokenCommand・手元のパスは出さない。
+export const ITEMS_LIMIT = 50;
+const ITEMS_TTL_MS = 60_000;
+
+export function makeItemsCache({ ttlMs = ITEMS_TTL_MS } = {}) {
+  const m = new Map();
+  return {
+    // fetch は () => Promise<値>。失敗は覚えない（次に開いたときに取り直す）
+    get(list, fetch, nowMs = Date.now(), { fresh = false } = {}) {
+      const key = listCacheKey(list);
+      const e = m.get(key);
+      if (e?.pending) return e.pending;
+      if (e && !fresh && nowMs - e.at < ttlMs) return Promise.resolve(e.value);
+      const pending = fetch().then((v) => {
+        m.set(key, { at: Date.now(), value: v, pending: null });
+        return v;
+      }, (err) => {
+        m.delete(key);
+        throw err;
+      });
+      m.set(key, { ...(e ?? {}), pending });
+      return pending;
+    },
+  };
+}
+
+// 1件を画面に出す形に（raw を外す）
+const publicItem = ({ raw, ...x }) => x;
+
+// その CoS のリスト1つの未完了の一覧。listKey は "<kind>:<id>"。返すもの: { status, json }。
+//   json: { list: { kind, id, type, typeLabel, url, open }, items, shown, total?, more, at, error? }
+//   open: 未完了だけに絞れたか（notion は closed があるときだけ）・total: 未完了の件数が分かれば（local-md は数える・ほかは件数の覚え）
+export async function openListItems(chiefDir, listKey, { home, io = defaultIo(), cache = null, counts = null, read = (f) => readFileSync(f, 'utf8'), limit = ITEMS_LIMIT, fresh = false } = {}) {
+  const got = chiefLists(chiefDir, { home, read });
+  if (got.error) return { status: 400, json: { error: got.error } };
+  const [kind, ...rest] = String(listKey ?? '').split(':');
+  const id = rest.join(':');
+  const l = got.lists.find((x) => x.kind === kind && x.id === id);
+  if (!l) return { status: 404, json: { error: `その CoS に「${listKey}」のリストはありません` } };
+  const open = l.type !== 'notion' || Boolean(l.closed);
+  const head = { kind: l.kind, id: l.id, type: l.type, typeLabel: TYPE_MARK[l.type], description: l.description, url: listLink(l), open };
+  const fetchIt = async () => ({ ...(await listItemsPage(l, { open: true, limit }, io)), at: new Date().toISOString() });
+  // 件数の覚えは取る前に引く（notion は取ると l.dataSource が埋まり、覚えのキーが変わる）
+  const counted = l.count ? counts?.peek(l) ?? null : null;
+  try {
+    const page = await (cache ? cache.get(l, fetchIt, Date.now(), { fresh }) : fetchIt());
+    let total = page.total ?? null;
+    const c = total == null ? counted : null;
+    if (c && !c.more && open && c.n >= page.items.length) total = c.n;
+    return { status: 200, json: { list: head, items: page.items.map(publicItem), shown: page.items.length, total, more: page.more || (total != null && total > page.items.length), at: page.at } };
+  } catch (e) {
+    const msg = e instanceof ListError || e instanceof SyntaxError || e instanceof TodoError ? e.message : `取れません: ${e.message}`;
+    return { status: 200, json: { list: head, items: [], shown: 0, more: false, error: msg } };
+  }
 }
 
 // 画面の「開く」で中身を出してよい local-md のファイル（その CoS の設定にあるものだけ）。listKey は "<kind>:<id>"。
@@ -995,6 +1203,17 @@ export async function selfTestIssueLists(assert) {
 
   // Notion（通信を差し替える）
   const calls = [];
+  // 応答の見本（架空の値）。fields にある列（状態・期日・種別・チーム・点）と、無い列（メモ・担当・番号）
+  const notionPage = {
+    id: 'p1', url: 'https://notion.so/p1', last_edited_time: '2026-12-10T03:00:00.000Z',
+    properties: {
+      課題名: { type: 'title', title: [{ plain_text: '一つ目' }] }, ステータス: { type: 'status', status: { name: '対応中' } },
+      期限: { type: 'date', date: { start: '2026-12-20', end: null } }, 種別: { type: 'multi_select', multi_select: [{ name: 'IT' }, { name: 'セキュリティ' }] },
+      チーム: { type: 'relation', relation: [{ id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' }] }, 点: { type: 'number', number: 3 },
+      メモ: { type: 'rich_text', rich_text: [{ plain_text: '補足の文' }] }, 担当: { type: 'people', people: [{ id: 'u1', name: '架空 太郎', person: { email: 'x@example.com' } }] },
+      番号: { type: 'unique_id', unique_id: { prefix: 'T', number: 12 } }, 空の列: { type: 'rich_text', rich_text: [] }, 済: { type: 'checkbox', checkbox: false },
+    },
+  };
   const schema = {
     課題名: { type: 'title' }, ステータス: { type: 'status', status: { options: [{ name: 'Inbox' }, { name: '対応中' }, { name: '完了' }] } },
     チーム: { type: 'relation' }, 種別: { type: 'multi_select', multi_select: { options: [{ name: 'セキュリティ' }, { name: 'IT' }] } }, 期限: { type: 'date' }, 点: { type: 'number' },
@@ -1006,7 +1225,7 @@ export async function selfTestIssueLists(assert) {
       const ok = (j) => ({ ok: true, status: 200, json: async () => j });
       if (url.endsWith('/databases/01234567-89ab-cdef-0123-456789abcdef')) return ok({ data_sources: [{ id: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee' }] });
       if (url.endsWith('/data_sources/eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee')) return ok({ properties: schema, title: [{ plain_text: '課題一覧' }] });
-      if (url.endsWith('/query')) return ok({ results: [{ id: 'p1', url: 'https://notion.so/p1', properties: { 課題名: { type: 'title', title: [{ plain_text: '一つ目' }] }, ステータス: { type: 'status', status: { name: '対応中' } } } }], has_more: false });
+      if (url.endsWith('/query')) return ok({ results: [notionPage], has_more: false });
       if (url.endsWith('/pages')) return ok({ id: 'new', url: 'https://www.notion.so/new' });
       return { ok: false, status: 404, json: async () => ({ code: 'object_not_found', message: 'nope' }) };
     },
@@ -1034,6 +1253,21 @@ export async function selfTestIssueLists(assert) {
   assert(q.and.length === 2 && q.and[0].property === 'チーム' && q.and[0].relation.contains && q.and[1].status.does_not_equal === '完了', `notion: 絞り込み ${JSON.stringify(q)}`);
   const items = await listItems(corp, { open: true }, io);
   assert(items.length === 1 && items[0].title === '一つ目' && items[0].fields.status === '対応中', 'notion: list');
+  // 一覧のメタデータ（型どおりの値・役割・fields に無い列）
+  const ni = items[0];
+  const pv = Object.fromEntries(ni.props.map((x) => [x.name, x]));
+  assert(ni.state === '対応中' && ni.due === '2026-12-20' && ni.updatedAt === '2026-12-10T03:00:00.000Z' && ni.url === 'https://notion.so/p1', `notion: 状態・期日・更新日時 ${JSON.stringify(ni)}`);
+  assert(pv.status.role === 'state' && pv.due.role === 'due' && pv.team.role === 'filter' && pv.kind.role === undefined
+    && JSON.stringify(pv.kind.value) === '["IT","セキュリティ"]' && pv.kind.text === 'IT,セキュリティ' && pv.pt.value === 3 && pv.due.value.start === '2026-12-20'
+    && pv.team.value[0] === 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' && pv.status.property === 'ステータス', `notion: fields の値は型どおり ${JSON.stringify(ni.props)}`);
+  const ov = Object.fromEntries(ni.other.map((x) => [x.name, x.text]));
+  assert(ov.メモ === '補足の文' && ov.担当 === '架空 太郎' && ov.番号 === 'T-12' && !('空の列' in ov) && !('済' in ov) && !('課題名' in ov) && !JSON.stringify(ni.other).includes('example.com'), `notion: fields に無い列は名前と短い文字（空・メールは出さない） ${JSON.stringify(ni.other)}`);
+  assert(JSON.stringify(notionPropRead(notionPage.properties.担当)) === '[{"id":"u1","name":"架空 太郎"}]' && notionPropRead(notionPage.properties.済) === false && notionPropRead(notionPage.properties.空の列) === null
+    && notionPropRead({ type: 'formula', formula: { type: 'number', number: 5 } }) === 5 && notionPropRead({ type: 'select', select: null }) === null, 'notion: notionPropRead');
+  const qBody = JSON.parse(calls.filter((c) => c.url.endsWith('/query')).at(-1).init.body);
+  assert(JSON.stringify(qBody.sorts) === JSON.stringify([{ property: '期限', direction: 'ascending' }, { timestamp: 'last_edited_time', direction: 'descending' }]) && qBody.page_size === 51, `notion: 期日の近い順→更新の新しい順で limit + 1 件 ${JSON.stringify(qBody)}`);
+  const srt = sortListItems([{ title: 'a', due: null, updatedAt: '2026-12-11' }, { title: 'b', due: '2026-12-30', updatedAt: '2026-12-01' }, { title: 'c', due: '2026-12-02T10:00', updatedAt: '2026-12-01' }, { title: 'd', due: null, updatedAt: '2026-12-12' }]);
+  assert(srt.map((x) => x.title).join('') === 'cbda', 'list: 期日のあるものを近い順に、次に更新の新しい順');
   const fail = await checkList({ ...corp, dataSource: null, database: '99999999-9999-9999-9999-999999999999' }, io);
   assert(fail.errors.length === 1 && /404/.test(fail.errors[0]) && !fail.errors[0].includes('TOKENVALUE'), `notion: 届かなければずれとして出す ${fail.errors}`);
   const badTok = await checkList({ ...corp, tokenEnv: null, tokenCommand: 'op read x' }, { ...io, sh: () => ({ status: 1, stdout: 'secret_LEAK', stderr: '[ERROR] not signed in' }) });
@@ -1053,6 +1287,19 @@ export async function selfTestIssueLists(assert) {
   const gmade = await addItem(ghl, { title: 'T', body: 'B', pairs: [['app', 'app-a'], ['who', 'someone'], ['env', 'prod']] }, {}, ghIo);
   const ca = ghCalls.at(-1);
   assert(gmade.ref === 'https://github.com/Own/Repo/issues/9' && ca.join(' ').includes('--label triage --label app-a --assignee someone') && ca[ca.indexOf('--body') + 1] === 'B\n\n- env: prod', `github: add ${ca.join(' ')}`);
+  // gh issue list の応答の見本（架空の値）
+  const ghIssues = [
+    { number: 3, title: '古い', state: 'OPEN', url: 'https://github.com/Own/Repo/issues/3', labels: [{ name: 'triage', color: 'ededed' }], assignees: [], milestone: null, updatedAt: '2026-12-01T00:00:00Z', createdAt: '2026-11-01T00:00:00Z' },
+    { number: 8, title: '新しい', state: 'OPEN', url: 'https://github.com/Own/Repo/issues/8', labels: [{ name: 'triage', color: 'ededed' }, { name: 'bug', color: 'd73a4a' }], assignees: [{ login: 'someone' }], milestone: { title: 'v1' }, updatedAt: '2026-12-11T00:00:00Z', createdAt: '2026-12-10T00:00:00Z' },
+    { number: 9, title: '三つ目', state: 'OPEN', url: 'https://github.com/Own/Repo/issues/9', labels: [], assignees: [], milestone: null, updatedAt: '2026-12-05T00:00:00Z', createdAt: '2026-12-05T00:00:00Z' },
+  ];
+  const ghListIo = { run: (cmd, args) => { ghCalls.push(args); return { status: 0, stdout: JSON.stringify(ghIssues), stderr: '' }; } };
+  const gp = await listItemsPage(ghl, { open: true, limit: 2 }, ghListIo);
+  const ga = ghCalls.at(-1).join(' ');
+  assert(gp.more === true && gp.items.length === 2 && gp.items[0].number === 8 && gp.items[0].state === 'open' && gp.items[0].labels[1].name === 'bug' && gp.items[0].labels[1].color === 'd73a4a'
+    && gp.items[0].assignees[0] === 'someone' && gp.items[0].milestone === 'v1' && gp.items[0].updatedAt === '2026-12-11T00:00:00Z' && gp.items[0].url.endsWith('/8') && gp.items[0].fields.labels === 'triage,bug',
+  `github: 一覧のメタデータ（ラベル・担当・状態・更新日時・番号と URL）・limit より多ければ more ${JSON.stringify(gp)}`);
+  assert(ga.includes('--state open --limit 3 --search sort:updated-desc') && ga.includes('updatedAt') && ga.includes('--label triage'), `github: 更新の新しい順で limit + 1 件 ${ga}`);
   const gck = await checkList(ghl, ghIo);
   assert(gck.errors.length === 1 && /選択肢がラベルにありません: 「app-a」/.test(gck.errors[0]), `github: check がラベルの欠けを出す ${gck.errors}`);
 
@@ -1081,6 +1328,7 @@ export async function selfTestIssueLists(assert) {
     assert(/^[0-9a-f]{8}$/.test(lm.ref) && readFileSync(file, 'utf8').includes('- [ ] **12/20: 新しい**（メモ・area: 家）'), `local-md: add ${readFileSync(file, 'utf8')}`);
     const ll = await listItems(loc, { open: true }, lio);
     assert(ll.length === 2 && ll[0].ref === lm.ref, 'local-md: list');
+    assert(ll[0].due === '12/20' && ll[0].dueDate === '2026-12-20' && ll[0].state === 'future' && ll[0].note === '（メモ・area: 家）' && ll[1].due === 'いつでも' && ll[1].state === 'anytime' && ll[1].note === null, `local-md: 期日・補足 ${JSON.stringify(ll)}`);
     assert(spawnGate([loc], { issue: `mine:${lm.ref}` }, { exists: (l, r) => localRefMissing(l, r, '2026-12-12') }).link.issue.ref === lm.ref, 'gate: local-md の行があれば通す');
     assert(/その行はありません/.test(spawnGate([loc], { issue: 'mine:ffffffff' }, { exists: (l, r) => localRefMissing(l, r, '2026-12-12') }).error), 'gate: local-md の行が無ければ止める');
     const lck = await checkList(loc, lio);
@@ -1130,6 +1378,29 @@ export async function selfTestIssueLists(assert) {
     assert(g3.count == null && /HTTP 403/.test(g3.countError) && g3.url, `ui: 数えられなければリンクだけ ${JSON.stringify(g3)}`);
     assert(publicLists('/nonexistent/x', { home }).lists.length === 0, 'ui: 設定の無い CoS は何も出さない');
     assert(/token は書けません/.test(publicLists(dir, { home, read: () => JSON.stringify({ issueLists: [{ ...notionRaw(), token: 'x' }] }) }).error), 'ui: 設定が読めなければ error だけ');
+    // チップの一覧（GET /api/lists/items の中身）
+    const itemsCache = makeItemsCache({ ttlMs: 60_000 });
+    calls.length = 0;
+    const o1 = await openListItems(dir, 'issue:corp', { home, io: countIo, cache: itemsCache, counts: cache, read });
+    const nq = calls.filter((c) => c.url.endsWith('/query')).length;
+    assert(o1.status === 200 && o1.json.list.id === 'corp' && o1.json.list.open === true && o1.json.list.url === 'https://www.notion.so/0123456789abcdef0123456789abcdef'
+      && o1.json.items.length === 1 && o1.json.items[0].props.length === 5 && !('raw' in o1.json.items[0]) && o1.json.total === 1 && o1.json.more === false && o1.json.shown === 1 && o1.json.at,
+    `api: 一覧の形（list・items・shown・total・more・at） ${JSON.stringify(o1)}`);
+    await openListItems(dir, 'issue:corp', { home, io: countIo, cache: itemsCache, read });
+    assert(calls.filter((c) => c.url.endsWith('/query')).length === nq, 'api: 少しのあいだは覚えたものを返す');
+    await openListItems(dir, 'issue:corp', { home, io: countIo, cache: itemsCache, read, fresh: true });
+    assert(calls.filter((c) => c.url.endsWith('/query')).length === nq + 1, 'api: fresh で取り直す');
+    const ov2 = await openListItems(dir, 'issue:view', { home, io: countIo, read });
+    assert(ov2.status === 200 && ov2.json.items.length === 1 && ov2.json.total === null && ov2.json.list.url === 'https://www.notion.so/v/abc?v=1', `api: count: false のリストも押したときに取る（件数は出さない） ${JSON.stringify(ov2.json.total)}`);
+    const ol = await openListItems(dir, 'task:todo', { home, io: countIo, read, limit: 1 });
+    assert(ol.json.list.type === 'local-md' && ol.json.list.url === null && ol.json.items.length === 1 && ol.json.items[0].title === 'a' && ol.json.total === 1 && !ol.json.more, `api: local-md は未完了だけ・数える ${JSON.stringify(ol.json)}`);
+    const og = await openListItems(dir, 'issue:gh', { home, io: { ...countIo, runAsync: async () => ({ status: 0, stdout: JSON.stringify(ghIssues), stderr: '' }) }, counts: cache, read, limit: 2 });
+    assert(og.json.items.length === 2 && og.json.total === 7 && og.json.more === true, `api: github は件数の覚えから「ほか n 件」 ${JSON.stringify([og.json.total, og.json.more])}`);
+    const oe = await openListItems(dir, 'issue:gh', { home, io: { ...countIo, runAsync: async () => ({ status: 1, stdout: '', stderr: 'HTTP 403' }) }, read });
+    assert(oe.status === 200 && /HTTP 403/.test(oe.json.error) && oe.json.list.url && oe.json.items.length === 0, `api: 取れなければ理由とリンク ${JSON.stringify(oe.json)}`);
+    assert((await openListItems(dir, 'issue:nope', { home, read })).status === 404 && (await openListItems(dir, 'corp', { home, read })).status === 404, 'api: 無いリストは 404');
+    const allPub = JSON.stringify([o1, ov2, ol, og, oe]);
+    assert(!allPub.includes('TOKENVALUE') && !allPub.includes('op read') && !allPub.includes(dir), 'api: トークン・コマンド・手元のパスを出さない');
     assert(listFileFor(dir, 'issue:mine', { home, read }) === file && listFileFor(dir, 'task:todo', { home, read }) === join(dir, 'TODO.md') && listFileFor(dir, 'issue:corp', { home, read }) === null && listFileFor(dir, 'issue:../x', { home, read }) === null, 'ui: 中身を出してよいのはその CoS の local-md のファイルだけ');
   } finally {
     rmSync(dir, { recursive: true, force: true });

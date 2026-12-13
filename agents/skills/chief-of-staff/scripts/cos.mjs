@@ -99,7 +99,7 @@ import { runApprovalHook, selfTestApproval } from './approval.mjs';
 import { readRemotes, remotesFile, selfTestRemote } from './remote.mjs';
 import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
 import {
-  ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, publicLists, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
+  ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, makeItemsCache, openListItems, publicLists, linkLabel, listItems as listListItems, localRefMissing, parseItemLists, selfTestIssueLists, showItem, spawnGate,
 } from './issuelist.mjs';
 export { resolveTodoPath };
 
@@ -4655,6 +4655,8 @@ function registerChief(ctx, via, patch = {}) {
 
 // 画面に出す課題リスト・タスクリストの件数の覚え（cos inbox serve のプロセスに1つ）。
 const listCounts = makeCountCache();
+// チップのポップオーバーに出す一覧の覚え（開いたときに取る・少しのあいだ覚える）。
+const listItemsCache = makeItemsCache();
 
 // 記録されている CoS 1件の課題リスト・タスクリスト（画面の GET /api/chiefs の lists）。リンクとサマリだけ。設定が無ければ出さない。
 function chiefListsFor(c) {
@@ -5128,7 +5130,7 @@ function cmdInboxServe(argv) {
   const approvalDeps = tnBin ? { unnotify: (group) => execFileSync(tnBin, ['-remove', group], { stdio: 'ignore', timeout: 5000 }) } : {};
   // 別の Mac の受け箱（~/.cos/remotes.json）。毎回読み直す＝書き換えればサーバーを再起動しなくても効く
   const rfile = remotesFile();
-  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), reportFile: reportFileFor, approvalDeps, remotes: () => readRemotes(rfile) });
+  const server = serveInbox({ dir, port, uiDir, chiefStatus: chiefStatusFor, listFile: (c, key) => listFileFor(c.dir, key, { home: homedir() }), listItems: (c, key, o) => openListItems(c.dir, key, { home: homedir(), cache: listItemsCache, counts: listCounts, fresh: o?.fresh }), reportFile: reportFileFor, approvalDeps, remotes: () => readRemotes(rfile) });
   server.on('error', (e) => {
     if (e.code === 'EADDRINUSE') {
       const sv = serverInfo(dir);

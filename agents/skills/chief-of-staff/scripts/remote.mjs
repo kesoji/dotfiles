@@ -193,12 +193,13 @@ export function planForward(method, pathname, query, body) {
     return { remote: r.name, method, path: `/api/items/${[r.key, ...rest].map(enc).join('/')}`, query: null, body: method === 'POST' ? body ?? {} : null, kind: rest.length === 0 || method === 'POST' ? 'item' : 'raw' };
   }
   // 報告書・リストのファイル: ?to=<dir>
-  if (method === 'GET' && seg.length === 3 && ((seg[1] === 'chiefs' && seg[2] === 'report') || (seg[1] === 'lists' && seg[2] === 'file'))) {
+  if (method === 'GET' && seg.length === 3 && ((seg[1] === 'chiefs' && seg[2] === 'report') || (seg[1] === 'lists' && (seg[2] === 'file' || seg[2] === 'items')))) {
     const r = splitRemote(query.get('to'));
     if (!r) return null;
     const q = new URLSearchParams({ to: r.key });
     const extra = seg[1] === 'chiefs' ? 'worker' : 'list';
     if (query.has(extra)) q.set(extra, query.get(extra));
+    if (seg[2] === 'items' && query.get('fresh') === '1') q.set('fresh', '1');
     return { remote: r.name, method, path: `/api/${seg[1]}/${seg[2]}`, query: q, body: null, kind: 'raw' };
   }
   // 指示・TODO: 本文の to
@@ -465,6 +466,8 @@ export async function selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSyn
     assert(planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: 'local-1' }).status === 400 && planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: '@other:m1' }).status === 400, 'remote: 手元・別の Mac の項目への返事を向こうの CoS へは送らない');
     const pr = planForward('GET', '/api/chiefs/report', new URLSearchParams({ to: '@home-mac:/d', worker: 'w1', extra: 'http://evil' }), null);
     assert(pr.path === '/api/chiefs/report' && String(pr.query) === 'to=%2Fd&worker=w1', 'remote: 報告書は to・worker だけを渡す');
+    const pli = planForward('GET', '/api/lists/items', new URLSearchParams({ to: '@home-mac:/d', list: 'issue:gh', fresh: '1', extra: 'x' }), null);
+    assert(pli.path === '/api/lists/items' && String(pli.query) === 'to=%2Fd&list=issue%3Agh&fresh=1' && pli.kind === 'raw', `remote: リストの一覧は to・list・fresh だけを渡す ${String(pli.query)}`);
     assert(planForward('POST', '/api/todos/done', q, { to: '@home-mac:/d', file: '/d/TODO.md', id: 'x', done: true }).body.to === '/d', 'remote: TODO の済も中継する');
 
     // 2つのサーバー
