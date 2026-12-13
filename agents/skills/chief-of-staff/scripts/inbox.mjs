@@ -860,9 +860,12 @@ export function unclosedNoticeLine(t) {
 }
 export const UNCLOSED_NOTICE_RE = /指示 ([0-9A-Za-z_-]+)「[^」\n]*」がまだ締まっていない/g;
 
-// cos watch の unclosed: この CoS 宛てのスレッドのうち「CoS の番」のまま、そのスレッドに閉じていない作業セッションも
+// cos watch の unclosed: この CoS 宛てのスレッドのうち「CoS の番」のまま、そのスレッドに動いている作業セッションも
 // 未対応の要返事・確認依頼・やることも無い状態が hours 時間以上続いているもの（古い順）。
-// 続いている時間の起点 since は、スレッドの最後の出来事（threadState の at）と、そのスレッドの作業セッションを最後に片付けた時刻の遅い方。
+// 報告書が「完了」でターンが終わったまま片付けていない作業セッション（doneAt が付いたもの。cos.mjs の withDoneAt）は
+// 「動いている」に数えない＝取り込み・片付け待ちも CoS の番。
+// 続いている時間の起点 since は、スレッドの最後の出来事（threadState の at）と、そのスレッドの作業セッションを最後に片付けた時刻・
+// 完了になった時刻（doneAt）の遅い方。
 // since から maxHours 時間を過ぎたものは入れない（入れた直後に古いスレッドがまとめて鳴らないように）。
 // notified（id → 出した時の since）と since が同じなら出し済み＝1スレッドにつき1回。新しい項目・答え・片付けで since が変われば数え直す。
 // hours が 0 以下なら見ない。workers は台帳の作業セッション（配列）。
@@ -873,10 +876,10 @@ export function unclosedThreads(items, chiefDir, { nowMs = Date.now(), hours = 2
   for (const m of items) {
     if (m.kind !== 'message' || m.replyTo || m.status === 'withdrawn' || !sameDir(m.chief?.dir, chiefDir)) continue;
     const mine = workers.filter((w) => w && w.replyTo === m.id);
-    if (mine.some((w) => w.state !== 'closed')) continue;
+    if (mine.some((w) => w.state !== 'closed' && !w.doneAt)) continue;
     const s = threadState(m, threadLog(items, m.id));
     if (s.turn !== 'cos' || !s.at) continue;
-    const since = [s.at, ...mine.map((w) => w.closedAt).filter(Boolean)].map(String).sort().at(-1);
+    const since = [s.at, ...mine.map((w) => (w.state === 'closed' ? w.closedAt : w.doneAt)).filter(Boolean)].map(String).sort().at(-1);
     const age = nowMs - Date.parse(since);
     if (!(age >= hours * 3600000 && age < maxHours * 3600000)) continue;
     if (notified[m.id] === since) continue;

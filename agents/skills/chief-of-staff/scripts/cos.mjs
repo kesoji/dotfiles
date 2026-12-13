@@ -9,6 +9,7 @@
 //   cos send <ID> (<text> | --file <file> | --first) [--seen]
 //   cos watch [--timeout 秒(既定 3000)] [--interval 秒(既定 5)]
 //   cos watch --stream [--interval 秒]   終わらずに、起こすたびに1行の JSON を出し続ける（cos-watch の mod が読む・時間切れなし）
+//     どちらも、自分のコード（scripts/*.mjs・inbox-ui/thread.js）が更新されたら出来事を拾う前に終わる（reload。張り直すと新しいコードで動く）
 //   cos deploy-watch <repo> <sha> [--workflow W] [--label 名前] [--event E,...] | --cancel <ID>
 //   cos status [--all] [--json]
 //   cos report <ID>
@@ -734,6 +735,66 @@ export function watchStep({ events, periodic = [], retroNotify, timedOut }) {
   if (retroNotify) return 'retro-due';
   if (timedOut) return 'timeout';
   return 'wait';
+}
+
+// ───── 見張りの入れ替え（reload） ─────
+// node は起動時にモジュールを読むので、走っている見張りはスキルを更新しても古いコードのまま動く。
+// 見張りは1周ごとに自分のコード（scripts/*.mjs と、画面と共用の inbox-ui/thread.js。symlink を解いた実体）の
+// 更新時刻を見て、起動時から変わっていたら、出来事を拾う前に終わる（出来事は渡し済みにしないので、次の見張りが出す）。
+
+// 見張りのコードのファイル（symlink を解いた実体の絶対パス）。
+export function watchCodeFiles(scriptDir = dirname(realpathSync(fileURLToPath(import.meta.url)))) {
+  const files = readdirSync(scriptDir).filter((f) => f.endsWith('.mjs')).map((f) => join(scriptDir, f));
+  const thread = join(scriptDir, '..', 'inbox-ui', 'thread.js');
+  if (existsSync(thread)) files.push(resolve(thread));
+  return files.sort();
+}
+
+// ファイル → 更新時刻（ms。読めなければ null）。
+export function codeStamp(files) {
+  const out = {};
+  for (const f of files) {
+    try {
+      out[f] = statSync(f).mtimeMs;
+    } catch {
+      out[f] = null;
+    }
+  }
+  return out;
+}
+
+// 入れ替えるかの判断（純関数）。base: 起動時の codeStamp。cur: 今の codeStamp。startMs: プロセスが起動した時刻
+// （起動してから base を取るまでに変わったファイルも数える）。st: 周をまたぐ状態 { sig, since, failedSig }（書き換える）。
+// 変わったファイルの組（と時刻）が settleMs のあいだ動かず、最後の更新からも settleMs たっていれば 'ready'（編集の途中で読み込まない）。
+// 前に確かめて読めなかった組（failedSig）と同じなら 'none'（読めないコードで終わり続けない。組が変われば確かめ直す）。
+// 消えたファイル・先の時刻（時計のずれ）のファイルは数えない。返すのは { action: 'none'|'settling'|'ready', changed, sig }。
+export function reloadStep({ base, cur, startMs, nowMs, settleMs = 3000, st }) {
+  const changed = Object.keys(cur)
+    .filter((f) => cur[f] != null && cur[f] <= nowMs + 60_000 && (cur[f] !== base[f] || cur[f] > startMs))
+    .sort();
+  if (!changed.length) {
+    Object.assign(st, { sig: null, since: null });
+    return { action: 'none', changed, sig: null };
+  }
+  const sig = JSON.stringify(changed.map((f) => [f, cur[f]]));
+  if (sig === st.failedSig) return { action: 'none', changed, sig };
+  if (sig !== st.sig) Object.assign(st, { sig, since: nowMs });
+  const latest = Math.max(...changed.map((f) => cur[f]));
+  const settled = nowMs - st.since >= settleMs && nowMs - latest >= settleMs;
+  return { action: settled ? 'ready' : 'settling', changed, sig };
+}
+
+// 新しいコードが読み込めるか。変わったファイルを node --check にかけ、cos.mjs を読み込んで help を出させる
+// （import の食い違い・読み込み時のエラーも拾う）。読めれば null、読めなければ理由の文。
+export function checkNewCode(changed, cosPath = realpathSync(fileURLToPath(import.meta.url))) {
+  const run = (args) => spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 30_000 });
+  for (const f of changed) {
+    const r = run(['--check', f]);
+    if (r.status !== 0) return `${basename(f)}: ${(r.stderr || r.error?.message || `終了コード ${r.status}`).trim().split('\n').slice(0, 5).join(' ／ ')}`;
+  }
+  const r = run([cosPath, 'help']);
+  if (r.status !== 0) return `cos.mjs を読み込めない: ${(r.stderr || r.error?.message || `終了コード ${r.status}`).trim().split('\n').slice(-3).join(' ／ ')}`;
+  return null;
 }
 
 // ───── 定期の見回り（cos.json の periodic） ─────
@@ -2256,8 +2317,8 @@ async function cmdWatch(argv) {
   const again = stream ? '見張りは cos-watch の mod が続けています（cos watch を張り直さない）。' : '対応したら cos watch を張り直してください。';
   // 1行を書き、パイプが受け取ってから返る。読み手がいない（EPIPE など）なら false＝渡し済みの印を付けずに終わる。
   if (stream) process.stdout.on('error', () => {});
-  const emit = (kind, events = []) => {
-    const line = `${JSON.stringify({ stream: kind, at: now(), pid: process.pid, events, text: buf.join('\n') })}\n`;
+  const emit = (kind, events = [], extra = {}) => {
+    const line = `${JSON.stringify({ stream: kind, at: now(), pid: process.pid, ...extra, events, text: buf.join('\n') })}\n`;
     buf = [];
     return new Promise((res) => process.stdout.write(line, (err) => res(!err)));
   };
@@ -2283,6 +2344,13 @@ async function cmdWatch(argv) {
   // 期限の記録が無ければここで作る（期間の始まり＝台帳の最初の依頼）。
   if (!existsSync(ctx.retroFile)) updateRetro(ctx, () => {});
   const t0 = Date.now();
+  // 見張りの入れ替え: 起動時のコードの更新時刻。変わって落ち着いたら、出来事を拾う前に終わる（reloadStep）。
+  // COS_WATCH_RELOAD=0 で見ない。COS_WATCH_RELOAD_SETTLE_MS は試験用（既定 3000）。
+  const reloadOn = process.env.COS_WATCH_RELOAD !== '0';
+  const codeFiles = reloadOn ? watchCodeFiles() : [];
+  const codeBase = codeStamp(codeFiles);
+  const reloadSt = { sig: null, since: null, failedSig: null };
+  const settleMs = Number(process.env.COS_WATCH_RELOAD_SETTLE_MS ?? 3000);
   let relinkTried = new Set();
   // 出し続ける型で、1回起こしたあと: 1本ずつの watch を張り直したのと同じ状態に戻す（付け直しを試し直す・警告をまた出す）
   const rearm = () => {
@@ -2307,6 +2375,31 @@ async function cmdWatch(argv) {
   });
   for (;;) {
     beat();
+    if (reloadOn) {
+      const r = reloadStep({ base: codeBase, cur: codeStamp(codeFiles), startMs: performance.timeOrigin, nowMs: Date.now(), settleMs, st: reloadSt });
+      if (r.action === 'ready') {
+        const err = checkNewCode(r.changed);
+        const names = r.changed.map((f) => basename(f));
+        if (err) {
+          // 読めないコードには入れ替えない（古いコードのまま見張りを続ける）。同じ組では二度知らせない
+          reloadSt.failedSig = r.sig;
+          logEvent(ctx, { kind: 'watch-reload-failed', files: names, error: err });
+          console.error(`cos watch: 見張りのコードが新しくなったが読み込めないので、入れ替えずに古いコードで続けます: ${err}`);
+          if (stream && !(await emit('reload-failed', [], { files: names, error: err }))) process.exit(1);
+        } else {
+          logEvent(ctx, { kind: 'watch-reload', files: names, stream });
+          if (stream) {
+            // mod は「落ちた」と数えずに、新しいコードの見張りを起こし直す
+            await emit('reload', [], { files: names });
+            process.exit(0);
+          }
+          console.log(JSON.stringify({ event: 'reload', files: names }));
+          console.log(`\n見張りのコード（${names.join('・')}）が新しくなったので、見張りを終えました（出来事はまだ渡していません。次の見張りが出します）。`);
+          console.log('cos watch を張り直してください（新しいコードで動きます）。');
+          return;
+        }
+      }
+    }
     const led = readLedger(ctx);
     const ws = Object.values(led.workers).filter(isWatched);
     // 作業セッションが0本なら herdr に問い合わせない（0本でも見張りは終わらない＝振り返りの期限を待つ）。
@@ -2406,7 +2499,7 @@ async function cmdWatch(argv) {
       if (Number(ctx.cfg.unclosedHours) > 0 && Date.now() - inbox.unclosedCheckedAt > 60_000) {
         inbox.unclosedCheckedAt = Date.now();
         unclosedEvents = unclosedThreads(listItems(inbox.dir).items, chiefOf(ctx).dir, {
-          hours: Number(ctx.cfg.unclosedHours), workers: Object.values(led.workers), notified: readUnclosedState(ctx).notified,
+          hours: Number(ctx.cfg.unclosedHours), workers: withDoneAt(Object.values(led.workers), readEventsSoft(ctx)), notified: readUnclosedState(ctx).notified,
         });
       }
     } catch (e) {
@@ -2584,6 +2677,19 @@ async function cmdWatch(argv) {
     // シグナルを受け取れるよう、待つあいだはイベントループを回す
     await new Promise((r) => setTimeout(r, intervalMs));
   }
+}
+
+// 締め忘れの見張り（unclosedThreads）に渡す作業セッション。報告書が「完了」でターンが終わった（idle・done）か
+// いなくなった（gone）まま片付けていないものに doneAt（完了になった時刻＝doneSinceMs）を付ける。
+// unclosedThreads はそれを「動いている」に数えず、片付け待ちも CoS の番として doneAt から数える。
+function withDoneAt(workers, events) {
+  return workers.map((w) => {
+    if (!w || w.state === 'closed' || !w.replyTo || !['idle', 'done', 'gone'].includes(w.lastSeen?.status)) return w;
+    const rep = readReport(w);
+    if (rep.state !== '完了') return w;
+    const ms = doneSinceMs({ id: w.id, createdAt: w.createdAt, events, reportMtimeMs: rep.mtime ? Date.parse(rep.mtime) : null });
+    return ms == null ? w : { ...w, doneAt: new Date(ms).toISOString() };
+  });
 }
 
 // caffeinate を起こす・止める。返すのは今の状態（{ child } か、起動に失敗したら { failed: true }＝この見張りでは試し直さない・null）。
@@ -5838,6 +5944,50 @@ function selfTestWatchGuards(assert) {
       rmSync(lf, { force: true });
     }
 
+    // 見張りの入れ替え（reload）: 判断（純関数）
+    {
+      const st = { sig: null, since: null, failedSig: null };
+      const R = (cur, nowMs, o = {}) => reloadStep({ base: { a: 100, b: 100 }, cur, startMs: 500, nowMs, settleMs: 3000, st, ...o });
+      assert(R({ a: 100, b: 100 }, 10_000).action === 'none', 'reload: 変わっていなければ none');
+      assert(R({ a: 9_000, b: 100 }, 10_000).action === 'settling' && R({ a: 9_000, b: 100 }, 12_000).action === 'settling' && R({ a: 9_000, b: 100 }, 13_000).action === 'ready', 'reload: 最後の更新から settleMs たつまで待つ');
+      assert(R({ a: 12_500, b: 100 }, 13_000).action === 'settling' && R({ a: 12_500, b: 100 }, 15_000).action === 'settling' && R({ a: 12_500, b: 100 }, 16_000).action === 'ready', 'reload: 組が変わったら数え直す（編集の途中で読み込まない）');
+      st.failedSig = R({ a: 12_500, b: 100 }, 16_000).sig;
+      assert(R({ a: 12_500, b: 100 }, 20_000).action === 'none' && R({ a: 12_500, b: 30_000 }, 40_000).action === 'settling', 'reload: 読めなかった組では入れ替えない・組が変われば確かめ直す');
+      Object.assign(st, { sig: null, since: null, failedSig: null });
+      assert(R({ a: 100, b: null }, 10_000).action === 'none' && R({ a: 200_000, b: 100 }, 10_000).action === 'none', 'reload: 消えたファイル・先の時刻のファイルは数えない');
+      assert(R({ a: 600, b: 100 }, 10_000, { base: { a: 600, b: 100 } }).changed.join() === 'a', 'reload: 起動してから base を取るまでに変わったファイルも数える');
+      const files = watchCodeFiles();
+      assert(files.some((f) => f.endsWith(`${sep}scripts${sep}cos.mjs`)) && files.some((f) => f.endsWith(`${sep}inbox-ui${sep}thread.js`)) && files.every(isAbsolute), `reload: 見張りのコードは scripts/*.mjs と thread.js ${files.map((f) => basename(f))}`);
+    }
+    // 見張りの入れ替え: スクリプトの写しで本物の watch を動かし、更新で reload を出して終わる・読めないコードには入れ替えない
+    {
+      const copy = join(tmp, 'skill');
+      mkdirSync(join(copy, 'inbox-ui'), { recursive: true });
+      cpSync(dirname(fileURLToPath(import.meta.url)), join(copy, 'scripts'), { recursive: true });
+      copyFileSync(join(SKILL_DIR, 'inbox-ui', 'thread.js'), join(copy, 'inbox-ui', 'thread.js'));
+      const copyCos = join(copy, 'scripts', 'cos.mjs');
+      const renv = { ...env, COS_WATCH_RELOAD_SETTLE_MS: '500' };
+      const touchLater = (ms, file, append = '') => {
+        const c = spawn(process.execPath, ['-e', `setTimeout(() => { const fs = require('fs'); const f = ${JSON.stringify(file)}; if (${JSON.stringify(append)}) fs.appendFileSync(f, ${JSON.stringify(append)}); const t = new Date(); fs.utimesSync(f, t, t); }, ${ms});`], { stdio: 'ignore', detached: true });
+        c.unref();
+      };
+      const parse = (out) => out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return { bad: l }; } });
+      touchLater(1500, join(copy, 'scripts', 'inbox.mjs'));
+      const r1 = spawnSync(process.execPath, [copyCos, 'watch', '--stream', '--interval', '1'], { cwd: SKILL_DIR, env: renv, encoding: 'utf8', timeout: 15_000, killSignal: 'SIGTERM' });
+      const l1 = parse(r1.stdout);
+      assert(r1.status === 0 && l1[0]?.stream === 'ready' && l1.at(-1)?.stream === 'reload' && l1.at(-1).files.join() === 'inbox.mjs' && !l1.at(-1).text, `watch --stream reload: スクリプトの更新で reload を出して終了コード 0 ${JSON.stringify([r1.status, r1.stderr, r1.stdout.slice(0, 400)])}`);
+      assert(!existsSync(lf), 'watch --stream reload: lock を外して終わる');
+      touchLater(1500, join(copy, 'scripts', 'issuelist.mjs'), '\n}}} こわれた\n');
+      const r2 = spawnSync(process.execPath, [copyCos, 'watch', '--stream', '--interval', '1'], { cwd: SKILL_DIR, env: renv, encoding: 'utf8', timeout: 7000, killSignal: 'SIGTERM' });
+      const l2 = parse(r2.stdout);
+      const bad = l2.find((l) => l.stream === 'reload-failed');
+      assert(r2.status === 143 && bad?.files.join() === 'issuelist.mjs' && bad.error.includes('issuelist.mjs') && !l2.some((l) => l.stream === 'reload') && l2.filter((l) => l.stream === 'reload-failed').length === 1, `watch --stream reload: 読めないコードには入れ替えず、1回だけ知らせて続ける ${JSON.stringify([r2.status, r2.stdout.slice(0, 400)])}`);
+      cpSync(join(dirname(fileURLToPath(import.meta.url)), 'issuelist.mjs'), join(copy, 'scripts', 'issuelist.mjs'));
+      touchLater(1500, join(copy, 'scripts', 'cos.mjs'));
+      const r3 = spawnSync(process.execPath, [copyCos, 'watch', '--timeout', '30', '--interval', '1'], { cwd: SKILL_DIR, env: renv, encoding: 'utf8', timeout: 15_000, killSignal: 'SIGTERM' });
+      assert(r3.status === 0 && r3.stdout.includes('{"event":"reload","files":["cos.mjs"]}') && r3.stdout.includes('cos watch を張り直してください') && !existsSync(lf), `watch reload: 1本ずつの見張りは出来事 reload で終わる ${JSON.stringify([r3.status, r3.stderr, r3.stdout.slice(0, 400)])}`);
+    }
+
     // 案2: 名前の付け直し先
     const W = { id: 'x1', agent: 'x1', kind: 'claude', pane: 'w1:p1', agentSession: 'S1' };
     const ag = (o) => ({ agent: 'claude', pane_id: 'w1:p1', agent_session: { value: 'S1' }, ...o });
@@ -6318,6 +6468,10 @@ async function selfTest() {
     assert(U([root, tell], { workers: [w1] }).map((x) => `${x.id}:${x.why}:${x.since}`).join() === `m1:tell:${T(2)}`, `unclosed watch: 締めでない tell のスレッドは、最後に片付けた時刻から数えて出す ${JSON.stringify(U([root, tell], { workers: [w1] }))}`);
     assert(U([root, tell], { workers: [w1, w2] }).length === 0 && U([root, tell, askOpen]).length === 0 && U([root, tell, closesT]).length === 0, 'unclosed watch: 動いている作業セッション・未対応の項目・締めの報告があれば出さない');
     assert(U([root, { ...tell, createdAt: T(8) }]).length === 0 && U([root, tell], { hours: 0 }).length === 0, 'unclosed watch: hours に満たなければ出さない・0 で見ない');
+    // 報告書が「完了」でターンが終わったまま片付けていない作業セッション（doneAt）は動いているに数えず、完了の時刻から数える
+    const w2done = { ...w2, doneAt: T(5) };
+    assert(U([root, tell], { workers: [w1, w2done] }).map((x) => `${x.id}:${x.since}`).join() === `m1:${T(5)}`, `unclosed watch: 完了のまま片付けていない作業セッションは、片付け待ちも CoS の番として完了の時刻から数える ${JSON.stringify(U([root, tell], { workers: [w1, w2done] }))}`);
+    assert(U([root, tell], { workers: [{ ...w2, doneAt: T(8) }] }).length === 0 && U([root, tell], { workers: [w2done, { id: 'w6', replyTo: 'm1', state: 'running' }] }).length === 0, 'unclosed watch: 完了から hours に満たない・同じ指示のほかの作業セッションが動いていれば出さない');
     assert(U([root, tell], { nowMs: Date.parse(T(1, 5)) + 73 * 3600000 }).length === 0 && U([root, tell], { nowMs: Date.parse(T(1, 5)) + 30 * 3600000 }).length === 1, 'unclosed watch: 72 時間より古いものは出さない（古い tell の quiet の時間帯も出す）');
     assert(U([root, tell], { notified: { m1: tell.createdAt } }).length === 0 && U([root, tell, { ...tell, id: 't3', createdAt: T(5) }], { notified: { m1: tell.createdAt } }).length === 1, 'unclosed watch: 1スレッドにつき1回・新しい項目が出たら数え直す');
     assert(U([{ ...root, chief: { dir: '/tmp/elsewhere' } }, tell]).length === 0, 'unclosed watch: ほかの CoS のスレッドは出さない');

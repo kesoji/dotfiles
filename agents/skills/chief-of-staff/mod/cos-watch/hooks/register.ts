@@ -5,6 +5,9 @@
 // - session.start で `cos watch --stream` を子プロセスとして動かし続ける。出来事の行（1行の JSON）が来たら、
 //   その text（今の watch の出力と同じ「出来事の JSON ＋案内文」）で $.prompt.submit して CoS を起こす。
 //   時間切れは無いので、何も起きなければ CoS は起きない。CoS が動いているあいだに来た出来事は、次の起こしにまとめる。
+// - スキルのコードが更新されると、子は {"stream":"reload"} を出して自分で終わる（node は起動時にコードを読むため）。
+//   そのときは落ちたと数えず・知らせずに、すぐ新しいコードの子を起こす。新しいコードが読み込めないと子は
+//   {"stream":"reload-failed"} を出して古いコードのまま続ける。ステータスラインに出す。
 // - 子プロセスが落ちたら $.clock.after で立て直す。lock を Bash の見張りが持っていれば、それが終わるまで待つ。
 //   立て直せないときは $.ui.notify で鳴らす。
 // - ステータスラインに見張りの生死・作業セッションの本数・受け箱の未対応の数・最後の Slack 見回りを出す
@@ -12,9 +15,9 @@
 // - mod の見張りが動いているあいだは、Bash の `cos watch` を止める（二重張りの防止。lock でも弾かれる）。
 import type { EngineInterface, Register } from 'claude-code'
 
-type Phase = 'off' | 'starting' | 'live' | 'waiting-lock' | 'retrying' | 'dead'
+type Phase = 'off' | 'starting' | 'live' | 'reloading' | 'waiting-lock' | 'retrying' | 'dead'
 
-type StreamLine = { stream: string; at?: string; pid?: number; events?: unknown[]; text?: string }
+type StreamLine = { stream: string; at?: string; pid?: number; events?: unknown[]; text?: string; files?: string[]; error?: string }
 
 type Status = {
   workers?: { state: string }[]
@@ -27,6 +30,7 @@ const WATCH_CMD = /(^|[;&|(]\s*|\n\s*)(node\s+\S*)?cos(\.mjs)?["']?\s+watch\b/
 const STATUS_EVERY_MS = 60_000
 const LOCK_RETRY_MS = 10_000
 const NOTIFY_AFTER_FAILS = 3
+const RELOAD_DELAY_MS = 500
 
 // 読み直し（reload）で作り直される。子プロセスも読み直しで止まり、session.start でまた張る。
 const S = {
@@ -43,6 +47,10 @@ const S = {
   // 起こす文のまとめ: CoS が動いているあいだに来た出来事は、次の起こしに入れる
   pending: [] as string[],
   submitting: false,
+  // 子が {"stream":"reload"} を出した（このあとの終わりは落ちたのではない）
+  reloading: false,
+  // 新しいコードが読み込めず、古いコードのまま続けている理由（ステータスラインに出す）
+  reloadError: '',
 }
 
 
@@ -57,7 +65,8 @@ async function draw($: EngineInterface) {
   if (!S.isChief) return
   const nowMs = await $.clock.now()
   const watch = {
-    live: '見張り ● mod',
+    live: `見張り ● mod${S.reloadError ? `（新しいコードが読めず古いコードで続行: ${S.reloadError.slice(0, 60)}）` : ''}`,
+    reloading: '見張り ↻ 新しいコードに入れ替え中',
     starting: '見張り … 起動中',
     'waiting-lock': `見張り ◐ Bash の見張り${S.lockPid ? `（pid ${S.lockPid}）` : ''}が動いている・mod は待機`,
     retrying: `見張り ▲ 立て直し中（${S.fails}回目）`,
@@ -130,6 +139,18 @@ async function onLine($: EngineInterface, raw: string) {
     S.fails = 0
     S.notified = false
     S.lastError = ''
+    S.reloadError = ''
+    await draw($)
+    return
+  }
+  if (line.stream === 'reload') {
+    S.reloading = true
+    $.ui.log(`cos-watch: 見張りのコードが新しくなったので入れ替えます（${(line.files ?? []).join('・')}）`, { to: 'debug' })
+    return
+  }
+  if (line.stream === 'reload-failed') {
+    S.reloadError = `${(line.files ?? []).join('・')}: ${line.error ?? ''}`
+    $.ui.log(`cos-watch: 新しいコードが読み込めないので入れ替えません: ${S.reloadError}`, { to: 'debug' })
     await draw($)
     return
   }
@@ -142,6 +163,7 @@ async function onLine($: EngineInterface, raw: string) {
 
 function start($: EngineInterface) {
   if (!S.isChief || S.phase === 'starting' || S.phase === 'live') return
+  S.reloading = false
   S.phase = 'starting'
   void draw($)
   void (async () => {
@@ -174,6 +196,15 @@ function start($: EngineInterface) {
     }
     const wasLive = (S.phase as Phase) === 'live'
     S.childPid = null
+    if (S.reloading && code === 0) {
+      // 新しいコードに入れ替えるための終わり。立て直しの失敗に数えない・知らせない
+      S.reloading = false
+      S.phase = 'reloading'
+      await draw($)
+      $.clock.after(RELOAD_DELAY_MS, () => start($))
+      return
+    }
+    S.reloading = false
     const held = stderr.match(/もう動いています（pid (\d+)/)
     if (held) {
       // Bash の見張り（または別の mod）が lock を持っている。それが終わるまで静かに待つ
@@ -241,7 +272,7 @@ export const register: Register = (on) => {
   // （lock でも弾かれるが、理由を CoS に返す。待っているあいだに張り直されると、mod がいつまでも引き継げない）。
   // 立て直せない（✗）・立て直し中（▲）のあいだは止めない＝CoS が Bash の見張りで代われる。
   on('tool.call', { tool: 'Bash' }, ($, e, next) => {
-    if (S.isChief && (S.phase === 'live' || S.phase === 'starting' || S.phase === 'waiting-lock') && WATCH_CMD.test(e.command)) {
+    if (S.isChief && (S.phase === 'live' || S.phase === 'starting' || S.phase === 'reloading' || S.phase === 'waiting-lock') && WATCH_CMD.test(e.command)) {
       return {
         deny: S.phase === 'waiting-lock'
           ? 'cos-watch の mod が、いま動いている Bash の見張りが終わるのを待って見張りを引き継ぎます（ステータスラインに「見張り ◐」）。Bash の cos watch は張り直さないでください。'
