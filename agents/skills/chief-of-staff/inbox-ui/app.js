@@ -365,7 +365,7 @@ function draftOf(id) {
 // ───── 答えずに送る質問・読むだけへの返事（POST /api/messages の replyTo に項目の id） ─────
 // カードの一言の欄の文を、答えにせずに、その項目を出した CoS への指示として送る。項目は未対応のまま残る。
 // スレッドの中の項目なら、そのスレッドの続きの指示になる（replyTo＝頭・inReplyTo＝この項目）。スレッドに属さない項目なら、inReplyTo だけを持つ新しいスレッドの頭になる。
-// 欄の Enter では送らない（答えと質問のどちらか決められないため）。送るのはボタン。
+// 欄の Enter で質問を送ることはない（送るのはボタン）。要返事のカードの Enter は「返す」（askCard）。確認依頼とやることの一言の欄は、Enter では何も送らない。
 // 欄には画像も貼れる（cardPics。指示の欄と同じ）。答えなら POST /api/items/:id/answer の images に、質問なら POST /api/messages の images に載せる。
 const ANSWER_KEY_HINT = 'Shift+Enter で改行・送るのはボタン・画像は Cmd+V かドラッグ';
 const hasDraft = (d) => Boolean(d.text.trim() || d.images.length);
@@ -416,12 +416,13 @@ function paintSent(el, item) {
 function askCard(item, inPop = false) {
   const d = draftOf(item.id);
   const opts = item.options || [];
-  const send = h('button', { class: 'btn primary', type: 'submit', text: '返す' });
+  const send = h('button', { class: 'btn primary', type: 'submit', text: '返す', title: `Enter か ${MOD_ENTER} でも送れる` });
   const text = autoText({
     value: d.text,
     placeholder: opts.length ? (item.freeText ? '一言（任意）。選ばずに文章だけで返してもよい' : '一言（任意）') : '返事を書く',
     label: '一言',
     oninput: (v) => { d.text = v; sync(); },
+    onsubmit: () => form.requestSubmit(), // Enter は「返す」。押せないときは form の onsubmit が何もしない
   });
   const cp = cardPics(d, () => sync());
   const ask = questionButton(item, d, () => { text.value = ''; grow(text); cp.pics.clear(); });
@@ -438,7 +439,7 @@ function askCard(item, inPop = false) {
     h('input', { type: 'radio', name: `opt-${item.id}`, value: o.key, checked: d.choice === o.key, onchange: () => { d.choice = o.key; sync(); } }),
     h('span', {}, h('span', { class: 'label', text: o.label }), o.key === item.recommend ? h('span', { class: 'rec', text: '★ おすすめ' }) : null),
     o.detail ? h('span', { class: 'detail', text: o.detail }) : null))) : null,
-  cp.box(h('div', { class: 'reply' }, text, cp.pics.button, send, ask, h('span', { class: 'key-hint', text: ANSWER_KEY_HINT }))));
+  cp.box(h('div', { class: 'reply' }, text, cp.pics.button, send, ask, h('span', { class: 'key-hint', text: 'Enter で返す・Shift+Enter で改行・画像は Cmd+V かドラッグ' }))));
   sync();
   return h('article', { class: 'card', id: inPop ? null : `item-${item.id}` }, foldCard(inPop ? null : item.id, [metaBlock(item), h('h3', { class: 'title' }, refLinks(item.title, item.repo))], bodyBlock(item), linksBlock(item), h('ul', { class: 'wq-answers q-sent' }), form));
 }
