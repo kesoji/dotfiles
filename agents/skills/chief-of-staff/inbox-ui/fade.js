@@ -5,6 +5,9 @@
 //   この画面で開いていないまま既読になったもの（CLI・ほかの端末・スレッドの続き）は、最初から「焦点が外れた」で薄くなる。
 //   prefers-reduced-motion のときは動かさない（読んでいるあいだは readMin、外れたら awayDim のまま awayMs 置いて消す）。
 // 消えたものは「済んだもの」の一覧に出る（app.js の render）。
+// 全部の行を片付けた今朝のまとめ（kind: brief。サーバーが read にする）も同じ動きで消す。行は一番上の「今朝の分は終わり ✓」の1行（details.mc-done・morning.js）。
+//   この画面で片付け終えた・この画面を開いているあいだに片付いた状態で届いたもの（行が無い日のまとめ）は、外れた扱いで薄くし始める。
+//   薄くなっている途中で行を「戻す」と（status が open に戻る）、薄さを捨てて元のカードに戻す。
 // 時刻からの計算（fadeTrack）は DOM に触らない。自己テスト（scripts/inbox.mjs）が同じ関数を読んで試す。
 'use strict';
 
@@ -35,9 +38,12 @@ function fadeTrack(entry, now, reduced = false) {
 // 画面の側。kept（Set）に、薄くなっている途中の id を持つ（app.js の state.kept。列・スレッドはこれを見て行を残す）。
 //   elOf(id)  → その項目の1行（details.row）か null
 //   onDrop(id) → 消えたあと（描き直す）
+const FADE_KINDS = ['tell', 'brief']; // 薄くしてから消す種類
 function makeFader({ kept, elOf, onDrop }) {
   const entries = new Map(); // id → { phase, at, from, timer }
-  const seenOpen = new Set(); // この画面で未読として見た読むだけの id（読み込んだときにもう既読のものは薄くしない）
+  const seenOpen = new Set(); // この画面で未読として見た id（読み込んだときにもう既読のものは薄くしない）
+  const known = new Set(); // 一度でも scan で見た id（今朝のまとめが既読で届いたかを見分ける）
+  let scanned = false; // 最初の scan（読み込んだときの項目）を済ませたか
   let resume = null; // 窓の焦点が外れたときに読んでいた id（戻ったら読んでいるに戻す）
   const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -112,17 +118,34 @@ function makeFader({ kept, elOf, onDrop }) {
     // 描き直しのたびに: 未読を覚え、この画面で開かないまま既読になったものを、外れた扱いで薄くし始める
     scan(items) {
       for (const x of items) {
-        if (x.kind !== 'tell') continue;
-        if (x.status === 'open') { seenOpen.add(x.id); continue; }
-        if (!seenOpen.delete(x.id)) continue;
+        if (!FADE_KINDS.includes(x.kind)) continue;
+        const fresh = scanned && !known.has(x.id);
+        known.add(x.id);
+        if (x.status === 'open') {
+          seenOpen.add(x.id);
+          if (entries.has(x.id)) fader.forget(x.id); // 未読に戻った（今朝のまとめの行を戻した）
+          continue;
+        }
+        if (!seenOpen.delete(x.id) && !(fresh && x.kind === 'brief')) continue;
         if (x.status === 'read' && !entries.has(x.id)) set(x.id, 'away', 1);
       }
+      if (items.length) scanned = true;
+    },
+    // 薄くするのをやめて元の濃さに戻す（消さない）
+    forget(id) {
+      const e = entries.get(id);
+      if (!e) return;
+      clearTimeout(e.timer);
+      entries.delete(id);
+      kept.delete(id);
+      const el = elOf(id);
+      if (el) paintEl(el, id);
     },
     paintEl,
   };
 
   // 焦点の出入り。返事のモーダル（dialog）の中の操作は、行から外れた扱いにしない（その行への返事を書いている）
-  const rowIdOf = (t) => { const r = t instanceof Element ? t.closest('details.row') : null; return r && r.id.startsWith('item-') ? r.id.slice(5) : null; };
+  const rowIdOf = (t) => { const r = t instanceof Element ? t.closest('details.row, details.mc-done') : null; return r && r.id.startsWith('item-') ? r.id.slice(5) : null; };
   const onInside = (e) => {
     if (e.target instanceof Element && e.target.closest('dialog')) return;
     const id = rowIdOf(e.target);

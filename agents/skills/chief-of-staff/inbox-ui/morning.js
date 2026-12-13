@@ -3,7 +3,8 @@
 //   2. まとめています… 今日「おはよう」を送り、CoS がまだまとめ（kind: brief）を返していない
 //   3. 今朝のまとめ   3つの段（今日やること・読んでおくとよいこと・返事が来た／まだ来ない）。各段は5件まで出し、残りは「ほか n 件」に畳む。
 //                    行ごとに ✓ 済・⏰ あとで・✕ 要らない（POST /api/items/:id/lines/:lineId）。押した行は薄くなって段の下へ沈む
-//   4. 終わり         全部の行を片付けたら「今朝の分は終わり ✓」の1行に縮む（押すと中身）
+//   4. 終わり         全部の行を片付けたら「今朝の分は終わり ✓」の1行に縮む（押すと中身）。この1行は、既読の読むだけと同じく薄くなってから消え（fade.js）、
+//                    そのあとは「済んだもの」の1行になる（app.js の render）。消えたあとは、その日の「おはよう」は出し直さない（カードごと隠す）
 // 宛先の CoS は、前に選んだもの（localStorage）→ cos-hub → CoS が1つならそれ。カードの下の「宛先」で変えられる。
 // 片付けた行は、構成図の「あなた」の今日のクリアと連続日数に数える（game.js の clearsByDay）。
 // 行の吹き出し（FB）は、その場のモーダル（app.js の openMessageModal）で、まとめを出した CoS への指示（briefLine 付き）を送る。行の片付けには触らない。
@@ -179,20 +180,41 @@ function briefHead(item, c, today) {
   ];
 }
 
-function briefCard(item, today) {
-  const c = briefCounts(item);
-  const body = [
+// まとめの中身（要約と3つの段）。一番上のカードと「済んだもの」の1行（app.js の row）が使う。済んだものの中では .morning の見た目を借りる
+function briefBody(item, inCard = false) {
+  const parts = [
     item.brief.summary ? h('p', { class: 'mc-summary' }, inline(item.brief.summary, null)) : null,
     h('div', { class: 'bs-grid' }, item.brief.sections.map((s) => briefSection(item, s))),
   ];
-  if (c.done < c.total) return h('div', { class: 'mc mc-brief' }, h('header', { class: 'mc-head' }, ...briefHead(item, c, today)), ...body);
-  // 全部片付けた: 1行に縮める（押すと中身・戻すもできる）
-  const sum = [c.by.done ? `済 ${c.by.done}` : null, c.by.later ? `あとで ${c.by.later}` : null, c.by.drop ? `要らない ${c.by.drop}` : null].filter(Boolean).join('・');
-  const d = h('details', { class: 'mc mc-done', open: morningUi.doneOpen },
+  return inCard ? parts : h('div', { class: 'morning brief-row' }, ...parts);
+}
+
+// 片付けの内訳（「済 5・あとで 2」）。行が無いまとめは「出すものなし」
+function briefDoneText(item) {
+  const c = briefCounts(item);
+  if (!c.total) return '出すものなし';
+  return [c.by.done ? `済 ${c.by.done}` : null, c.by.later ? `あとで ${c.by.later}` : null, c.by.drop ? `要らない ${c.by.drop}` : null].filter(Boolean).join('・') || `${c.done}/${c.total}`;
+}
+
+function briefCard(item, today) {
+  const c = briefCounts(item);
+  const body = briefBody(item, true);
+  if (c.done < c.total) {
+    morningUi.doneOpen = false; // 片付け終えたときの1行は、いつも閉じて出す
+    return h('div', { class: 'mc mc-brief' }, h('header', { class: 'mc-head' }, ...briefHead(item, c, today)), ...body);
+  }
+  // 全部片付けた: 1行に縮める（押すと中身・戻すもできる）。薄くなってから消える（fade.js。消えたら「済んだもの」へ）
+  const d = h('details', { class: 'mc mc-done', id: `item-${item.id}`, open: morningUi.doneOpen },
     h('summary', {}, h('span', { class: 'mc-check', 'aria-hidden': 'true', text: '✓' }), h('b', { text: '今朝の分は終わり' }),
-      h('small', { text: c.total ? ` ${mdJa(item.brief.day || today)}・${c.total}件（${sum}）` : ` ${mdJa(item.brief.day || today)}・今朝は出すものがありませんでした` })),
+      h('small', { text: c.total ? ` ${mdJa(item.brief.day || today)}・${c.total}件（${briefDoneText(item)}）` : ` ${mdJa(item.brief.day || today)}・今朝は出すものがありませんでした` }),
+      h('span', { class: 'state' })),
     h('div', { class: 'mc-done-body' }, ...body));
-  d.addEventListener('toggle', () => { morningUi.doneOpen = d.open; });
+  d.addEventListener('toggle', () => {
+    morningUi.doneOpen = d.open;
+    // 開いた: 読んでいる（ゆっくり薄くなる）・閉じた: そこから速めに薄くなって消える（読むだけの行と同じ）
+    if (d.open && fader.has(item.id)) fader.read(item.id);
+    else if (!d.open) fader.away(item.id);
+  });
   return d;
 }
 
@@ -235,19 +257,22 @@ function paintMorning(force = false) {
   const { brief, asked } = morningNow(today);
   const target = morningTarget();
   const skipped = load(MORNING_SKIP_KEY) === today && !brief && !asked;
-  const hide = Boolean(state.kind) || skipped || (!state.chiefs.length && !brief);
+  // 全部片付けて、薄くなって消えたまとめ（または読み込んだときにもう片付いていたもの）。「済んだもの」に出るので、ここには何も出さない（「おはよう」も出し直さない）
+  const gone = Boolean(brief) && brief.status === 'read' && !state.kept.has(brief.id);
+  const hide = Boolean(state.kind) || skipped || (!state.chiefs.length && !brief) || (gone && !asked);
   const minute = Math.floor(Date.now() / 60000);
   const fbSig = brief ? state.items.filter((m) => m.kind === 'message' && m.briefLine && m.briefLine.item === brief.id).map((m) => [m.id, m.status]) : null;
-  const sig = JSON.stringify([hide, today, brief && [brief.id, brief.status, brief.brief], fbSig, asked && [asked.id, asked.status], target && [target.name, target.watch && target.watch.alive], state.chiefs.map((c) => c.name), morningUi.sending, [...state.busy].filter((k) => k.includes('/')), new Date().getHours() < 9, minute]);
+  const sig = JSON.stringify([hide, today, brief && [brief.id, brief.status, brief.brief, state.kept.has(brief.id)], fbSig, asked && [asked.id, asked.status], target && [target.name, target.watch && target.watch.alive], state.chiefs.map((c) => c.name), morningUi.sending, [...state.busy].filter((k) => k.includes('/')), new Date().getHours() < 9, minute]);
   if (!force && sig === morningUi.sig) return;
   morningUi.sig = sig;
   el.hidden = hide;
   if (hide) { el.replaceChildren(); return; }
-  const card = brief ? briefCard(brief, today) : asked ? waitCard(asked) : helloCard(target, today);
+  const card = brief && !gone ? briefCard(brief, today) : asked ? waitCard(asked) : helloCard(target, today);
   // 作り直しで、押したボタンのフォーカスを失わないように（同じ行の同じボタンへ戻す）
   const a = document.activeElement;
   const focusKey = a && el.contains(a) ? a.getAttribute('aria-label') || a.textContent : null;
   el.replaceChildren(card);
+  if (card.matches('details.mc-done')) fader.paintEl(card, brief.id); // 薄くなっている途中なら、その濃さから続ける（fade.js）
   if (focusKey) {
     const back = [...el.querySelectorAll('button, select, a')].find((b) => (b.getAttribute('aria-label') || b.textContent) === focusKey);
     if (back) back.focus({ preventScroll: true });

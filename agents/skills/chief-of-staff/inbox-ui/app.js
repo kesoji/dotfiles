@@ -14,7 +14,7 @@ const state = {
   kind: (() => { const k = urlView().kind ?? load('cos-inbox-kind'); return FILTER_KINDS.includes(k) ? k : ''; })(), // 種類の絞り込み（CoS の絞り込みとは独立。両方が効く。URL は ?kind=）
   drafts: new Map(), // id → { choice, text, rejecting }（描き直しても書きかけを失わない）
   openRows: new Set(), // この画面で開いた1行の項目（読むだけ・済んだもの）の id。既読になって行が作り直されても開いたまま保つ（読み直すまで）
-  kept: new Set(), // 既読になって、薄くなっている途中の「読むだけ」（fade.js の makeFader が出し入れする。消えるまで列・スレッドに残す）
+  kept: new Set(), // 既読になって、薄くなっている途中の「読むだけ」と、全部片付けた今朝のまとめ（fade.js の makeFader が出し入れする。消えるまで列・スレッド・一番上のカードに残す）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
   openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string' && !x.startsWith('thread:') && !x.startsWith('msg:')) : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id）。localStorage に覚える
   derive: null, // 指示の派生の森（thread.js の deriveForest。render のたびに作り直す。構成図の指示の木）
@@ -511,6 +511,7 @@ function todoCard(item, inPop = false) {
 }
 
 function answerSummary(item) {
+  if (item.kind === 'brief' && item.brief) return briefDoneText(item); // 「済 5・あとで 2」（morning.js）
   if (item.status === 'read') return '既読';
   return answerText(item) || '返事済み'; // 「✓ 承認」「✓ やった: …」「選んだ: …（一言）」「取り下げ」（thread.js）
 }
@@ -524,7 +525,8 @@ function row(item, compact = false) {
       h('span', { class: 't' }, refLinks(item.title, item.repo)),
       h('span', { class: 'state' }),
       h('span', { class: 'age' })),
-    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null, bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), h('div', { class: 'answer-imgs' }), h('ul', { class: 'wq-answers q-sent' }), canReply(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
+    h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null,
+      item.kind === 'brief' && item.brief ? briefBody(item) : bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), h('div', { class: 'answer-imgs' }), h('ul', { class: 'wq-answers q-sent' }), canReply(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
   el.addEventListener('toggle', () => {
     if (el.open) state.openRows.add(item.id); else state.openRows.delete(item.id);
     const cur = state.items.find((x) => x.id === item.id);
@@ -1149,12 +1151,12 @@ function reconcile(container, items, make, sigOf, touchOf = touch) {
 }
 
 const cardSig = (x) => JSON.stringify([x.id, x.title, x.body, x.options, x.recommend, x.freeText, x.links, x.worker, x.chief.name, x.replyTo, x.repo, x.todoLine]);
-const rowSig = (x) => JSON.stringify([x.id, x.title, x.body, x.links, x.worker, x.chief.name, x.replyTo, x.repo]);
+const rowSig = (x) => JSON.stringify([x.id, x.title, x.body, x.links, x.worker, x.chief.name, x.replyTo, x.repo, x.brief]);
 
-// 既読の読むだけを、薄くしてから消す（fade.js）。消えたら開いていた印も捨てて描き直す（「済んだもの」には閉じて出る）
+// 既読の読むだけと全部片付けた今朝のまとめを、薄くしてから消す（fade.js）。消えたら開いていた印も捨てて描き直す（「済んだもの」には閉じて出る）
 const fader = makeFader({
   kept: state.kept,
-  elOf: (id) => { const el = document.getElementById(`item-${id}`); return el && el.matches('details.row') ? el : null; },
+  elOf: (id) => { const el = document.getElementById(`item-${id}`); return el && el.matches('details.row, details.mc-done') ? el : null; },
   onDrop: (id) => { state.openRows.delete(id); render(); },
 });
 
@@ -1246,7 +1248,9 @@ function render() {
   const tells = kindOk('tell') ? entriesOf(looseTells) : [];
   // 指示の木の中で待っているもの（「いま待っているものはありません」を出さないため。種類で絞っていればその種類だけ）
   const inMsgs = [...T.threads].filter((t) => seen(t.root)).reduce((n, t) => n + t.focus.filter((x) => kindOk(x.kind)).length, 0);
-  const done = state.kind ? [] : all.filter((x) => x.status !== 'open' && x.kind !== 'message' && !looseTells.includes(x) && seen(x) && loose(x)).slice(0, 30);
+  // 全部片付けた今朝のまとめは「おはよう」のスレッドの中にあるが、一番上のカードから消えたらここに出す（開くと行と片付けの結果。戻すこともできる）
+  const doneBrief = (x) => x.kind === 'brief' && x.status === 'read' && !state.kept.has(x.id);
+  const done = state.kind ? [] : all.filter((x) => x.status !== 'open' && x.kind !== 'message' && !looseTells.includes(x) && seen(x) && (loose(x) ? !(x.kind === 'brief' && state.kept.has(x.id)) : doneBrief(x))).slice(0, 30);
   document.querySelector('main').classList.toggle('by-kind', Boolean(state.kind));
 
   // 列の1件は、指示につながらない項目（カードか1行）か、作業セッションの質問
