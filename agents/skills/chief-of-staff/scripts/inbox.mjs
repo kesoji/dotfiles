@@ -821,6 +821,61 @@ export function threadsWaitingCos(items, chiefDir, nowMs = Date.now(), { minMin 
   return out.sort((a, b) => a.at.localeCompare(b.at));
 }
 
+// ───── 締め忘れ（終わった件に cos tell --closes を出し忘れる）を機械で拾う ─────
+// 「締まっていない」＝スレッドの番が 'cos'（threadState）。古い読むだけ（quiet）も 'cos' に数えるため nowMs は渡さない。
+// 'done'（締めの報告・今朝のまとめ）は締まっている。'you'（未対応の要返事・確認依頼・やることがある）は続きが出ているので数えない。
+// rootId は指示の id（続きの指示の id ならスレッドの頭に寄せる）。締まっていなければ { id, title, why, at }、でなければ null。
+export function unclosedThread(items, rootId) {
+  const { threadLog, threadState } = threadFns();
+  let root = items.find((x) => x.id === rootId);
+  if (root?.kind === 'message' && root.replyTo) root = items.find((x) => x.id === root.replyTo);
+  if (!root || root.kind !== 'message' || root.replyTo || root.status === 'withdrawn') return null;
+  const s = threadState(root, threadLog(items, root.id));
+  return s.turn === 'cos' ? { id: root.id, title: root.title, why: s.why, at: s.at } : null;
+}
+
+// 作業セッション w を片付けた（cos close・cos land・見張りの auto-closed）ときに知らせる、締まっていない元の指示。
+// w に元の指示（replyTo）があり、そのスレッドが締まっておらず、同じ指示のほかの作業セッションが閉じていなければ、
+// unclosedThread の結果を返す（でなければ null）。workers は台帳の作業セッション（配列）。
+export function unclosedAfterClose(items, workers, w) {
+  if (!w?.replyTo) return null;
+  const t = unclosedThread(items, w.replyTo);
+  if (!t) return null;
+  const others = workers.some((x) => x && x.id !== w.id && x.state !== 'closed' && (x.replyTo === t.id || x.replyTo === w.replyTo));
+  return others ? null : t;
+}
+
+// 片付けの出力の最後に出す1行（Stop フックはこの形の行を会話ログから拾う＝UNCLOSED_NOTICE_RE と組で変える）。
+export function unclosedNoticeLine(t) {
+  return `注意: 指示 ${t.id}「${t.title}」がまだ締まっていない。終わったなら cos tell --reply-to ${t.id} --closes、続くなら続きを出す（cos ask・review・todo・tell --reply-to ${t.id}、cos spawn --reply-to ${t.id}）`;
+}
+export const UNCLOSED_NOTICE_RE = /指示 ([0-9A-Za-z_-]+)「[^」\n]*」がまだ締まっていない/g;
+
+// cos watch の unclosed: この CoS 宛てのスレッドのうち「CoS の番」のまま、そのスレッドに閉じていない作業セッションも
+// 未対応の要返事・確認依頼・やることも無い状態が hours 時間以上続いているもの（古い順）。
+// 続いている時間の起点 since は、スレッドの最後の出来事（threadState の at）と、そのスレッドの作業セッションを最後に片付けた時刻の遅い方。
+// since から maxHours 時間を過ぎたものは入れない（入れた直後に古いスレッドがまとめて鳴らないように）。
+// notified（id → 出した時の since）と since が同じなら出し済み＝1スレッドにつき1回。新しい項目・答え・片付けで since が変われば数え直す。
+// hours が 0 以下なら見ない。workers は台帳の作業セッション（配列）。
+export function unclosedThreads(items, chiefDir, { nowMs = Date.now(), hours = 2, maxHours = 72, workers = [], notified = {} } = {}) {
+  if (!(Number(hours) > 0)) return [];
+  const { threadLog, threadState } = threadFns();
+  const out = [];
+  for (const m of items) {
+    if (m.kind !== 'message' || m.replyTo || m.status === 'withdrawn' || !sameDir(m.chief?.dir, chiefDir)) continue;
+    const mine = workers.filter((w) => w && w.replyTo === m.id);
+    if (mine.some((w) => w.state !== 'closed')) continue;
+    const s = threadState(m, threadLog(items, m.id));
+    if (s.turn !== 'cos' || !s.at) continue;
+    const since = [s.at, ...mine.map((w) => w.closedAt).filter(Boolean)].map(String).sort().at(-1);
+    const age = nowMs - Date.parse(since);
+    if (!(age >= hours * 3600000 && age < maxHours * 3600000)) continue;
+    if (notified[m.id] === since) continue;
+    out.push({ event: 'unclosed', id: m.id, title: m.title, why: s.why, since, hours: Math.floor(age / 3600000) });
+  }
+  return out.sort((a, b) => a.since.localeCompare(b.since));
+}
+
 // 同じ CoS が、同じ種類・同じ題・同じ作業セッションで出した未対応の項目（いちばん新しいもの。無ければ null）。
 // cos ask などが、--supersedes の付け忘れで同じ問いが2つ並ぶのを防ぐために使う。
 export function duplicateOpen(items, { chiefDir, kind, title, worker = null }) {

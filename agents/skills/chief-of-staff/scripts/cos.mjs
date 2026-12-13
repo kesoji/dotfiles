@@ -86,7 +86,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   INBOX_DEFAULT_PORT, InboxError, KIND_LABEL, SERVICE_LABEL, STALE_ASK_DAYS,
   ackItem, answerItem, answerLabel, linkDerived, unlinkDerived, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
-  messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, selfTestReveal, serveInbox, threadsWaitingCos, serverInfo, sortInbox,
+  messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, selfTestReveal, serveInbox, threadsWaitingCos, serverInfo, sortInbox, unclosedAfterClose, unclosedNoticeLine, unclosedThread, unclosedThreads, UNCLOSED_NOTICE_RE,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
   briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
   binOnPath, clearWebNotify, macNotifyCommand, postWebAlert, webNotifyActive,
@@ -152,6 +152,9 @@ const DEFAULT_CFG = {
   // cos watch・受け箱の画面: 報告書が「完了」になってからこの分数たっても、CoS がその作業セッションの項目（--worker）を受け箱に出していなければ
   // 「CoS の報告待ち」として、画面の構成図とポップアップに出し、cos watch が report-pending を1回出す（0 で見ない）。
   reportPendingMin: 15,
+  // cos watch: 指示のスレッドが「CoS の番」のまま、そのスレッドに閉じていない作業セッションも未対応の要返事・確認依頼・やることも無い状態が
+  // この時間（h）続いたら、unclosed を1スレッドにつき1回出す（締め忘れ・続きの出し忘れ。音は鳴らさない。0 で見ない）。
+  unclosedHours: 2,
   // 受け箱: この CoS の返事待ち（open な ask＋review＋todo）がこの件数を超えたら cos spawn が警告する（0 で見ない）。
   // 全 CoS の件数は cos status に参考として出すだけ（ほかのリポジトリの件数で注意を出さない）。
   inboxMaxOpen: 10,
@@ -582,7 +585,25 @@ export function openReviewsOf(items, chiefDir, id) {
 export function autoClosedLine(ev) {
   const why = ev.via === 'merged' ? `${ev.branch} が HEAD にマージ済み` : `${ev.branch} が push 済み（${ev.remote}）`;
   const wd = ev.withdrawn?.length ? `。未対応だった確認依頼 ${ev.withdrawn.join('・')} は取り下げた` : '';
-  return `${ev.id}${ev.title && ev.title !== ev.id ? `（${ev.title}）` : ''}: 完了のまま残っていたが、${why}で未コミットも無いので、聞かずに片付けた（cos close と同じ・控え ${ev.archive}）${wd}。ユーザーに一言伝える`;
+  const uc = ev.unclosed ? `\n${unclosedNoticeLine(ev.unclosed)}` : '';
+  return `${ev.id}${ev.title && ev.title !== ev.id ? `（${ev.title}）` : ''}: 完了のまま残っていたが、${why}で未コミットも無いので、聞かずに片付けた（cos close と同じ・控え ${ev.archive}）${wd}。ユーザーに一言伝える${uc}`;
+}
+
+// 見張りの unclosed（締め忘れ・続きの出し忘れ）を CoS に渡す1行。音は鳴らさない。
+const UNCLOSED_WHY = { answer: 'ユーザーの答えのあと', followup: 'ユーザーの続きの指示のあと', tell: '締めでない読むだけのあと', none: '読んでから CoS の項目が1つも無いまま' };
+export function unclosedLine(ev) {
+  return `指示 ${ev.id}「${ev.title}」: 「CoS の番」のまま ${ev.hours} 時間（${UNCLOSED_WHY[ev.why] ?? ev.why}）。動いている作業セッションも未対応の項目も無い＝締め忘れか、続きの出し忘れ。終わったなら cos tell --reply-to ${ev.id} --closes、続くなら続きを出す（cos ask・todo・spawn --reply-to ${ev.id}）、止めている理由があるならそれを cos tell --reply-to ${ev.id} で伝える`;
+}
+
+// 片付けた作業セッション w の元の指示がまだ締まっていなければ { id, title, … }（unclosedAfterClose）。
+// 受け箱・台帳が読めなければ null（知らせを出せないだけで、片付けは止めない）。items を渡せば受け箱を読み直さない。
+function unclosedFor(ctx, w, items = null) {
+  if (!w?.replyTo) return null;
+  try {
+    return unclosedAfterClose(items ?? listItems(inboxDir()).items, Object.values(readLedger(ctx).workers), w);
+  } catch {
+    return null;
+  }
 }
 
 // `gh pr list --head <branch> --state merged --json number,headRefOid` の出力から、先頭が sha と同じ PR を
@@ -2272,7 +2293,7 @@ async function cmdWatch(argv) {
   };
   let awake = null;
   // autoCloseTried: 確認依頼を出し済みの作業セッションの自動の片付けを最後に試した時刻（id → ms）。毎周 fetch しないため
-  const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0, pendingCheckedAt: 0, autoClosed: [], autoCloseTried: new Map() };
+  const inbox = { dir: inboxDir(), stamp: null, answered: [], messages: [], staleCheckedAt: 0, pendingCheckedAt: 0, unclosedCheckedAt: 0, autoClosed: [], autoCloseTried: new Map() };
   // 受け箱の画面に「見張りが動いている」と出すための印（~/.cos/chiefs/）。30 秒ごとに打ち直し、終わるときに外す。
   const startedAt = now();
   let beatAt = 0;
@@ -2379,11 +2400,24 @@ async function cmdWatch(argv) {
       if (!inbox.pendingWarned) console.error(`cos watch: CoS の報告待ちを確かめられません: ${e.message}`);
       inbox.pendingWarned = true;
     }
+    // 締め忘れ（unclosedHours。1分に1回見る・1スレッドにつき1回）。印は渡したあとで付ける
+    let unclosedEvents = [];
+    try {
+      if (Number(ctx.cfg.unclosedHours) > 0 && Date.now() - inbox.unclosedCheckedAt > 60_000) {
+        inbox.unclosedCheckedAt = Date.now();
+        unclosedEvents = unclosedThreads(listItems(inbox.dir).items, chiefOf(ctx).dir, {
+          hours: Number(ctx.cfg.unclosedHours), workers: Object.values(led.workers), notified: readUnclosedState(ctx).notified,
+        });
+      }
+    } catch (e) {
+      if (!inbox.unclosedWarned) console.error(`cos watch: 締め忘れを確かめられません: ${e.message}`);
+      inbox.unclosedWarned = true;
+    }
     // answered（この CoS の項目への答え）と message（この CoS 宛ての指示）。どちらも他の CoS の分では起きない。
     const answeredEvents = [...inbox.answered.map(answeredEvent), ...inbox.messages.map((m) => messageEvent(m, inbox.items))];
     // 見張りが聞かずに片付けた件（autoStaleReviews）。鳴らさず、CoS が会話で一言伝える。
     const autoClosedEvents = inbox.autoClosed;
-    const others = events.length + deployEvents.length + pendingEvents.length + answeredEvents.length + autoClosedEvents.length;
+    const others = events.length + deployEvents.length + pendingEvents.length + answeredEvents.length + autoClosedEvents.length + unclosedEvents.length;
     // 定期の見回り（ほかの出来事が無い周だけ。拾ったら出した時刻を記録する＝出さずに終わる周では記録しない）
     let periodicEvents = [];
     if (others === 0) {
@@ -2403,7 +2437,7 @@ async function cmdWatch(argv) {
         return true;
       });
     }
-    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
+    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
     if (step === 'periodic') {
       // 音は鳴らさない（alertOn の対象外。決まった時刻の仕事で、ユーザーの手は要らない）
       for (const ev of periodicEvents) {
@@ -2474,6 +2508,23 @@ async function cmdWatch(argv) {
       }
       for (const ev of autoClosedEvents) say(JSON.stringify(ev)); // 記録は closeWorker が closed（auto 付き）で残し済み
       inbox.autoClosed = [];
+      for (const ev of unclosedEvents) {
+        logEvent(ctx, { kind: 'unclosed', item: ev.id, why: ev.why, since: ev.since });
+        say(JSON.stringify(ev));
+      }
+      // 出した印（since）を付ける＝同じ状態のスレッドでは二度出さない。古い印は捨てる（大きくしない）
+      const markUnclosed = () => {
+        if (!unclosedEvents.length) return;
+        try {
+          updateUnclosedState(ctx, (st) => {
+            for (const ev of unclosedEvents) st.notified[ev.id] = ev.since;
+            for (const [id, at] of Object.entries(st.notified)) if (Date.now() - Date.parse(at) > 30 * DAY_MS) delete st.notified[id];
+          });
+        } catch (e) {
+          console.error(`cos watch: 締め忘れの印を付けられません（次の周でもう一度出ます）: ${e.message}`);
+        }
+      };
+      if (!stream) markUnclosed();
       // 渡した印を付ける（同じ答えで二度起こさない）。付けられなくても出来事は出す。
       // 出し続ける型では、1行を書けたあとで付ける（読み手がいなければ付けない＝次の見張りでもう一度出る）。
       const deliver = () => {
@@ -2503,6 +2554,7 @@ async function cmdWatch(argv) {
       for (const ev of pendingEvents) say(reportPendingLine(ev));
       for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev) : messageLine(ev)) : answeredLine(ev));
       for (const ev of autoClosedEvents) say(autoClosedLine(ev));
+      for (const ev of unclosedEvents) say(unclosedLine(ev));
       // 急ぐ種類は音と通知で知らせる（ユーザーが CoS の画面を見ていなくても気づけるように）
       const rang = [];
       // cos close で片付けた直後の作業セッションは gone として拾われるが、CoS が自分で終わらせたので鳴らさない
@@ -2517,7 +2569,8 @@ async function cmdWatch(argv) {
       if (rang.length) say(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
       say(`\n${again}`);
       if (!stream) return;
-      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents]))) process.exit(1);
+      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents]))) process.exit(1);
+      markUnclosed();
       // 印を付けられなかった答えは次の周でもう一度出る。5 秒ごとに起こし続けないよう、少し待ってから回る
       if (!deliver()) await new Promise((r) => setTimeout(r, 60_000));
       rearm();
@@ -3219,6 +3272,9 @@ function cmdClose(argv) {
   noteChiefSession(ctx, chiefSessionFromEnv(), 'close');
   if (pushed) console.log(`push 済み（${pushed}）なので片付けました`);
   console.log(`片付けました: ${id}（控え ${archive}）`);
+  // 締め忘れの知らせは出力の最後に（Stop フックがこの行を会話ログから拾い、ターンの終わりまでに締めか続きが無ければ止める）
+  const uc = unclosedFor(ctx, w);
+  if (uc) console.log(`\n${unclosedNoticeLine(uc)}`);
 }
 
 // git を走らせ、失敗しても投げずに出力を返す（rebase・merge の失敗の理由を出すため）。
@@ -3263,6 +3319,8 @@ function cmdLand(argv) {
   const where = w.repo ? `${w.repo} の HEAD` : 'このツリーの HEAD';
   if (plan.action === 'already') {
     console.log(`${w.branch} は${where} に取り込み済みです（cos close ${id} で片付ける）`);
+    const uc = unclosedFor(ctx, w);
+    if (uc) console.log(`\n${unclosedNoticeLine(uc)}`);
     return;
   }
   const short = (sha) => sha.slice(0, 9);
@@ -3295,6 +3353,8 @@ function cmdLand(argv) {
   noteChiefSession(ctx, chiefSessionFromEnv(), 'land');
   console.log(`取り込んだ範囲 ${short(head)}..${short(landed)}（${w.repo ? `${w.repo}・` : ''}${git(['rev-list', '--count', `${head}..${landed}`], gdir)} コミット${rebased ? '・載せ直しあり' : ''}）`);
   console.log(`検証はリポジトリの決まり（chiefRules）に従う。終わったら cos close ${id}`);
+  const uc = unclosedFor(ctx, w);
+  if (uc) console.log(`\n${unclosedNoticeLine(uc)}`);
 }
 
 // SessionStart のフック。`cos chief` で起動した CoS のセッションだけで動く（chief-settings.json）。
@@ -3803,6 +3863,24 @@ function updateAnswers(ctx, fn) {
   });
 }
 
+// 締め忘れの印（<状態の置き場所>/unclosed.json）。notified: 見張りが unclosed を出した指示（id → 出した時の since）、
+// hookBlocked: Stop フックが締め忘れで止めた指示（id → 時刻）。壊れていたら空とみなす（知らせが1回多く出るだけ）。
+function readUnclosedState(ctx) {
+  const file = join(ctx.dir, 'unclosed.json');
+  let st = {};
+  try { if (existsSync(file)) st = JSON.parse(readFileSync(file, 'utf8')) || {}; } catch { st = {}; }
+  return { notified: st.notified && typeof st.notified === 'object' ? st.notified : {}, hookBlocked: st.hookBlocked && typeof st.hookBlocked === 'object' ? st.hookBlocked : {} };
+}
+
+function updateUnclosedState(ctx, fn) {
+  return withLock(ctx, () => {
+    const st = readUnclosedState(ctx);
+    const out = fn(st);
+    writeAtomic(join(ctx.dir, 'unclosed.json'), `${JSON.stringify(st, null, 2)}\n`);
+    return out;
+  });
+}
+
 function pendingAnswers(ctx) {
   return readAnswers(ctx).items.filter((x) => !x.readAt);
 }
@@ -4136,6 +4214,95 @@ export function stopHookReason(...reasons) {
   return r.length ? r.join('\n\n') : null;
 }
 
+// ---- 片付けたのに元の指示を締めていない（同じ Stop フックで見る）----
+// cos close・cos land・見張りの auto-closed は、片付けた作業セッションの元の指示が締まっていなければ、出力の最後に
+// unclosedNoticeLine の1行を出す。そのターンの記録（ツールの結果・ターンを始めた知らせ）にこの行があるのに、ターンの終わりまでに
+// そのスレッドが締まらず、続き（ask・review・todo・tell・brief の項目か、閉じていない作業セッション）も出ていなければ1回止める。
+// 文章の約束（「片付けと同じターンで締めます」）では再発した（「CoS の番」8件のうち6件が締め忘れだった）。
+
+// 最後のターンの記録（user・assistant とも。ターンを始めた記録を含む）。区切り方は lastTurnAssistantTexts と同じ。
+export function lastTurnRecords(lines, promptId = null) {
+  const recs = [];
+  for (const line of lines) {
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    if (rec && !rec.isSidechain) recs.push(rec);
+  }
+  const byPrompt = promptId && recs.some((r) => r.type === 'user' && r.promptId === promptId);
+  let out = [];
+  let cur = null;
+  for (const rec of recs) {
+    const content = rec.message?.content;
+    if (rec.type === 'user') {
+      if (byPrompt) {
+        if (rec.promptId) cur = rec.promptId;
+        if (cur === promptId) out.push(rec);
+        continue;
+      }
+      if (!rec.isMeta) {
+        const isHuman = typeof content === 'string'
+          ? !content.startsWith('<')
+          : Array.isArray(content) && !content.some((c) => c?.type === 'tool_result')
+            && content.some((c) => c?.type === 'text' && !String(c.text).startsWith('<'));
+        if (isHuman || rec.turnPromptId) out = [];
+      }
+      out.push(rec);
+      continue;
+    }
+    if (byPrompt && cur !== promptId) continue;
+    out.push(rec);
+  }
+  return out;
+}
+
+// ターンの user の記録（ツールの結果・ターンを始めた知らせ）にある締め忘れの知らせの指示 id（重複なし・出た順）。assistant の文は見ない。
+export function turnUnclosedNotices(recs) {
+  const strs = [];
+  const walk = (x) => {
+    if (typeof x === 'string') strs.push(x);
+    else if (Array.isArray(x)) x.forEach(walk);
+    else if (x && typeof x === 'object') Object.values(x).forEach(walk);
+  };
+  for (const r of recs) if (r.type === 'user') walk(r.message?.content);
+  const ids = [];
+  for (const t of strs) for (const m of t.matchAll(UNCLOSED_NOTICE_RE)) if (!ids.includes(m[1])) ids.push(m[1]);
+  return ids;
+}
+
+// ターンの始まりの時刻（最初の記録の timestamp）。分からなければ null。
+export function turnStartMs(recs) {
+  const t = Date.parse(recs.find((r) => r.timestamp)?.timestamp ?? '');
+  return Number.isFinite(t) ? t : null;
+}
+
+const CONTINUE_KINDS = ['ask', 'review', 'todo', 'tell', 'brief'];
+// 判定だけの純関数。ids は知らせの出た指示、items は受け箱の全項目、workers は台帳の作業セッション（配列）、
+// sinceMs はターンの始まり（null なら 0＝スレッドに CoS の項目が1つでもあれば通す）、blocked はこのフックで止め済みの指示（id → 時刻）。
+// 止めるなら { reason, ids }、通すなら null。
+export function unclosedHookDecision({ ids, items, workers, sinceMs = null, blocked = {} }) {
+  const since = sinceMs ?? 0;
+  const left = [];
+  for (const id of ids) {
+    if (blocked[id]) continue; // 同じスレッドで二度止めない
+    const t = unclosedThread(items, id);
+    if (!t) continue; // 締まった（締めの報告・今朝のまとめ）か、未対応の項目がある
+    if (blocked[t.id]) continue;
+    const moved = items.some((x) => x.replyTo === t.id && CONTINUE_KINDS.includes(x.kind) && x.status !== 'withdrawn' && Date.parse(x.createdAt) >= since)
+      || workers.some((w) => w && w.replyTo === t.id && w.state !== 'closed');
+    if (!moved && !left.some((x) => x.id === t.id)) left.push(t);
+  }
+  if (left.length === 0) return null;
+  return {
+    ids: left.map((t) => t.id),
+    reason: [
+      'このターンで片付けた作業セッションの元の指示が、まだ締まっていません:',
+      ...left.map((t) => `- 指示 ${t.id}「${t.title}」`),
+      '終わったなら `cos tell --reply-to <id> --closes` で締めの報告を出す。続くなら続き（cos ask・review・todo・tell --reply-to <id>、cos spawn --reply-to <id>）を出す。止めている理由があるなら、それを `cos tell --reply-to <id>` で伝える。',
+      'なぜ: 締めの報告が無いと、受け箱の画面はそのスレッドを「CoS の番」のまま出し続け、ユーザーは CoS が止めていると受け取ります（「CoS の番」8件のうち6件が締め忘れだった）。このスレッドではもう止めません。',
+    ].join('\n'),
+  };
+}
+
 // 「進めているもの」「返事を待っているもの」の検査をするセッションか。`cos chief` で起動した CoS だけ（作業セッション・普通のセッションは止めない）。
 export function progressCheckApplies(env) {
   return env.COS_CHIEF === '1' && !env.COS_WORKER_ID;
@@ -4147,7 +4314,8 @@ export function progressCheckApplies(env) {
 // workers は閉じていない作業セッション、moving はそのうち作業中のもの（movingWorkerIds）。
 // isOpenInbox はこの CoS の受け箱に未対応で出ている項目か（読めなかったら null＝受け箱の id では通さない）。
 // watchIds はこの会話で cos watch を裏で走らせた ID（watchBgIds）。
-export function stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox = null, watchIds = new Set() }) {
+// unclosedReason は締め忘れの検査（unclosedHookDecision）の理由（無ければ null）。
+export function stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox = null, watchIds = new Set(), unclosedReason = null }) {
   if (input.stop_hook_active) return null; // このフックで止めた続きの Stop＝1ターンに1回まで
   const answerReason = pending?.length ? answerHookDecision(texts, pending) : null;
   const progressReason = progressCheckApplies(env) && texts.length && isLiveBg && workers
@@ -4156,7 +4324,7 @@ export function stopHookDecision({ env, input, texts, pending, isLiveBg, workers
   const pendingReason = progressCheckApplies(env) && texts.length && isLiveBg && moving
     ? pendingHookDecision(texts[texts.length - 1], isLiveBg, moving)
     : null;
-  const reason = stopHookReason(answerReason, progressReason, pendingReason);
+  const reason = stopHookReason(answerReason, progressReason, pendingReason, progressCheckApplies(env) ? unclosedReason : null);
   return reason ? `${reason}\n（この Stop フックは同じターンで1回だけ止めます）` : null;
 }
 
@@ -4313,8 +4481,27 @@ function answerHook() {
         isOpenInbox = (id) => open.has(id);
       } catch { isOpenInbox = null; }
     }
-    const reason = stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox, watchIds });
-    if (reason) process.stdout.write(JSON.stringify({ decision: 'block', reason }));
+    // 締め忘れ: このターンに片付けの知らせ（unclosedNoticeLine）が出ていれば、ターンの終わりの受け箱と台帳で確かめ直す
+    let unclosed = null;
+    if (progressCheckApplies(env) && hasLog) {
+      try {
+        const recs = lastTurnRecords(logLines, input.prompt_id ?? null);
+        const ids = turnUnclosedNotices(recs);
+        if (ids.length) {
+          unclosed = unclosedHookDecision({
+            ids, items: listItems(inboxDir()).items, workers: Object.values(readLedger(ctx).workers),
+            sinceMs: turnStartMs(recs), blocked: readUnclosedState(ctx).hookBlocked,
+          });
+        }
+      } catch { unclosed = null; }
+    }
+    const reason = stopHookDecision({ env, input, texts, pending, isLiveBg, workers, moving, isOpenInbox, watchIds, unclosedReason: unclosed?.reason ?? null });
+    if (reason) {
+      process.stdout.write(JSON.stringify({ decision: 'block', reason }));
+      if (unclosed) {
+        try { updateUnclosedState(ctx, (st) => { for (const id of unclosed.ids) st.hookBlocked[id] = now(); }); } catch { /* 印を付けられなくても止める */ }
+      }
+    }
   } catch {
     // 壊れていても CoS を止めない
   }
@@ -5052,7 +5239,9 @@ function autoStaleReviews(ctx, led, { tried = new Map() } = {}) {
               console.error(`cos watch: ${w.id} の確認依頼 ${x.id} を取り下げられませんでした: ${e.message}`);
             }
           }
-          closed.push({ event: 'auto-closed', id: w.id, title: w.title ?? w.id, via, branch: w.branch, ...(via === 'pushed' ? { remote: st.pushed } : {}), archive, ...(withdrawn.length ? { withdrawn } : {}) });
+          // 元の指示がまだ締まっていなければ出来事に添える（autoClosedLine が知らせの1行を足す）。取り下げた確認依頼は数えない
+          const uc = unclosedFor(ctx, w, items.map((x) => (withdrawn.includes(x.id) ? { ...x, status: 'withdrawn' } : x)));
+          closed.push({ event: 'auto-closed', id: w.id, title: w.title ?? w.id, via, branch: w.branch, ...(via === 'pushed' ? { remote: st.pushed } : {}), archive, ...(withdrawn.length ? { withdrawn } : {}), ...(uc ? { unclosed: { id: uc.id, title: uc.title } } : {}) });
           continue;
         }
       } catch (e) {
@@ -5796,6 +5985,20 @@ function selfTestStopHookTurn(assert) {
     writeFileSync(join(tasks, 'bwatch001.output'), '{"event":"answered"}\n[exited with code 0]\n');
     const quick = hook({ prompt_id: 'pB', last_assistant_message: '## 進めているもの\n- bwatch001：作業セッションの張り番' });
     assert(quick.status === 0 && quick.stdout === '', `turn: すぐ終わった cos watch の ID の行は止めない ${JSON.stringify(quick.stdout)}`);
+    // 締め忘れ: このターンの cos close の出力に知らせがあり、締めも続きも無ければ止める。同じスレッドでは二度止めない
+    const inboxD = join(tmp, 'inbox');
+    mkdirSync(inboxD, { recursive: true });
+    const mid = '20261213-0900-x-abc';
+    writeFileSync(join(inboxD, `${mid}.json`), JSON.stringify({ v: 1, id: mid, kind: 'message', title: '直して', body: '直して', status: 'read', chief: { name: 'x', dir: SKILL_DIR }, createdAt: '2026-12-13T00:00:00.000Z', readAt: '2026-12-13T00:01:00.000Z' }));
+    const closeLog = [
+      J({ type: 'user', promptId: 'pC', timestamp: new Date().toISOString(), message: { content: '片付けて' } }),
+      J({ type: 'user', promptId: 'pC', message: { content: [{ type: 'tool_result', tool_use_id: 'tc', content: `片付けました: w1\n\n${unclosedNoticeLine({ id: mid, title: '直して' })}` }] } }),
+    ];
+    writeFileSync(transcript, `${closeLog.join('\n')}\n`);
+    const uc1 = hook({ prompt_id: 'pC', last_assistant_message: '片付けました' });
+    assert(uc1.status === 0 && uc1.stdout.includes('"block"') && uc1.stdout.includes(mid), `unclosed hook: 片付けたのに締めていなければ止める ${JSON.stringify([uc1.stdout, uc1.stderr])}`);
+    const uc2 = hook({ prompt_id: 'pC', last_assistant_message: '片付けました' });
+    assert(uc2.status === 0 && uc2.stdout === '', `unclosed hook: 同じスレッドでは二度止めない ${JSON.stringify(uc2.stdout)}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -6063,6 +6266,63 @@ async function selfTest() {
     const fbev = messageEvent({ id: 'fb1', kind: 'message', title: 't', body: 't', createdAt: at, briefLine: { item: 'b1', line: 'read-2', section: 'read', text: '障害の告知' } });
     assert(messageLine(fbev).includes('今朝のまとめ b1 の行 read-2（読んでおくとよいこと「障害の告知」）への FB') && messageStreamLines(fbev).includes('「朝の「おはよう」」の節に反映する') && !messageLine(mev).includes('への FB'), `brief fb: 行への FB の案内 ${messageLine(fbev)}`);
     assert(/^今朝のまとめ 12\/14\(月\)$/.test(briefTitle(nowMs)), `brief: 題に日付と曜日 ${briefTitle(nowMs)}`);
+  }
+  {
+    // 締め忘れ（終わった件に cos tell --closes を出し忘れる）を機械で拾う: 片付けの知らせ・Stop フック・見張りの unclosed
+    const d = '/tmp/cos-unclosed-x';
+    const T = (h, m = 0) => new Date(Date.UTC(2026, 11, 13, h, m)).toISOString();
+    const root = { id: 'm1', kind: 'message', title: '直して', status: 'read', chief: { dir: d }, createdAt: T(1), readAt: T(1, 1) };
+    const tell = { id: 't1', kind: 'tell', title: '始めました', status: 'read', replyTo: 'm1', chief: { dir: d }, createdAt: T(1, 5) };
+    const closesT = { id: 'c1', kind: 'tell', title: '終わりました', status: 'read', replyTo: 'm1', closes: true, chief: { dir: d }, createdAt: T(3) };
+    const askOpen = { id: 'q1', kind: 'ask', title: 'どれ？', status: 'open', replyTo: 'm1', chief: { dir: d }, createdAt: T(2) };
+    const w1 = { id: 'w1', replyTo: 'm1', state: 'closed', closedAt: T(2) };
+    const w2 = { id: 'w2', replyTo: 'm1', state: 'running' };
+    // 1. 片付けの時点で知らせる
+    assert(unclosedAfterClose([root, tell], [w1], w1)?.id === 'm1', 'unclosed: 締めでない tell だけのスレッドは、片付けで知らせる');
+    assert(unclosedAfterClose([root], [w1], w1)?.why === 'none', 'unclosed: 項目が1つも無いスレッドも知らせる');
+    assert(unclosedAfterClose([root, tell, closesT], [w1], w1) === null, 'unclosed: 締めの報告があれば知らせない');
+    assert(unclosedAfterClose([root, tell, askOpen], [w1], w1) === null, 'unclosed: 未対応の要返事があれば知らせない（続きが出ている）');
+    assert(unclosedAfterClose([root, tell], [w1, w2], w1) === null, 'unclosed: 同じ指示のほかの作業セッションが動いていれば知らせない');
+    assert(unclosedAfterClose([root, tell], [w1], { id: 'w3', state: 'closed' }) === null, 'unclosed: 元の指示の無い作業セッションでは知らせない');
+    const f1 = { id: 'f1', kind: 'message', title: '続き', status: 'read', replyTo: 'm1', chief: { dir: d }, createdAt: T(4) };
+    assert(unclosedAfterClose([root, closesT, f1], [], { id: 'w4', replyTo: 'f1', state: 'closed' })?.id === 'm1', 'unclosed: 続きの指示を元にした作業セッションは、スレッドの頭の指示で知らせる（締めた後の続きの指示で番が戻る）');
+    const line = unclosedNoticeLine({ id: 'm1', title: '直して' });
+    assert(line.includes('指示 m1「直して」がまだ締まっていない') && line.includes('cos tell --reply-to m1 --closes') && [...line.matchAll(UNCLOSED_NOTICE_RE)].map((m) => m[1]).join() === 'm1', `unclosed: 知らせの1行と、それを拾う形 ${line}`);
+    const acl = autoClosedLine({ id: 'w1', via: 'merged', branch: 'cos/w1', archive: '/a', unclosed: { id: 'm1', title: '直して' } });
+    assert(acl.includes('聞かずに片付けた') && acl.includes('指示 m1「直して」がまだ締まっていない') && !autoClosedLine({ id: 'w1', via: 'merged', branch: 'cos/w1', archive: '/a' }).includes('締まっていない'), 'unclosed: auto-closed の出来事の文に知らせを入れる');
+    // 2. Stop フック: ターンの記録から知らせを拾い、ターンの終わりまでに締めも続きも無ければ1回止める
+    const rec = (type, content, ts, extra = {}) => JSON.stringify({ type, timestamp: ts, message: { content }, ...extra });
+    const lines = [
+      rec('user', '前のターン', T(0)),
+      rec('user', [{ type: 'tool_result', content: [{ type: 'text', text: '注意: 指示 m0「前」がまだ締まっていない。' }] }], T(0, 1)),
+      rec('user', '片付けて', T(5)),
+      rec('assistant', [{ type: 'text', text: '片付けます' }], T(5, 1)),
+      rec('user', [{ type: 'tool_result', content: `片付けました: w1\n\n${line}` }], T(5, 2)),
+      rec('assistant', [{ type: 'text', text: '指示 x9「y」がまだ締まっていない（引用）' }], T(5, 3)),
+    ];
+    const recs = lastTurnRecords(lines);
+    assert(turnUnclosedNotices(recs).join() === 'm1' && turnStartMs(recs) === Date.parse(T(5)), `unclosed hook: このターンの user の記録の知らせだけ拾う ${turnUnclosedNotices(recs)}`);
+    const H = (o) => unclosedHookDecision({ ids: ['m1'], items: [root, tell], workers: [w1], sinceMs: Date.parse(T(5)), ...o });
+    const h1 = H({});
+    assert(h1 && h1.ids.join() === 'm1' && h1.reason.includes('指示 m1「直して」') && h1.reason.includes('--closes'), 'unclosed hook: 締めも続きも無ければ止める');
+    assert(H({ items: [root, tell, { ...closesT, createdAt: T(5, 4) }] }) === null, 'unclosed hook: ターンの中で締めの報告を出せば通す');
+    assert(H({ items: [root, tell, { ...tell, id: 't2', title: '続けます', createdAt: T(5, 4) }] }) === null, 'unclosed hook: ターンの中で続きの tell を出せば通す');
+    assert(H({ items: [root, { ...askOpen, status: 'answered', answer: { at: T(4) } }, { ...askOpen, id: 'q2', kind: 'todo', status: 'answered', answer: { at: T(5, 5) }, createdAt: T(5, 4) }] }) === null, 'unclosed hook: ターンの中で出したやること（答え済みでも）は続きとみなす');
+    assert(H({ workers: [w1, { id: 'w5', replyTo: 'm1', state: 'starting' }] }) === null, 'unclosed hook: 新しい spawn --reply-to（閉じていない作業セッション）があれば通す');
+    assert(H({ items: [root, { ...tell, createdAt: T(4) }] })?.ids.join() === 'm1', 'unclosed hook: ターンより前の tell は続きに数えない');
+    assert(H({ blocked: { m1: T(4) } }) === null, 'unclosed hook: 同じスレッドで二度止めない');
+    const base = { env: { COS_CHIEF: '1' }, input: {}, texts: ['終わり'], pending: [], isLiveBg: () => false, workers: [], moving: [] };
+    assert(stopHookDecision({ ...base, unclosedReason: h1.reason })?.includes('指示 m1') && stopHookDecision({ ...base, env: {}, unclosedReason: h1.reason }) === null && stopHookDecision({ ...base, input: { stop_hook_active: true }, unclosedReason: h1.reason }) === null, 'unclosed hook: CoS のセッションだけ・1ターンに1回');
+    // 3. 見張りの unclosed: CoS の番のまま、動いている作業セッションも未対応の項目も無い状態が hours 時間続いたら1回
+    const U = (items, o = {}) => unclosedThreads(items, d, { nowMs: Date.parse(T(9)), hours: 2, ...o });
+    assert(U([root, tell], { workers: [w1] }).map((x) => `${x.id}:${x.why}:${x.since}`).join() === `m1:tell:${T(2)}`, `unclosed watch: 締めでない tell のスレッドは、最後に片付けた時刻から数えて出す ${JSON.stringify(U([root, tell], { workers: [w1] }))}`);
+    assert(U([root, tell], { workers: [w1, w2] }).length === 0 && U([root, tell, askOpen]).length === 0 && U([root, tell, closesT]).length === 0, 'unclosed watch: 動いている作業セッション・未対応の項目・締めの報告があれば出さない');
+    assert(U([root, { ...tell, createdAt: T(8) }]).length === 0 && U([root, tell], { hours: 0 }).length === 0, 'unclosed watch: hours に満たなければ出さない・0 で見ない');
+    assert(U([root, tell], { nowMs: Date.parse(T(1, 5)) + 73 * 3600000 }).length === 0 && U([root, tell], { nowMs: Date.parse(T(1, 5)) + 30 * 3600000 }).length === 1, 'unclosed watch: 72 時間より古いものは出さない（古い tell の quiet の時間帯も出す）');
+    assert(U([root, tell], { notified: { m1: tell.createdAt } }).length === 0 && U([root, tell, { ...tell, id: 't3', createdAt: T(5) }], { notified: { m1: tell.createdAt } }).length === 1, 'unclosed watch: 1スレッドにつき1回・新しい項目が出たら数え直す');
+    assert(U([{ ...root, chief: { dir: '/tmp/elsewhere' } }, tell]).length === 0, 'unclosed watch: ほかの CoS のスレッドは出さない');
+    const ul = unclosedLine(U([root, tell])[0]);
+    assert(ul.includes('指示 m1「直して」') && ul.includes('--closes') && !/がまだ締まっていない/.test(ul) && alertFor({ event: 'unclosed', id: 'm1' }) === null, `unclosed watch: 案内の1行（Stop フックの拾う形ではない）・鳴らさない ${ul}`);
   }
   assert(watchStep({ events: [answeredEvent({ id: 'i1', kind: 'ask', title: 't', options: [], answer: { choice: null, text: 'はい', at: 'T' } })], retroNotify: false, timedOut: false }) === 'events', 'inbox: 答えが付いたら見張りが終わる');
   assert(watchStep({ events: [answeredEvent({ id: 'i2', kind: 'todo', title: 't', options: null, answer: { choice: 'cannot', text: '権限が無い', at: 'T' } })], retroNotify: false, timedOut: false }) === 'events' && answeredLine(answeredEvent({ id: 'i2', kind: 'todo', title: 't', options: null, answer: { choice: 'done', text: null, at: 'T' } })).includes('（やること）「t」にユーザーが答えた: done（やった）'), 'inbox: やることに答えが付いたら見張りが終わる');
@@ -6722,7 +6982,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos answer add "<質問の要約>" [--answer "<答えの要点>"]   ユーザーの質問に答えたら登録（読んだと言われるまで報告に並べる）
   cos answer read <ID...> | --all [--note 理由]   ユーザーが読んだ
   cos answer list [--all] [--json]
-  cos answer hook                           （CoS の Stop フック用）報告に未確認の回答が載っていない・「進めているもの」に印の無い項目があれば1回止める
+  cos answer hook                           （CoS の Stop フック用）報告に未確認の回答が載っていない・「進めているもの」に印の無い項目・片付けた件の元の指示の締め忘れがあれば1回止める
   cos alert "<件>" "<一言>" [--level urgent|info] [--window 分]
   cos approval-hook                         Claude Code のフックから呼ぶ（標準入力のフックの JSON）: 承認待ちを受け箱に出す・済んだら消す。選ぶのは受け箱の画面でユーザーだけ
                                             ユーザーの手が要る急ぎの件を音と通知で知らせる（同じ件は既定 10 分に1回・失敗しても終了コード 0）
