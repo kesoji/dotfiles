@@ -20,7 +20,7 @@ export function remotesFile(env = process.env) {
   return env.COS_INBOX_DIR ? join(resolve(env.COS_INBOX_DIR), '.remotes.json') : join(homedir(), '.cos', 'remotes.json');
 }
 
-// [{ "name": "banto", "url": "http://127.0.0.1:17788" }] を読む。形が違えば Error（どこが違うかの文）。
+// [{ "name": "home-mac", "url": "http://127.0.0.1:17788" }] を読む。形が違えば Error（どこが違うかの文）。
 export function parseRemotes(text) {
   const j = JSON.parse(text);
   if (!Array.isArray(j)) throw new Error('remotes.json は [{ "name", "url" }] の配列にしてください');
@@ -434,7 +434,7 @@ export async function selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSyn
     }
   };
   // 設定
-  assert(JSON.stringify(parseRemotes('[{"name":"banto","url":"http://127.0.0.1:17788/"}]')) === '[{"name":"banto","url":"http://127.0.0.1:17788"}]', 'remote: 設定を読む（末尾の / は落とす）');
+  assert(JSON.stringify(parseRemotes('[{"name":"home-mac","url":"http://127.0.0.1:17788/"}]')) === '[{"name":"home-mac","url":"http://127.0.0.1:17788"}]', 'remote: 設定を読む（末尾の / は落とす）');
   assert(throwsMsg(() => parseRemotes('{}')) && throwsMsg(() => parseRemotes('[{"name":"../x","url":"http://a"}]')) && throwsMsg(() => parseRemotes('[{"name":"a","url":"file:///x"}]'))
     && throwsMsg(() => parseRemotes('[{"name":"a","url":"http://a/api"}]')) && throwsMsg(() => parseRemotes('[{"name":"a","url":"http://u:p@a"}]'))
     && throwsMsg(() => parseRemotes('[{"name":"a","url":"http://a"},{"name":"a","url":"http://b"}]')), 'remote: 名前・URL の形が違う・重なる設定は断る');
@@ -446,23 +446,23 @@ export async function selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSyn
     assert(remotesFile({ COS_REMOTES_FILE: '/x/r.json' }) === '/x/r.json' && remotesFile({ COS_INBOX_DIR: '/x/inbox' }) === '/x/inbox/.remotes.json' && remotesFile({}).endsWith('/.cos/remotes.json'), 'remote: 設定の置き場所');
 
     // 印と書き換え
-    assert(JSON.stringify(splitRemote('@banto:20261212-0101-hub-a1b')) === '{"name":"banto","key":"20261212-0101-hub-a1b"}' && splitRemote('/Users/x') === null && splitRemote('20261212-x') === null && splitRemote(null) === null && splitRemote('@../x:y') === null, 'remote: 印を読む');
-    const it = remoteItem('banto', { id: 'i1', kind: 'tell', chief: { name: 'hub', dir: '/d' }, replyTo: 'm1', links: [{ href: 'file:///a.md', url: '/api/items/i1/links/0' }, { href: 'https://x', url: 'https://x' }], images: [{ url: '/api/items/i1/images/0' }], answer: { images: [{ url: '/api/items/i1/answer-images/0' }] } });
-    assert(it.id === '@banto:i1' && it.remote === 'banto' && it.chief.name === 'hub@banto' && it.chief.dir === '@banto:/d' && it.replyTo === '@banto:m1' && !('inReplyTo' in it)
-      && it.links[0].url === '/api/items/%40banto%3Ai1/links/0' && it.links[1].url === 'https://x' && it.images[0].url === '/api/items/%40banto%3Ai1/images/0' && it.answer.images[0].url === '/api/items/%40banto%3Ai1/answer-images/0', `remote: 項目の id・CoS・つながり・URL に印を付ける ${JSON.stringify(it)}`);
+    assert(JSON.stringify(splitRemote('@home-mac:20261212-0101-hub-a1b')) === '{"name":"home-mac","key":"20261212-0101-hub-a1b"}' && splitRemote('/Users/x') === null && splitRemote('20261212-x') === null && splitRemote(null) === null && splitRemote('@../x:y') === null, 'remote: 印を読む');
+    const it = remoteItem('home-mac', { id: 'i1', kind: 'tell', chief: { name: 'hub', dir: '/d' }, replyTo: 'm1', links: [{ href: 'file:///a.md', url: '/api/items/i1/links/0' }, { href: 'https://x', url: 'https://x' }], images: [{ url: '/api/items/i1/images/0' }], answer: { images: [{ url: '/api/items/i1/answer-images/0' }] } });
+    assert(it.id === '@home-mac:i1' && it.remote === 'home-mac' && it.chief.name === 'hub@home-mac' && it.chief.dir === '@home-mac:/d' && it.replyTo === '@home-mac:m1' && !('inReplyTo' in it)
+      && it.links[0].url === '/api/items/%40home-mac%3Ai1/links/0' && it.links[1].url === 'https://x' && it.images[0].url === '/api/items/%40home-mac%3Ai1/images/0' && it.answer.images[0].url === '/api/items/%40home-mac%3Ai1/answer-images/0', `remote: 項目の id・CoS・つながり・URL に印を付ける ${JSON.stringify(it)}`);
 
     // 中継の行き先
     const q = new URLSearchParams();
     assert(planForward('GET', '/api/items/i1', q, null) === null && planForward('POST', '/api/messages', q, { to: '/d' }) === null && planForward('GET', '/api/approvals', q, null) === null, 'remote: 手元のものは中継しない');
-    const pa = planForward('POST', '/api/items/%40banto%3Ai1/answer', q, { choice: 'a' });
-    assert(pa.remote === 'banto' && pa.path === '/api/items/i1/answer' && pa.kind === 'item', `remote: 答えは向こうの同じ API へ ${JSON.stringify(pa)}`);
-    assert(planForward('POST', '/api/items/%40banto%3Ai1/withdraw', q, {}).status === 404 && planForward('GET', '/api/items/%40banto%3Ai1/links/..%2F..', q, null).status === 404, 'remote: 決まった形でない呼び出しは中継しない');
-    const pm = planForward('POST', '/api/messages', q, { to: '@banto:/d', text: 'x', replyTo: '@banto:m1', briefLine: { item: '@banto:b1', line: 'read-1' } });
+    const pa = planForward('POST', '/api/items/%40home-mac%3Ai1/answer', q, { choice: 'a' });
+    assert(pa.remote === 'home-mac' && pa.path === '/api/items/i1/answer' && pa.kind === 'item', `remote: 答えは向こうの同じ API へ ${JSON.stringify(pa)}`);
+    assert(planForward('POST', '/api/items/%40home-mac%3Ai1/withdraw', q, {}).status === 404 && planForward('GET', '/api/items/%40home-mac%3Ai1/links/..%2F..', q, null).status === 404, 'remote: 決まった形でない呼び出しは中継しない');
+    const pm = planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: '@home-mac:m1', briefLine: { item: '@home-mac:b1', line: 'read-1' } });
     assert(pm.body.to === '/d' && pm.body.replyTo === 'm1' && pm.body.briefLine.item === 'b1' && pm.path === '/api/messages', 'remote: 指示の宛先・返事の相手の印を外す');
-    assert(planForward('POST', '/api/messages', q, { to: '@banto:/d', text: 'x', replyTo: 'local-1' }).status === 400 && planForward('POST', '/api/messages', q, { to: '@banto:/d', text: 'x', replyTo: '@other:m1' }).status === 400, 'remote: 手元・別の Mac の項目への返事を向こうの CoS へは送らない');
-    const pr = planForward('GET', '/api/chiefs/report', new URLSearchParams({ to: '@banto:/d', worker: 'w1', extra: 'http://evil' }), null);
+    assert(planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: 'local-1' }).status === 400 && planForward('POST', '/api/messages', q, { to: '@home-mac:/d', text: 'x', replyTo: '@other:m1' }).status === 400, 'remote: 手元・別の Mac の項目への返事を向こうの CoS へは送らない');
+    const pr = planForward('GET', '/api/chiefs/report', new URLSearchParams({ to: '@home-mac:/d', worker: 'w1', extra: 'http://evil' }), null);
     assert(pr.path === '/api/chiefs/report' && String(pr.query) === 'to=%2Fd&worker=w1', 'remote: 報告書は to・worker だけを渡す');
-    assert(planForward('POST', '/api/todos/done', q, { to: '@banto:/d', file: '/d/TODO.md', id: 'x', done: true }).body.to === '/d', 'remote: TODO の済も中継する');
+    assert(planForward('POST', '/api/todos/done', q, { to: '@home-mac:/d', file: '/d/TODO.md', id: 'x', done: true }).body.to === '/d', 'remote: TODO の済も中継する');
 
     // 2つのサーバー
     const { serveInbox, createItem, getItem, listItems } = await import('./inbox.mjs');
@@ -479,7 +479,7 @@ export async function selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSyn
     let remote = serveInbox({ dir: rDir, port: 0, uiDir: rDir, chiefs: () => [H] });
     await listen(remote);
     const rPort = remote.address().port;
-    const conf = { remotes: [{ name: 'banto', url: `http://127.0.0.1:${rPort}` }], error: null };
+    const conf = { remotes: [{ name: 'home-mac', url: `http://127.0.0.1:${rPort}` }], error: null };
     const local = serveInbox({ dir: lDir, port: 0, uiDir: lDir, chiefs: () => [], remotes: () => conf, remoteOpts: { timeoutMs: 800, retryMs: 300, log: () => {} } });
     await listen(local);
     const origin = `http://127.0.0.1:${local.address().port}`;
@@ -502,26 +502,26 @@ export async function selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSyn
       const ask = createItem(rDir, { kind: 'ask', chief: H, title: 'どちらにする？', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], links: [{ label: '報告書', href: `file://${join(cDir, 'report.md')}` }] });
       assert(await until(() => changes.length > 0), 'remote serve: 向こうの受け箱が変わったら手元の画面に change が届く');
       const items = (await get('/api/items')).json;
-      const ri = items.items.find((x) => x.id === `@banto:${ask.id}`);
-      assert(ri && ri.chief.name === 'hub@banto' && ri.chief.dir === `@banto:${cDir}` && items.counts.ask === 1 && items.waiting === 1 && items.chiefs.includes('hub@banto'), `remote serve: 向こうの項目が印つきで出る・件数に入る ${JSON.stringify(items).slice(0, 400)}`);
+      const ri = items.items.find((x) => x.id === `@home-mac:${ask.id}`);
+      assert(ri && ri.chief.name === 'hub@home-mac' && ri.chief.dir === `@home-mac:${cDir}` && items.counts.ask === 1 && items.waiting === 1 && items.chiefs.includes('hub@home-mac'), `remote serve: 向こうの項目が印つきで出る・件数に入る ${JSON.stringify(items).slice(0, 400)}`);
       const ch = (await get('/api/chiefs')).json.chiefs;
-      assert(ch.length === 1 && ch[0].name === 'hub@banto' && ch[0].remote.name === 'banto' && ch[0].remote.down === false && ch[0].remote.seenAt, `remote serve: 向こうの CoS が印つきで出る ${JSON.stringify(ch)}`);
+      assert(ch.length === 1 && ch[0].name === 'hub@home-mac' && ch[0].remote.name === 'home-mac' && ch[0].remote.down === false && ch[0].remote.seenAt, `remote serve: 向こうの CoS が印つきで出る ${JSON.stringify(ch)}`);
       const td = (await get('/api/todos')).json.chiefs;
-      assert(td.length === 1 && td[0].dir === `@banto:${cDir}` && td[0].files[0].todos.length === 1, 'remote serve: 向こうの TODO が出る');
+      assert(td.length === 1 && td[0].dir === `@home-mac:${cDir}` && td[0].files[0].todos.length === 1, 'remote serve: 向こうの TODO が出る');
       const link = await get(ri.links[0].url);
       assert(link.status === 200 && link.text === '# 報告\n', `remote serve: 向こうの項目のファイルのリンクを向こうのサーバー経由で開ける ${JSON.stringify(link)}`);
 
       // 答え・指示（画像つき）・TODO の済
       const an = await post(ri.links[0].url.replace(/links\/0$/, 'answer'), { choice: 'b', text: 'B で' });
       assert(an.status === 200 && an.json.id === ri.id && getItem(rDir, ask.id).answer?.choice === 'b' && getItem(rDir, ask.id).answer.text === 'B で', `remote serve: 向こうの項目に答えると向こうのファイルに入る ${JSON.stringify(an)}`);
-      assert((await post(`/api/items/${encodeURIComponent(ri.id)}/answer`, { choice: 'a' })).json.error.startsWith('banto: '), 'remote serve: 向こうの断りは Mac の名前を付けて返す');
+      assert((await post(`/api/items/${encodeURIComponent(ri.id)}/answer`, { choice: 'a' })).json.error.startsWith('home-mac: '), 'remote serve: 向こうの断りは Mac の名前を付けて返す');
       const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a4500000000049454e44ae426082', 'hex');
-      const msg = await post('/api/messages', { to: `@banto:${cDir}`, text: '向こうへの指示', images: [{ name: 'a.png', data: png.toString('base64') }] });
+      const msg = await post('/api/messages', { to: `@home-mac:${cDir}`, text: '向こうへの指示', images: [{ name: 'a.png', data: png.toString('base64') }] });
       const rm = listItems(rDir).items.find((x) => x.kind === 'message');
-      assert(msg.status === 200 && msg.json.id === `@banto:${rm?.id}` && rm.chief.dir === cDir && rm.images?.length === 1 && listItems(lDir).items.length === 0, `remote serve: 向こうの CoS 宛ての指示（画像つき）は向こうの受け箱に入り、手元には書かない ${JSON.stringify(msg)}`);
+      assert(msg.status === 200 && msg.json.id === `@home-mac:${rm?.id}` && rm.chief.dir === cDir && rm.images?.length === 1 && listItems(lDir).items.length === 0, `remote serve: 向こうの CoS 宛ての指示（画像つき）は向こうの受け箱に入り、手元には書かない ${JSON.stringify(msg)}`);
       const img = await fetch(`${origin}${msg.json.images[0].url}`);
       assert(img.status === 200 && img.headers.get('content-type') === 'image/png', 'remote serve: 向こうの指示の画像も開ける');
-      const tdone = await post('/api/todos/done', { to: `@banto:${cDir}`, file: join(cDir, 'TODO.md'), id: td[0].files[0].todos[0].id, done: true });
+      const tdone = await post('/api/todos/done', { to: `@home-mac:${cDir}`, file: join(cDir, 'TODO.md'), id: td[0].files[0].todos[0].id, done: true });
       assert(tdone.status === 200 && rf(join(cDir, 'TODO.md'), 'utf8').startsWith('- [x]'), `remote serve: 向こうの TODO を済にできる ${JSON.stringify(tdone)}`);
       assert((await post('/api/messages', { to: '@nowhere:/d', text: 'x' })).status === 404, 'remote serve: 設定に無い Mac へは中継しない');
 
@@ -530,8 +530,8 @@ export async function selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSyn
       const t0 = Date.now();
       const items2 = await get('/api/items');
       const ch2 = (await get('/api/chiefs')).json.chiefs;
-      assert(items2.status === 200 && items2.json.items.length === 0 && ch2[0].remote.down === true && ch2[0].name === 'hub@banto' && ch2[0].remote.seenAt && Date.now() - t0 < 3000, `remote serve: 向こうが止まると CoS を「つながらない」で出し、手元は待たずに返す ${JSON.stringify(ch2)}`);
-      assert((await post('/api/messages', { to: `@banto:${cDir}`, text: 'x' })).status === 502, 'remote serve: つながらない Mac への中継は 502');
+      assert(items2.status === 200 && items2.json.items.length === 0 && ch2[0].remote.down === true && ch2[0].name === 'hub@home-mac' && ch2[0].remote.seenAt && Date.now() - t0 < 3000, `remote serve: 向こうが止まると CoS を「つながらない」で出し、手元は待たずに返す ${JSON.stringify(ch2)}`);
+      assert((await post('/api/messages', { to: `@home-mac:${cDir}`, text: 'x' })).status === 502, 'remote serve: つながらない Mac への中継は 502');
       // 戻ったら、押し出しがつなぎ直して画面に知らせる
       remote = serveInbox({ dir: rDir, port: rPort, uiDir: rDir, chiefs: () => [H] });
       await listen(remote);

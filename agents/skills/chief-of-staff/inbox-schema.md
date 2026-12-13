@@ -313,11 +313,11 @@ CoS が `cos brief --file <JSON>` で出す、朝のまとめ。画面は一番�
 `~/.cos/remotes.json`（`COS_REMOTES_FILE` で差し替え。`COS_INBOX_DIR` を差し替えているときは `<受け箱>/.remotes.json`）に並べた受け箱を、手元のサーバーが取り込む。項目のファイルの形は変えていない（API の応答に印を付けるだけ）ので `v` は 1 のまま。
 
 ```json
-[{ "name": "banto", "url": "http://127.0.0.1:17788" }]
+[{ "name": "home-mac", "url": "http://127.0.0.1:17788" }]
 ```
 
 - `name` は `[A-Za-z0-9][A-Za-z0-9_-]{0,31}`・重ならないこと。`url` は `http(s)://<ホスト>:<ポート>` だけ（パス・クエリ・利用者名があれば設定ぜんぶを読まない）。読めない設定は取り込まず、サーバーの標準エラーに理由を出す。
-- **印**: 向こうの項目の `id` と CoS の `dir` に `@<name>:` を付ける（`@banto:20261212-0812-hub-1a2`・`@banto:/path/to/cos-hub`）。手元の `id` は英数字で始まり、`dir` は絶対パスなので重ならない。項目の `replyTo`・`inReplyTo`・`supersedes`・`supersededBy`・`briefLine.item`・まとめの行の `carriedTo`、作業セッションの `replyTo`、TODO の行の `items`・`talks` にも付ける。CoS の `name` は `<名前>@<name>`（手元の CoS と同じ名前でも、絞り込みと色が分かれる）。項目には `remote: "<name>"`、TODO の CoS には `remote` が足される。
+- **印**: 向こうの項目の `id` と CoS の `dir` に `@<name>:` を付ける（`@home-mac:20261212-0812-hub-1a2`・`@home-mac:/path/to/cos-hub`）。手元の `id` は英数字で始まり、`dir` は絶対パスなので重ならない。項目の `replyTo`・`inReplyTo`・`supersedes`・`supersededBy`・`briefLine.item`・まとめの行の `carriedTo`、作業セッションの `replyTo`、TODO の行の `items`・`talks` にも付ける。CoS の `name` は `<名前>@<name>`（手元の CoS と同じ名前でも、絞り込みと色が分かれる）。項目には `remote: "<name>"`、TODO の CoS には `remote` が足される。
 - `GET /api/items`: 手元と向こうの項目を混ぜ、未対応を種類・古い順、済んだものを新しい順に並べ直す。`counts`・`waiting`・`unreadMessages`・`skipped` は足し合わせ、`chiefs` は名前を合わせる。リンク・画像の `url` は `/api/items/<印つきの id>/…`（手元のサーバーが中継する）。
 - `GET /api/chiefs`: 向こうの CoS に `remote: { name, down, seenAt, error }` が足される。つながらないときは、最後に見えた CoS を `down: true`・`workers: []`・`unread: 0` で出す（一度も見えていなければ `name: "@<name>"` の1件）。`seenAt` は最後に向こうから返事があった時刻、`error` は理由。
 - `GET /api/todos`: 向こうの TODO を持つ CoS を後ろに足す（つながらなければ出さない）。
