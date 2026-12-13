@@ -299,9 +299,6 @@ main > .chiefs[hidden] { display: none; }
 .compose textarea { flex: 1; min-width: 14em; }
 .hint { color: var(--sub); font-size: 12.5px; margin: 6px 0 0; }
 .hint.warn { color: var(--ask); }
-#list-msg { margin-top: 10px; }
-.row.msg.pending > summary .state { color: var(--ask); }
-.row.msg > summary .state { color: var(--ok); }
 .body.plain { white-space: pre-wrap; margin: 0; }
 /* 指示から続いた項目の時系列（app.js の threadTimeline）: 時刻・種類・題・ユーザーの答え */
 .timeline { margin: 8px 0 0; padding: 0; list-style: none; font-size: 13px; border-left: 2px solid var(--line); }
@@ -335,51 +332,13 @@ main > .chiefs[hidden] { display: none; }
 .row > summary .t { order: 5; flex: 1 1 100%; min-width: 0; }
 .title a, .row > summary .t a { color: var(--accent); }
 
-/* 送った指示の行（app.js の msgRow）: 外側の article の中に、指示の1行（details）と、行の下のカード（手が要る項目）・1行（未読の読むだけ）。
-   答える場所はここだけ。番（data-turn）で目立ち方を変える: あなたの番＝左に橙の帯・CoS の番＝控えめ・完了と静かなもの＝下の畳みの中 */
-.rows > .msg-wrap { border-top: 1px solid var(--line); min-width: 0; }
-.rows > .msg-wrap:first-child { border-top: 0; }
-.msg-wrap > .row.msg { border-top: 0; }
-.msg-wrap[data-turn="you"] { box-shadow: inset 3px 0 0 var(--ask); background: color-mix(in srgb, var(--ask) 4%, var(--card)); }
-.msg-wrap[data-turn="cos"] > .row.msg:not([open]) > summary,
-.msg-wrap[data-turn="quiet"] > .row.msg:not([open]) > summary,
-.msg-wrap[data-turn="done"] > .row.msg:not([open]) > summary { padding-top: 5px; padding-bottom: 5px; }
-.msg-wrap[data-turn="cos"] > .row.msg > summary .t,
-.msg-wrap[data-turn="quiet"] > .row.msg > summary .t,
-.msg-wrap[data-turn="done"] > .row.msg > summary .t { color: var(--sub); font-size: 13.5px; }
-/* 送った指示の頭の行の本文（app.js の msgRow の .pv）: 閉じているあいだは最初の2行まで。2行に収まらないとき（.more）だけ、
-   2行目の途中から下へ透明にする（mask なので背景色はそのまま出る）。開いたら頭の行の本文は隠し、中の全文だけを出す。
-   前置きの印（☑ TODO・↩ 返事・▣ 画像）は本文の頭に並べる。開いたら ☑・↩ だけを頭の行に残し、残る印が無ければ .t ごと消す。 */
-.row.msg > summary .pv { white-space: pre-wrap; }
-.row.msg:not([open]) > summary .t { max-height: 2lh; overflow: hidden; }
-.row.msg:not([open]) > summary .t.more {
-  -webkit-mask-image: linear-gradient(to bottom, #000 1.15lh, transparent 2lh);
-  mask-image: linear-gradient(to bottom, #000 1.15lh, transparent 2lh);
-}
-.row.msg[open] > summary .pv, .row.msg[open] > summary .img-n { display: none; } /* 画像の枚数は、開くと中の縮小画像で分かる */
-.row.msg[open] > summary .t:not(:has(> :not(.pv, .img-n))) { display: none; }
-.row.msg[open] > summary:has(> .t > .todo-mark) { padding-bottom: 2px; }
-.msg-wrap[data-turn="cos"] .th-now, .msg-wrap[data-turn="done"] .th-now { font-weight: 400; }
-.msg-wrap.flash { outline: 2px solid var(--accent); outline-offset: -2px; }
-.msg-below { display: grid; gap: 8px; padding: 0 14px 12px 26px; }
-.msg-below > .card { box-shadow: 0 1px 2px rgb(0 0 0 / .04); }
-.msg-below > .card .reply-to { display: none; } /* 元の指示は真上の行に出ている */
-.msg-below > .row.compact { border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
-.msg-below > .row.compact > summary { padding-left: 10px; padding-right: 10px; }
-.row.compact { font-size: 13px; }
-.row.compact > summary { padding: 4px 14px; flex-wrap: nowrap; }
+/* 指示から続く小さい1行（未読の読むだけ。あなたの番の指示の下・指示の吹き出しの中） */
+.row.compact { font-size: 13px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+.row.compact > summary { padding: 4px 10px; flex-wrap: nowrap; }
 .row.compact > summary .who { flex: none; white-space: nowrap; font-size: 12px; }
 .row.compact > summary .t { order: 0; flex: 1 1 auto; min-width: 0; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row.compact.unread > summary .t, .row.compact[open] > summary .t { color: var(--ink); }
 .row.compact[open] > summary .t { white-space: normal; overflow-wrap: anywhere; }
-/* 完了・静かな指示の畳み（件数だけ。押すと開く） */
-.msg-fold { margin-top: 8px; }
-.msg-fold[hidden] { display: none; }
-.msg-fold > summary { list-style: none; cursor: pointer; font-size: 12.5px; color: var(--sub); padding: 4px 2px; }
-.msg-fold > summary::-webkit-details-marker { display: none; }
-.msg-fold > summary::before { content: "▸ "; }
-.msg-fold[open] > summary::before { content: "▾ "; }
-.msg-fold > .rows { margin-top: 4px; }
 .jump { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 0 9px; font-size: 12px; cursor: pointer; color: var(--accent); white-space: nowrap; }
 .jump:hover { border-color: var(--accent); }
 
@@ -469,17 +428,6 @@ main > .chiefs[hidden] { display: none; }
 .stat-l { font-size: 11px; color: var(--sub); letter-spacing: .04em; white-space: nowrap; }
 .stat-v { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .stat-v.none { color: var(--sub); }
-/* 詳細の凡例（状態の色の丸） */
-.member { position: relative; display: inline-flex; align-items: center; }
-.member .av { display: inline-block; border-radius: 50%; background: var(--st-idle); }
-.member.k-work .av { background: var(--st-work); }
-.member.k-wait .av { background: var(--st-wait); }
-.member.k-done .av { background: var(--st-done); }
-.member.k-stale .av { background: var(--st-stale); }
-.member.k-idle .av { background: color-mix(in srgb, var(--st-idle) 70%, var(--card)); }
-.member.mini .av { width: 10px; height: 10px; border: 0; }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 4px 0; font-size: 11.5px; color: var(--sub); }
-.legend .member { gap: 4px; }
 .pips { display: inline-flex; gap: 3px; align-items: center; }
 .pips i { width: var(--st-pip-size); height: var(--st-pip-size); border-radius: 50%; background: var(--st-pip); }
 .pips[data-level="high"] i { background: var(--st-pip-high); }
@@ -505,19 +453,22 @@ main > .chiefs[hidden] { display: none; }
 .week i.today { background: var(--st-star); }
 .week i.none { background: var(--st-track); }
 
-/* ───── 構成図（game.js の chiefMap）: あなた → CoS（ロードバランサー）→ 作業セッション（後ろのサーバー） ─────
-   ノードは HTML、線は .lb-wires（SVG）。向きは #chief-map の幅で決まる（広い＝左から右、720px 以下＝上から下）。
+/* ───── 構成図（game.js の paintChiefMap）: あなた → CoS（ロードバランサー）→ 送った指示（派生の木。作業セッションは行の右の札） ─────
+   ノードは HTML、線は .lb-wires（SVG）。向きは #chief-map の幅で決まる:
+     広い（1100px より広い）: あなた | CoS | 指示の木 を左から右へ
+     中くらい（721〜1100px）: あなたを上に置き、その下に CoS | 指示の木（あなた → CoS は縦の幹、CoS → 指示は横）。右の「あなたの番」が出ている 1440px の幅はここ
+     狭い（720px 以下）: 上から下へ。あなた → 字下げした CoS → さらに字下げした指示の木
+   向きは --lb-up（あなた → CoS）・--lb-down（CoS → 指示）の h／v で game.js の drawWires に伝える。親 → 派生した指示の線はいつも縦（--mt-trunk）。
    色・大きさ・線・動きはこの変数で差し替える。線の動き（流れ・点滅）は prefers-reduced-motion: no-preference のときだけ */
 :root {
-  --lb-you-w: 168px;              /* あなたのノードの幅（横向き） */
-  --lb-chief-w: 248px;            /* CoS のノードの幅 */
-  --lb-sv-w: 210px;               /* 作業セッションのノードの幅（右に詳細を出す） */
-  --lb-detail-gap: 10px;          /* 作業セッションのノード ↔ 右の詳細の間 */
-  --lb-sv-h: 26px;                /* 作業セッションのノードの高さ */
-  --lb-gap-you: 92px;             /* あなた ↔ CoS の間（線のラベルが入る） */
-  --lb-gap-sv: 56px;              /* CoS ↔ 作業セッションの間 */
-  --lb-row-gap: 16px;             /* CoS の枝と枝の間 */
-  --lb-indent: 56px;              /* 縦向きの字下げ */
+  --lb-you-w: 150px;              /* あなたのノードの幅（広い幅） */
+  --lb-chief-w: 224px;            /* CoS のノードの幅 */
+  --lb-gap-you: 64px;             /* あなた ↔ CoS の間（線のラベルが入る） */
+  --lb-gap-tree: 44px;            /* CoS ↔ 指示の木の間 */
+  --lb-row-gap: 22px;             /* CoS の枝と枝の間 */
+  --lb-indent: 40px;              /* 縦向きの字下げ */
+  --mt-indent: 28px;              /* 派生した指示の字下げ */
+  --mt-gap: 6px;                  /* 指示の行と行の間 */
   --lb-wire: var(--line);         /* 待機の線 */
   --lb-wire-on: var(--accent);    /* 見張り中の CoS への線 */
   --lb-wire-off: var(--st-sleep); /* 見張りなしの CoS への線（点線） */
@@ -525,19 +476,19 @@ main > .chiefs[hidden] { display: none; }
   --lb-flow-dash: 6 5;            /* 作業中の線の破線（線の長さ・すき間。合計を lb-flow の動く量と揃える） */
   --lb-flow-speed: 1.1s;
   --lb-blink-speed: 1.2s;
+  --mn-you-bg: color-mix(in srgb, var(--ask) 6%, var(--card)); /* あなたの番の指示の行 */
 }
 .lb-wrap { container: lbmap / inline-size; }
 .lb {
-  --lb-dir: h; --lb-trunk: 18px;
+  --lb-up: h; --lb-down: h; --lb-trunk: 18px; --mt-trunk: 14px;
   position: relative; display: grid; grid-template-columns: var(--lb-you-w) minmax(0, 1fr); column-gap: var(--lb-gap-you);
-  align-items: center; padding: 8px 2px 10px; font-size: 13px;
+  align-items: start; padding: 8px 2px 10px; font-size: 13px;
 }
 .lb-wires { position: absolute; inset: 0; pointer-events: none; overflow: visible; z-index: 0; }
 .lb-labels { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .lb-node { position: relative; z-index: 1; background: var(--card); border: 1px solid var(--line); min-width: 0; }
 .lb-tier { display: grid; gap: var(--lb-row-gap); min-width: 0; }
-.lb-branch { display: grid; grid-template-columns: var(--lb-chief-w) minmax(0, 1fr); column-gap: var(--lb-gap-sv); align-items: center; min-width: 0; }
-.lb-servers { display: grid; gap: 5px; justify-items: start; min-width: 0; }
+.lb-branch { display: grid; grid-template-columns: var(--lb-chief-w) minmax(0, 1fr); column-gap: var(--lb-gap-tree); align-items: start; min-width: 0; }
 
 /* あなた */
 .lb-you { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 8px 12px; border-radius: 10px; border-width: 1.5px; border-color: var(--ink); }
@@ -554,53 +505,106 @@ main > .chiefs[hidden] { display: none; }
 .lb-chief[data-watch="off"] .tag { filter: grayscale(1); }
 .lb-stats { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-top: 5px; }
 .lb-stats .retro-stat .bar { width: 64px; }
-.lb-legend { justify-content: flex-end; margin: 0 2px 2px; }
 
-/* 作業セッション（後ろのサーバー）。--k が状態の色。1行＝ノード＋右の詳細（.lb-row） */
-.lb-row { display: grid; grid-template-columns: var(--lb-sv-w) minmax(0, 1fr); column-gap: var(--lb-detail-gap); align-items: center; width: 100%; min-width: 0; }
-.lb-detail { min-width: 0; color: var(--sub); font-size: 12px; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lb-detail > * + * { margin-left: .7em; }
-.lb-detail .dt-id { color: var(--ink); font-weight: 600; }
-.lb-detail .dt-pending { flex: none; font-size: .85em; font-weight: 600; padding: 0 .4em; border-radius: 3px; color: var(--st-wait); background: color-mix(in srgb, var(--st-wait) 14%, transparent); white-space: nowrap; }
-.lb-detail .dt-direct { font-size: .85em; padding: 0 .35em; border: 1px solid currentColor; border-radius: 3px; color: var(--sub); }
-.lb-detail .dt-title { color: var(--ink); }
-.lb-detail .dt-marks { display: inline-flex; align-items: center; gap: 5px; vertical-align: -0.15em; cursor: default; }
-.lb-detail .dt-age { min-width: 2.9em; font-size: .92em; font-variant-numeric: tabular-nums; color: var(--sub); }
-.lb-detail .dt-age[data-age="days"] { opacity: .75; }
-.lb-detail .dt-age[data-age="old"] { opacity: .5; }
-/* 詳細の記号（game.js の agentGlyph・reportSteps）。大きさは文字に合わせる */
-.ag, .rp { display: inline-flex; flex: none; line-height: 0; }
-.ag svg { width: 1.2em; height: 1.2em; overflow: visible; }
-.rp svg { width: 3.2em; height: 1.2em; overflow: visible; }
-.ag-work { color: var(--st-work); }
-.ag-idle { color: var(--sub); }
-.ag-block { color: var(--st-wait); padding: 1px; border-radius: 4px; background: color-mix(in srgb, var(--st-wait) 18%, transparent); outline: 1px solid color-mix(in srgb, var(--st-wait) 55%, transparent); }
-.ag-gone { color: var(--sub); opacity: .8; }
-.rp { color: var(--sub); }
-.rp .off { opacity: .55; }
-.rp-done { color: var(--st-done); }
-.rp .q { color: var(--st-wait); }
-.rp .x { color: var(--danger); }
-.rp-none { opacity: .7; }
-.lb-legend .lg-g { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
-.lb-legend .lg-h { font-weight: 600; color: var(--ink); opacity: .7; }
-.lb-legend .lg-i { display: inline-flex; align-items: center; gap: 4px; }
-.lb-legend .lg-note { font-size: 11px; }
-.lb-legend { gap: 4px 22px; }
-.lb-server { --k: var(--st-idle); display: flex; align-items: center; gap: 6px; width: min(100%, var(--lb-sv-w)); min-height: var(--lb-sv-h); padding: 1px 8px; border-radius: 5px; font-size: 12px; line-height: 1.4; cursor: default; }
-.lb-server .led { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
-.lb-server .sv-name { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lb-server .sv-state { flex: none; color: var(--k); font-size: 11px; font-weight: 600; white-space: nowrap; }
-.lb-row > .lb-server { width: 100%; }
-.lb-server.k-work { --k: var(--st-work); }
-.lb-server.k-wait { --k: var(--st-wait); border-color: color-mix(in srgb, var(--st-wait) 60%, var(--line)); }
-.lb-server.k-done { --k: var(--st-done); border-color: color-mix(in srgb, var(--st-done) 45%, var(--line)); }
-.lb-server.k-stale { --k: var(--st-stale); border-color: color-mix(in srgb, var(--st-stale) 50%, var(--line)); }
-.lb-server.k-idle { color: var(--sub); }
-.lb-server.k-idle .led { background: transparent; border: 1.5px solid var(--k); }
-.lb-server.pending .sv-state { color: var(--st-wait); }
-.lb-server.empty { border-style: dashed; color: var(--sub); background: none; }
-.lb-server.empty .sv-name { font-weight: 400; }
+/* 指示の木（CoS の右の段）: 新しい指示 → 開いている木 → 完了・静か → 指示なし */
+.mt { display: grid; gap: var(--mt-gap); min-width: 0; container: mtree / inline-size; }
+.mt-head { position: relative; z-index: 1; min-width: 0; }
+.mt-head .compose-box { margin: 0; }
+.mt-head .compose textarea { border-style: dashed; }
+.mt-head .compose textarea:focus { border-style: solid; }
+.mt-new { width: 100%; text-align: left; font: inherit; font-size: 13px; color: var(--sub); background: transparent; border: 1.5px dashed var(--line); border-radius: 8px; padding: 6px 10px; cursor: text; }
+.mt-new:hover, .mt-new:focus-visible { border-color: var(--accent); color: var(--accent); }
+.mt-roots, .mt-kids { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--mt-gap); min-width: 0; }
+.mt-li { display: grid; gap: var(--mt-gap); min-width: 0; }
+.mt-kids { padding-left: var(--mt-indent); }
+.mt-below { display: grid; gap: 8px; padding-left: var(--mt-indent); min-width: 0; }
+.mt-below > .card { box-shadow: 0 1px 2px rgb(0 0 0 / .04); }
+.mt-below > .card .reply-to { display: none; } /* 元の指示は真上の行に出ている */
+.mt-fold { min-width: 0; }
+.mt-fold > summary { position: relative; z-index: 1; width: max-content; max-width: 100%; list-style: none; cursor: pointer; font-size: 12.5px; color: var(--sub); padding: 2px 10px; border: 1.5px dashed var(--line); border-radius: 8px; background: var(--bg); }
+.mt-fold > summary::-webkit-details-marker { display: none; }
+.mt-fold > summary::before { content: "▸ "; }
+.mt-fold[open] > summary::before { content: "▾ "; }
+.mt-fold > summary:hover { color: var(--ink); border-color: var(--sub); }
+.mt-fold > .mt-roots { margin-top: var(--mt-gap); padding-left: var(--mt-indent); }
+.mt-loose { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; width: max-content; max-width: 100%; font-size: 12px; color: var(--sub); background: var(--bg); padding-right: 4px; }
+
+/* 指示の行（.mn）: 番の札・本文の1行目・作業セッションの札・段階のバーと経過。押すと吹き出し */
+.mn {
+  position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 10px; row-gap: 2px;
+  min-width: 0; padding: 3px 8px 3px 4px; background: var(--card); border: 1.5px solid var(--line); border-radius: 8px; cursor: pointer;
+}
+.mn:hover { border-color: color-mix(in srgb, var(--sub) 55%, var(--line)); }
+.mn.wp-src { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent); }
+.mn-main { display: flex; align-items: center; gap: 8px; min-width: 0; font: inherit; font-size: 13.5px; color: inherit; text-align: left; background: none; border: 0; padding: 1px 2px; cursor: inherit; border-radius: 5px; }
+.mn-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mn-main .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mn-main .todo-mark, .mn-main .img-n { margin-right: 4px; }
+.mn-main .about-mark { max-width: 14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.mn-turn { flex: none; font-size: 11px; font-weight: 700; line-height: 1.6; border-radius: 4px; padding: 0 6px; white-space: nowrap; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.mn-ws { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; min-width: 0; }
+.mn-meta { display: inline-flex; align-items: center; gap: 8px; }
+.mn-meta .age { color: var(--sub); font-size: 11.5px; white-space: nowrap; min-width: 4.2em; text-align: right; font-variant-numeric: tabular-nums; }
+.mn-next { grid-column: 1 / -1; display: flex; gap: 8px; align-items: baseline; min-width: 0; padding-left: 4px; font-size: 12px; color: var(--sub); }
+.mn-next .k { flex: none; }
+.mn-next .nt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+/* 番で目立ち方を変える: あなたの番＝橙の枠と地・CoS が未読＝点線の枠・完了と静か＝薄く */
+.mn[data-turn="you"] { border-color: color-mix(in srgb, var(--ask) 45%, var(--line)); background: var(--mn-you-bg); }
+.mn[data-turn="you"] .mn-turn { color: #fff; background: var(--ask); }
+.mn[data-turn=""] { border-style: dashed; }
+.mn[data-turn=""] .mn-turn, .wp-mhead .mn-turn[data-turn=""] { color: var(--ask); background: var(--card); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ask) 45%, transparent); }
+.mn[data-turn="done"] .mn-turn, .wp-mhead .mn-turn[data-turn="done"] { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); }
+.mn[data-turn="quiet"] .mn-turn, .mn[data-turn="withdrawn"] .mn-turn,
+.wp-mhead .mn-turn[data-turn="quiet"], .wp-mhead .mn-turn[data-turn="withdrawn"] { color: var(--sub); background: var(--code); }
+.wp-mhead .mn-turn[data-turn="you"] { color: #fff; background: var(--ask); }
+.mn[data-turn="done"], .mn[data-turn="quiet"], .mn[data-turn="withdrawn"] { background: color-mix(in srgb, var(--card) 60%, var(--bg)); }
+.mn[data-turn="done"] .mn-main .t, .mn[data-turn="quiet"] .mn-main .t, .mn[data-turn="withdrawn"] .mn-main .t { color: var(--sub); }
+.mn[data-turn="withdrawn"] .pv { text-decoration: line-through; }
+
+/* 作業セッションの札（灯・ID・目立たせたい状態の一言）。--k が状態の色。押すと作業セッションの吹き出し */
+.wchip {
+  --k: var(--st-idle); position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 16em;
+  font: inherit; font-size: 11.5px; line-height: 1.5; color: var(--ink); background: var(--card); white-space: nowrap; cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--k) 45%, var(--line)); border-radius: 5px; padding: 0 6px;
+}
+.wchip:hover, .wchip.wp-src { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--card)); }
+.wchip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.wchip .led, .lb-legend .led { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--k); }
+.wchip .wc-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.wchip .wc-state { flex: none; color: var(--k); font-size: 11px; font-weight: 700; }
+.wchip.pending .wc-state { color: var(--st-wait); }
+.wchip.big { font-size: 12px; padding: 1px 8px; }
+.k-work { --k: var(--st-work); } .k-wait { --k: var(--st-wait); } .k-done { --k: var(--st-done); } .k-stale { --k: var(--st-stale); } .k-idle { --k: var(--st-idle); }
+.wchip.k-idle .led, .lb-legend .k-idle .led { background: transparent; border: 1.5px solid var(--k); }
+.wchip.k-idle { color: var(--sub); }
+.lb-legend { justify-content: flex-end; gap: 4px 14px; margin: 0 2px 2px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 4px 0; font-size: 11.5px; color: var(--sub); }
+.lb-legend .lg-i { display: inline-flex; align-items: center; gap: 5px; }
+
+/* 指示の段が細いとき（中くらいの幅で右の面が出ているなど）: 札と段階のバーを本文の下の行に回す */
+@container mtree (max-width: 600px) {
+  .mn { grid-template-columns: minmax(0, 1fr) auto; }
+  .mn-ws { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; padding-left: 4px; }
+  .mn-meta .steps { display: none; }
+}
+
+/* 中くらいの幅: あなたを上に横長で置き、その下に CoS | 指示の木。あなた → CoS は縦の幹から */
+@container lbmap (max-width: 1100px) {
+  .lb { --lb-up: v; grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
+  .lb-you { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 14px; justify-self: start; }
+  .lb-tier { padding-left: var(--lb-indent); }
+  .lb { --lb-chief-w: 200px; --lb-gap-tree: 36px; }
+}
+/* 狭い幅: 上から下へ。あなた → 字下げした CoS → さらに字下げした指示の木 */
+@container lbmap (max-width: 720px) {
+  .lb { --lb-down: v; }
+  .lb-you { justify-self: stretch; }
+  .lb-branch { grid-template-columns: minmax(0, 1fr); row-gap: 10px; }
+  .lb-chief { width: 100%; }
+  .mt { padding-left: var(--lb-indent); }
+  .lb { --mt-indent: 18px; --lb-indent: 30px; }
+}
+
 
 /* 線 */
 .wire { fill: none; stroke: var(--lb-wire); stroke-width: var(--lb-wire-w); stroke-linecap: round; }
@@ -612,6 +616,13 @@ main > .chiefs[hidden] { display: none; }
 .wire.k-stale { stroke: var(--st-stale); }
 .wire.k-idle { stroke: var(--lb-wire); }
 .wire.empty { stroke: var(--lb-wire); stroke-dasharray: 1 8; }
+/* CoS → 指示・親 → 派生した指示: あなたの番＝橙・作業中の札がある＝流れる破線（.k-work）・CoS が未読＝点線・CoS の番＝青の細い線・完了と静か＝薄い線 */
+.wire.m-you { stroke: var(--ask); stroke-width: calc(var(--lb-wire-w) + .5px); }
+.wire.m-sent { stroke: var(--accent); stroke-dasharray: 2 5; }
+.wire.m-cos { stroke: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.wire.m-dim { stroke: var(--line); }
+.wire.m-fold { stroke-dasharray: 1 6; }
+.wire.m-new { stroke: var(--line); stroke-dasharray: 4 4; }
 .lb-label {
   position: absolute; transform: translate(-50%, -50%); pointer-events: auto; cursor: default;
   min-width: 22px; padding: 0 6px; border-radius: 10px; text-align: center;
@@ -621,37 +632,8 @@ main > .chiefs[hidden] { display: none; }
 .lb-label[data-level="zero"] { color: var(--sub); border-color: var(--line); }
 .lb-label[data-level="high"] { color: #fff; background: var(--st-pip-high); border-color: var(--st-pip-high); }
 
-/* CoS を選んだとき: その枝を大きく。右の詳細は切らずに折り返す */
-.lb.big { --lb-chief-w: 300px; --lb-sv-w: 240px; --lb-sv-h: 34px; --lb-gap-sv: 72px; font-size: 14px; }
-.lb.big .lb-chief { font-size: 13.5px; padding: 10px 14px; }
-.lb.big .lb-server { padding: 4px 10px; font-size: 13px; column-gap: 8px; }
-.lb.big .lb-detail { font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
-.lb.big .lb-server .led { width: 10px; height: 10px; }
-.lb.big .lb-servers { gap: 8px; }
 
-/* 右に詳細を置く幅が足りないとき（図はまだ左から右）: 詳細はノードの下に折り返す */
-@container lbmap (max-width: 980px) {
-  .lb-row { grid-template-columns: minmax(0, 1fr); row-gap: 1px; }
-  .lb-row > .lb-server { width: min(100%, var(--lb-sv-w)); }
-  .lb-detail { white-space: normal; overflow-wrap: anywhere; padding-left: 4px; }
-}
-@container lbmap (max-width: 1100px) {
-  .lb.big .lb-row { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
-  .lb.big .lb-row > .lb-server { width: min(100%, var(--lb-sv-w)); }
-  .lb.big .lb-detail { padding-left: 4px; }
-}
 
-/* 狭い幅: 上から下へ。あなた → 字下げした CoS → さらに字下げした作業セッション（木の形） */
-@container lbmap (max-width: 720px) {
-  .lb { --lb-dir: v; grid-template-columns: minmax(0, 1fr); row-gap: 14px; }
-  .lb-you { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 14px; justify-self: stretch; }
-  .lb-tier { padding-left: var(--lb-indent); }
-  .lb-branch { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
-  .lb-chief { width: 100%; }
-  .lb-servers { padding-left: calc(var(--lb-indent) - 16px); }
-  .lb-server, .lb-row > .lb-server, .lb.big .lb-row > .lb-server { width: 100%; }
-  .lb-detail { padding-left: 16px; }
-}
 
 /* 送った指示の段階（送った → CoS が読んだ → 作業中 → 返事あり） */
 .steps { display: inline-flex; gap: 2px; align-items: center; align-self: center; }
@@ -665,8 +647,6 @@ main > .chiefs[hidden] { display: none; }
 .steps[data-turn="you"] i:nth-child(4) { background: var(--ask); }
 .steps[data-turn="done"] i:nth-child(n) { background: var(--ok); } /* :nth-child(n) は data-stage の塗りに勝つため */
 .steps[data-turn="quiet"] i:nth-child(n) { background: color-mix(in srgb, var(--sub) 45%, transparent); }
-.row.msg > summary .state { color: var(--sub); }
-.row.msg:has(.steps[data-turn="you"]) > summary .state { color: var(--ask); font-weight: 600; }
 .todo-mark { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 4px; font-size: 12px; color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
 .img-n { display: inline-block; margin-right: 6px; font-size: 12px; color: var(--sub); }
 
@@ -711,19 +691,14 @@ main > .chiefs[hidden] { display: none; }
   .tf-row > .tag { grid-column: 4; }
 }
 
-/* 狭い画面: 送った指示の段は行の終わりへ */
-@media (max-width: 520px) {
-  .steps { order: 6; }
-}
 
 /* 動き: 見張り中の心臓が脈打つ・作業中の灯が光る・クリアが増えたら星が跳ねる（減らす設定では動かさない） */
 @media (prefers-reduced-motion: no-preference) {
   .vital.on .heart::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--st-alive); animation: st-pulse 2.4s ease-out infinite; }
-  .lb-server.k-work .led { animation: st-glow 3s ease-in-out infinite; }
-  .ag-work svg { animation: ag-spin 1.6s linear infinite; }
+  .wchip.k-work .led { animation: st-glow 3s ease-in-out infinite; }
   .wire.k-work { animation: lb-flow var(--lb-flow-speed) linear infinite; }
   .wire.k-wait { animation: lb-blink var(--lb-blink-speed) ease-in-out infinite; }
-  .lb-server.k-wait .led { animation: lb-blink var(--lb-blink-speed) ease-in-out infinite; }
+  .wchip.k-wait .led { animation: lb-blink var(--lb-blink-speed) ease-in-out infinite; }
   .clear.bump .star { animation: st-bump .8s cubic-bezier(.3, 1.6, .5, 1); }
   .bar > i { transition: width .4s ease-out; }
   .tf-talk .talk { transition: opacity .12s; }
@@ -732,24 +707,17 @@ main > .chiefs[hidden] { display: none; }
 @keyframes st-glow { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--st-work) 0%, transparent); } 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-work) 35%, transparent); } }
 @keyframes st-bump { 0% { transform: scale(1); } 40% { transform: scale(1.6) rotate(20deg); } 100% { transform: scale(1); } }
 @keyframes lb-flow { from { stroke-dashoffset: 11; } to { stroke-dashoffset: 0; } }
-@keyframes ag-spin { to { transform: rotate(1turn); } }
 @keyframes lb-blink { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 
-/* ───── 構成図の作業セッションのポップアップ（wpop.js） ─────
-   箱と右の詳細の1行（.lb-row）がボタン。押すと #wpop（popover）が開く。広い幅は押した行の下に（anchor positioning。入らなければ上へ）、
-   狭い幅（640px 以下）は画面下からのシート。anchor positioning が使えないブラウザでは popover の既定どおり画面の真ん中に出る */
+/* ───── 構成図の吹き出し（wpop.js）: 作業セッションの札・指示の行を押すと #wpop（popover）が開く ─────
+   広い幅は押したものの下に（anchor positioning。入らなければ上へ）、狭い幅（640px 以下）は画面下からのシート。
+   anchor positioning が使えないブラウザでは popover の既定どおり画面の真ん中に出る */
+.wp-src { anchor-name: --wpop; }
 :root {
   --wp-w: 560px;          /* ポップアップの幅（広い幅） */
   --wp-max-h: min(72vh, 680px);
   --wp-sheet-max-h: 85vh; /* 狭い幅のシートの高さの上限 */
 }
-.lb-li { width: 100%; min-width: 0; }
-button.lb-row { font: inherit; color: inherit; text-align: left; background: none; border: 0; padding: 2px; margin: -2px; border-radius: 7px; cursor: pointer; }
-button.lb-row .lb-server { cursor: inherit; }
-button.lb-row:hover .lb-server, button.lb-row.wp-src .lb-server { border-color: var(--accent); }
-button.lb-row:hover .lb-detail .dt-title { text-decoration: underline; text-underline-offset: 2px; }
-button.lb-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transparent); anchor-name: --wpop; }
 
 .wpop {
   width: min(var(--wp-w), calc(100vw - 24px)); max-height: var(--wp-max-h); overflow: auto; overscroll-behavior: contain;
@@ -788,9 +756,22 @@ button.lb-row.wp-src { background: color-mix(in srgb, var(--accent) 9%, transpar
 .wp-l { color: var(--sub); margin: 4px 0 0; }
 .wp-tells { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; }
 .wp-tells .jump { white-space: normal; text-align: left; }
+/* 指示の吹き出し: 頭に番の札・段階・送った時刻、その下に本文の全文・派生・作業セッション */
+.wp-mhead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.wp-mhead .state { font-size: 12px; }
+.wp-mhead .wp-at { margin-left: auto; }
+.wp-head .th-now { display: block; margin-top: 4px; }
+.wp-marks { margin: 0; }
+.wp-body { font-size: 14px; overflow-wrap: anywhere; }
+.wp-sum .derive-line { margin: 0; }
+.wp-ws { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12.5px; }
+.wp-wsi { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.wp-wst { color: var(--sub); }
+.wp-foot .timeline { margin-top: 10px; }
+.wp-foot > .reply-line { margin: 10px 0 0; }
 .row.flash, .card.flash { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (prefers-reduced-motion: no-preference) {
-  .card.flash, .row.flash, .msg-wrap.flash, .tl-item.flash { animation: wp-flash 1.8s ease-out; }
+  .card.flash, .row.flash, .mn.flash, .tl-item.flash { animation: wp-flash 1.8s ease-out; }
   .wpop:popover-open { animation: wp-in .14s ease-out; }
 }
 @keyframes wp-flash { 0%, 35% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 28%, transparent); } 100% { box-shadow: 0 0 0 0 transparent; } }
@@ -1131,9 +1112,7 @@ main > .approvals { flex: 1 1 100%; min-width: 0; margin-top: 10px; display: gri
 @keyframes ap-bar-in { from { opacity: 0; transform: translateY(-4px); } }
 @media (prefers-reduced-motion: reduce) { .ap-bar { animation: none; } }
 
-/* 指示の派生（derivedFrom）: 頭の行の印・行を開いた中の「派生元」「ここから派生」・つながりの木 */
-.derive-mark { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); max-width: 18em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-.derive-n { display: inline-block; margin-right: 6px; font-size: 12px; color: var(--accent); }
+/* 指示の派生（derivedFrom）: 指示の吹き出しの中の「派生元」「ここから派生」（木そのものは構成図。「構成図」の節） */
 .reply-line .derive-btn { margin-left: 6px; }
 .reply-line .derive-btn:first-child { margin-left: 0; }
 .derive-line { margin: 6px 0; font-size: 12.5px; color: var(--sub); }
@@ -1141,22 +1120,3 @@ main > .approvals { flex: 1 1 100%; min-width: 0; margin-top: 10px; display: gri
 .derive-by { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11.5px; color: var(--sub); border: 1px solid var(--line); }
 .link-btn { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-align: left; }
 .link-btn:hover { text-decoration: underline; }
-.msg-tree > #msg-tree-body { margin: 4px 0 0; }
-.dt-range { display: flex; gap: 6px; margin: 2px 0 6px; }
-.dt-range .chip { font-size: 12px; }
-.dtree, .dtree ul { list-style: none; margin: 0; padding: 0; }
-.dtree ul { margin-left: 14px; padding-left: 10px; border-left: 1px solid var(--line); }
-.dtree li { margin: 2px 0; }
-.dt-node { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; width: 100%; min-width: 0; border: 1px solid var(--line); border-left-width: 3px; border-radius: 6px; background: var(--card); padding: 4px 8px; font: inherit; font-size: 13px; color: inherit; text-align: left; cursor: pointer; }
-.dt-node:hover { border-color: var(--accent); }
-.dt-node .dt-turn { font-size: 11.5px; font-weight: 600; white-space: nowrap; }
-.dt-node .dt-t { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
-.dt-node .dt-at { font-size: 11.5px; color: var(--sub); white-space: nowrap; }
-.dt-node[data-turn="you"] { border-left-color: var(--ask); }
-.dt-node[data-turn="you"] .dt-turn { color: var(--ask); }
-.dt-node[data-turn="cos"] { border-left-color: var(--accent); }
-.dt-node[data-turn="cos"] .dt-turn { color: var(--accent); }
-.dt-node[data-turn="done"] { border-left-color: var(--ok); }
-.dt-node[data-turn="done"] .dt-turn { color: var(--ok); }
-.dt-node[data-turn="done"] .dt-t, .dt-node[data-turn="quiet"] .dt-t { color: var(--sub); }
-.dt-node[data-turn="quiet"] .dt-turn { color: var(--sub); font-weight: 400; }

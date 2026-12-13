@@ -123,7 +123,7 @@ const webNotify = (() => {
       if (!document.getElementById(`item-${t.id}`)) clearViewFilters();
       if (document.getElementById(`item-${t.id}`)) return jumpToItem(t.id);
       const root = rootOf(t.id);
-      if (root && document.getElementById(`msg-${root}`)) return jumpToTalk(root);
+      if (root && msgById(root)) return jumpToItem(t.id); // 指示のスレッドの中: 図の指示の行へ（あなたの番でなければ吹き出しを開いて、その中の項目へ）
       if (t.soft) return undefined; // 急ぎの知らせから: カードがまだ無ければ画面を前に出すだけ
       return jumpToItem(t.id); // 見つからなければ「いまの列に出ていません」
     }

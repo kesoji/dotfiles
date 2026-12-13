@@ -78,7 +78,7 @@ function ytTodo(r, opt = {}) {
       t.done ? null : h('button', { class: 'yt-btn talk', type: 'button', text: '話す', title: 'この TODO について CoS と話す（指示の入力欄に、この行が入る）', onclick: () => compose.talkAbout(r) })));
 }
 
-// 受け箱の項目（要返事・やること）1つのカード。押すとそのカードへ（指示から続くものは「送った指示」の行の中、それ以外は下の列）
+// 受け箱の項目（要返事・やること）1つのカード。押すとそのカードへ（指示から続くものは構成図のあなたの番の指示の下、それ以外は下の列）
 function ytItem(x) {
   const go = () => jumpToItem(x.id);
   return h('button', { class: `yt-card yt-item k-${x.kind}${isStale(x) ? ' stale' : ''}`, type: 'button', title: `${KIND_JA[x.kind]}: ${x.title}（押すとカードへ）`, onclick: go },

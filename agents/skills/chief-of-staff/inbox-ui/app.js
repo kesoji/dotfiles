@@ -16,13 +16,13 @@ const state = {
   openRows: new Set(), // この画面で開いた1行の項目（読むだけ・済んだもの）の id。既読になって行が作り直されても開いたまま保つ（読み直すまで）
   kept: new Set(), // 既読になって、薄くなっている途中の「読むだけ」（fade.js の makeFader が出し入れする。消えるまで列・スレッドに残す）
   openBodies: new Set(), // 長い本文を全部開いている項目の id（描き直しても開閉を保つ）
-  openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string' && !x.startsWith('thread:')) : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id・`msg:指示の id`＝送った指示の行）。localStorage に覚える
-  derive: null, // 指示の派生の森（thread.js の deriveForest。render のたびに作り直す）
-  treeRange: load('cos-inbox-tree-range') === 'today' ? 'today' : 'week', // つながりの木の期間（今日・この7日）
+  openCards: (() => { try { const v = JSON.parse(load('cos-inbox-open-cards') || '[]'); return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string' && !x.startsWith('thread:') && !x.startsWith('msg:')) : []); } catch { return new Set(); } })(), // 開いているカードの key（項目の id・作業セッションの質問の id）。localStorage に覚える
+  derive: null, // 指示の派生の森（thread.js の deriveForest。render のたびに作り直す。構成図の指示の木）
+  homes: null, // 作業セッションの家（game.js の workerHomes。render のたびに作り直す）
   threads: new Map(), // 指示の id → スレッド（thread.js の buildThreads。render のたびに作り直す）
   busy: new Set(),
   chiefs: [], // GET /api/chiefs（記録されている CoS と状況）
-  compose: { to: '', text: '', sending: false, images: [], todo: null }, // 指示の書きかけ（to は CoS の dir。images は貼った画像・todo は「話す」で選んだ TODO の行）
+  compose: { to: load('cos-inbox-compose-to') || '', text: '', sending: false, images: [], todo: null }, // 指示の書きかけ（to は宛先の CoS の dir＝入力欄を置く木。images は貼った画像・todo は「話す」で選んだ TODO の行）
   todos: [], // GET /api/todos の chiefs（TODO ファイルを持つ CoS と、その行）
   todosLoaded: false,
   today: '', // サーバーの今日（YYYY-MM-DD）
@@ -538,7 +538,8 @@ function row(item, compact = false) {
 }
 
 // ───── スレッド（1つの指示から続く項目のまとまり。thread.js の buildThreads） ─────
-// 答える場所は「送った指示」の行の中だけ（msgRow）。手が要る項目（要返事・確認依頼・やること）はカード、未読の読むだけは1行で、その行の下に出す。
+// 答える場所は構成図の指示の木の中だけ（game.js）。あなたの番の指示は、行のすぐ下に手が要る項目（要返事・確認依頼・やること）のカードと未読の読むだけの1行を出す。
+// ほかの指示の未読の読むだけは、行を押した吹き出し（wpop.js）に出す。
 const CARD_OF = { ask: askCard, review: reviewCard, todo: todoCard };
 
 // ───── スレッドへの返事（続きの指示） ─────
@@ -694,8 +695,8 @@ function nowLine(root) {
   return text ? h('span', { class: `th-now turn-${stateOf(root).turn}`, text }) : null;
 }
 // 指示から続いた項目を古い順に1行ずつ: 時刻・種類・題・ユーザーの答え。取り下げは薄く、締めの報告には印。
-// 済んだ項目は押すと本文が開く（id は item-<id>。構成図のポップアップ・TODO の行から飛べる）。
-// 手が要る項目と未読の読むだけは、行の下にカード・1行で出ているので、ここでは開かない（同じ本文を2か所に出さない）。
+// 済んだ項目は押すと本文が開く（id は item-<id>。構成図の吹き出し・TODO の行から飛べる）。指示の吹き出し（wpop.js）の中に出す。
+// 手が要る項目と未読の読むだけは、行の下・吹き出しの上にカード・1行で出ているので、ここには並べない（同じ本文を2か所に出さない）。
 function threadTimeline(id) {
   const log = threadLog(state.items, id);
   if (!log.length) return null;
@@ -727,59 +728,7 @@ function threadTimeline(id) {
 const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ' };
 const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
 
-// 閉じた指示の行の本文（.pv）が2行に収まらないときだけ、.t に more を付けて2行目の途中から薄くする（style.css）。
-// 幅が変わると折り返しも変わるので、ResizeObserver で測り直す。1行で収まる本文は薄くしない（続きが無いのに押せそうに見せない）。
-const pvMeasure = typeof ResizeObserver === 'function' ? new ResizeObserver((es) => {
-  for (const e of es) {
-    const t = e.target;
-    if (!t.isConnected) { pvMeasure.unobserve(t); continue; }
-    if (t.closest('details[open]')) continue; // 開いているあいだは本文を出していないので測らない（閉じると大きさが変わって、また来る）
-    t.classList.toggle('more', t.scrollHeight > t.clientHeight + 1);
-  }
-}) : null;
-
-// 送った指示の1行。開くと全文と、CoS の返事（--reply-to で出された項目）の時系列。
-// 閉じているあいだは題の代わりに本文そのものを出し、2行目の途中から下へ薄くする（続きがあると見て分かる）。
-// 開いたら頭の行の本文は隠し、中に全文を1回だけ出す（題として1行目を重ねない）。
-// 頭の行に段階のバー（送った → CoS が読んだ → 作業中 → 返事あり。game.js の paintSteps が touch で進める）。
-// 行の下（閉じていても見える）に、この指示から続く手が要る項目のカードと、未読の読むだけの1行を出す。答える場所はここだけ（列には出さない）。
-// 外側は article（id は msg-<id>）。番（data-turn）で目立ち方を変える（style.css の .msg-wrap）。
-function msgRow(item) {
-  const t = state.threads.get(item.id);
-  const replies = repliesOf(item.id);
-  const parts = []; // [要素, 項目の id]（touchMsg が経過・既読の印を進める）
-  const part = (el, x) => { parts.push([el, x.id]); return el; };
-  const key = `msg:${item.id}`;
-  const tl = h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, aboutMark(item), deriveMark(item), deriveCount(item), item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, h('span', { class: 'pv', text: item.body || item.title }));
-  if (pvMeasure) pvMeasure.observe(tl);
-  const det = h('details', { class: 'row msg', open: state.openCards.has(key) },
-    h('summary', {},
-      h('span', { class: 'who' }, '→ ', chiefTag(item.chief.name)),
-      tl,
-      stepsBar(),
-      h('span', { class: 'state' }),
-      h('span', { class: 'age' }),
-      replies.length && !shownBelow(item, t) ? nowLine(item) : null),
-    h('div', { class: 'inner' },
-      h('p', { class: 'body plain', text: item.body || item.title }),
-      sentThumbs(item),
-      deriveBlock(item),
-      threadTimeline(item.id),
-      // 下に項目が出ていれば、「返事する」はそちらの1つにする。「派生させる」は指示の行にだけ付く
-      h('p', { class: 'reply-line' }, t && (t.focus.length || t.unread.length) ? null : replyButton(item), deriveButton(item))));
-  det.addEventListener('toggle', () => {
-    if (det.open === state.openCards.has(key)) return;
-    if (det.open) state.openCards.add(key); else state.openCards.delete(key);
-    saveOpenCards();
-  });
-  const below = t && (t.focus.length || t.unread.length)
-    ? h('div', { class: 'msg-below' }, t.unread.map((x) => part(row(x, true), x)), t.focus.map((x) => part(CARD_OF[x.kind](x), x)))
-    : null;
-  const el = h('article', { class: 'msg-wrap', id: `msg-${item.id}`, 'data-turn': msgTurn(item) }, det, below);
-  el._parts = parts;
-  return el;
-}
-// スレッドに属さない項目への返事から始まった指示の、相手の項目の印（頭の行の題の前）
+// スレッドに属さない項目への返事から始まった指示の、相手の項目の印（図の指示の行の本文の前・吹き出し）
 function aboutMark(item) {
   if (item.replyTo || !item.inReplyTo) return null;
   const x = state.items.find((y) => y.id === item.inReplyTo);
@@ -800,19 +749,8 @@ function openDeriveModal(root) {
     placeholder: '別の件として書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V かドラッグ）', label: '派生させる指示', extra: { derivedFrom: root.id },
   });
 }
-// 頭の行の題の前: 派生元の題（押すと行が開き、中の「派生元」から飛べる）
-function deriveMark(item) {
-  if (!item.derivedFrom) return null;
-  const src = msgById(item.derivedFrom);
-  return h('span', { class: 'todo-mark derive-mark', title: `「${src ? src.title : item.derivedFrom}」から派生${item.derivedBy === 'chief' ? '（CoS がつないだ）' : ''}`, text: `⤷ ${src ? src.title : item.derivedFrom}` });
-}
-// 頭の行の題の後ろ: ここから派生した指示の数
-function deriveCount(item) {
-  const n = derivedKids(item.id).length;
-  return n ? h('span', { class: 'derive-n', title: `ここから派生した指示 ${n} 件`, text: `⑂${n}` }) : null;
-}
 const jumpBtn = (x) => h('button', { class: 'link-btn', type: 'button', text: x.title, title: '押すとその指示へ', onclick: () => jumpToTalk(x.id) });
-// 行を開いた中: 派生元（CoS がつないだなら印と「外す」）と、ここから派生した指示
+// 指示の吹き出しの中: 派生元（CoS がつないだなら印と「外す」）と、ここから派生した指示
 function deriveBlock(item) {
   const kids = derivedKids(item.id);
   const src = item.derivedFrom ? msgById(item.derivedFrom) : null;
@@ -824,69 +762,11 @@ function deriveBlock(item) {
     kids.length ? h('p', {}, `ここから派生 ${kids.length} 件: `, kids.flatMap((k, i) => [i ? '・' : null, jumpBtn(k)])) : null);
 }
 
-// ───── 指示のつながりの木（送った指示の下に畳んで置く。今日・この7日の指示を、派生で枝分かれした木で並べる） ─────
-const TURN_JA = { you: 'あなたの番', cos: 'CoS の番', done: '完了', quiet: '静か' };
-function nodeTurn(m) {
-  if (!repliesOf(m.id).length) return 'cos';
-  return stateOf(m).turn;
-}
-function treeNode(m, showChief) {
-  const turn = nodeTurn(m);
-  const kids = derivedKids(m.id);
-  return h('li', {},
-    h('button', { class: 'dt-node', type: 'button', 'data-turn': turn, title: '押すとその指示へ', onclick: () => jumpToTalk(m.id) },
-      h('span', { class: 'dt-turn', text: TURN_JA[turn] || turn }),
-      h('span', { class: 'dt-t', text: m.title }),
-      m.derivedBy === 'chief' ? h('span', { class: 'derive-by', text: 'CoS がつないだ' }) : null,
-      showChief ? chiefTag(m.chief.name) : null,
-      h('span', { class: 'dt-at', text: when(m.createdAt) })),
-    kids.length ? h('ul', {}, kids.map((k) => treeNode(k, showChief))) : null);
-}
-let treeSig = '';
-function paintDeriveTree(seen) {
-  const box = $('msg-tree');
-  const F = state.derive;
-  const range = state.treeRange === 'today' ? 'today' : 'week';
-  const d = new Date(); d.setHours(0, 0, 0, 0);
-  const since = range === 'today' ? d.getTime() : d.getTime() - 6 * 86400000;
-  const weekSince = d.getTime() - 6 * 86400000;
-  const branched = (r) => derivedKids(r.id).length > 0;
-  const weekRoots = forestSince(F, weekSince).filter(seen);
-  // 派生が1つも無ければ、送った指示の一覧と同じものになるので出さない
-  box.hidden = !weekRoots.some(branched);
-  if (box.hidden) return;
-  const roots = forestSince(F, since).filter(seen).reverse(); // 新しい木を上に
-  const showChief = !state.filter;
-  const sig = JSON.stringify([range, showChief, roots.map((r) => r.id), F.nodes.map((m) => [m.id, m.title, m.derivedFrom || null, m.derivedBy || null, nodeTurn(m), when(m.createdAt)])]);
-  $('msg-tree-n').textContent = `${weekRoots.filter(branched).length}`;
-  if (sig === treeSig) return;
-  treeSig = sig;
-  const pick = (r, label) => h('button', { class: 'chip', type: 'button', 'aria-pressed': String(range === r), text: label, onclick: () => { state.treeRange = r; save('cos-inbox-tree-range', r); render(); } });
-  $('msg-tree-body').replaceChildren(
-    h('div', { class: 'dt-range' }, pick('today', '今日'), pick('week', 'この7日')),
-    roots.length ? h('ul', { class: 'dtree' }, roots.map((r) => treeNode(r, showChief))) : h('p', { class: 'col-none', text: 'なし' }));
-}
-
-// いまの番の1行が指す項目が、行の下にカードか1行で出ているか（出ていれば番の1行は出さない＝同じ題を2回並べない）
-function shownBelow(item, t) {
-  const s = stateOf(item);
-  return Boolean(t && s.item && [...t.focus, ...t.unread].some((x) => x.id === s.item.id));
-}
 // 行の番（目立ち方に使う）: you・cos・done・quiet、続きがまだ無く CoS も読んでいなければ ''
 function msgTurn(item) {
   if (!repliesOf(item.id).length) return item.status === 'open' ? '' : 'cos';
   return stateOf(item).turn;
 }
-function touchMsg(el, item) {
-  touch(el.querySelector('details.row.msg'), item);
-  el.classList.toggle('pending', item.status === 'open');
-  for (const [pe, id] of el._parts) {
-    const x = state.items.find((y) => y.id === id);
-    if (x) touch(pe, x);
-  }
-}
-const msgSig = (x) => { const t = state.threads.get(x.id); return JSON.stringify([x.id, x.body, x.chief.name, x.todoLine || null, x.inReplyTo || null, x.inReplyTo ? state.items.find((y) => y.id === x.inReplyTo)?.title ?? null : null, (x.images || []).length, repliesOf(x.id).map((r) => [r.id, r.title, r.body, r.status, r.answer, r.closes || false]), t ? [t.focus.map(cardSig), t.unread.map(rowSig)] : null, nowText(x), msgTurn(x), x.derivedFrom || null, x.derivedBy || null, x.derivedFrom ? msgById(x.derivedFrom)?.title ?? null : null, derivedKids(x.id).map((k) => [k.id, k.title])]); };
-
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };
 const workerStatusText = (w) => (w.state !== 'running' ? w.state : (WORKER_STATUS[w.status] || w.status || '?'));
 const staleDays = (w) => (w.staleDone != null ? Math.floor(w.staleDone / 86400000) : null);
@@ -989,11 +869,11 @@ const COMPOSE_EXAMPLES = [
 ];
 const compose = (() => {
   const c = state.compose;
-  const to = h('select', { id: 'compose-to', 'aria-label': '宛先の CoS', onchange: () => { c.to = to.value; sync(); } });
   const send = h('button', { class: 'btn primary', type: 'submit', text: '送る', title: `Enter か ${MOD_ENTER} でも送れる` });
   const pics = imagePicker({ list: c.images, onchange: () => sync(), onerror: showError });
   const text = autoText({ placeholder: '', label: 'CoS への指示', oninput: (v) => { c.text = v; sync(); }, onsubmit: () => form.requestSubmit() });
-  const target = () => (state.filter ? state.chiefs.find((x) => x.name === state.filter) : state.chiefs.find((x) => x.dir === c.to));
+  // 宛先: 絞り込んだ CoS、無ければ選んだ CoS（入力欄を置いた木）、それも無ければ最初の CoS
+  const target = () => (state.filter ? state.chiefs.find((x) => x.name === state.filter) : state.chiefs.find((x) => x.dir === c.to) || state.chiefs[0]) || null;
   const todoChip = h('p', { class: 'todo-link', hidden: true });
   const examples = h('p', { class: 'examples' }, h('span', { class: 'ex-l', text: '例:' }), COMPOSE_EXAMPLES.map(([label, body]) => h('button', {
     type: 'button', class: 'ex', text: label, title: body,
@@ -1031,20 +911,13 @@ const compose = (() => {
         c.sending = false; sync(); refresh();
       }
     },
-  }, to, text, pics.button, send);
+  }, text, pics.button, send);
   pics.attach(text, $('compose-box'));
-  // 宛先の選択肢と見出しを今の絞り込みに合わせる（入力中の文字には触らない）
+  // 宛先の見出しを今の宛先に合わせる（入力中の文字には触らない）
   function update() {
-    const want = JSON.stringify(state.chiefs.map((x) => [x.dir, x.name]));
-    if (to.dataset.sig !== want) {
-      to.dataset.sig = want;
-      to.replaceChildren(h('option', { value: '', text: '宛先を選ぶ…' }), ...state.chiefs.map((x) => h('option', { value: x.dir, text: x.name })));
-      to.value = state.chiefs.some((x) => x.dir === c.to) ? c.to : '';
-      c.to = to.value;
-    }
-    to.hidden = Boolean(state.filter);
-    text.placeholder = state.filter ? `${state.filter} への指示（Enter で送る・Shift+Enter で改行・画像は Cmd+V）` : '指示を書く（Enter で送る・Shift+Enter で改行・画像は Cmd+V）';
     const t = target();
+    text.placeholder = t ? `${t.name} への新しい指示（Enter で送る・Shift+Enter で改行・画像は Cmd+V）` : '';
+    text.setAttribute('aria-label', t ? `${t.name} への新しい指示` : 'CoS への指示');
     $('compose-note').textContent = t && t.remote && t.remote.down ? `${remoteDownText(t.remote)}。`
       : t && !(t.watch && t.watch.alive)
         ? `${t.name} は見張り（cos watch）を張っていません。指示は、次に見張りを張ったときに届きます。`
@@ -1052,21 +925,30 @@ const compose = (() => {
     $('compose-note').hidden = !$('compose-note').textContent;
     sync();
   }
+  // 宛先を変える（「全部」のときに、ほかの CoS の木の「〜への新しい指示」を押した）。入力欄がその木へ移る
+  function setTo(dir, focus = false) {
+    c.to = dir;
+    save('cos-inbox-compose-to', dir);
+    render();
+    if (focus) text.focus();
+  }
   // TODO の行の「話す」: 宛先をその CoS にし、本文の頭に行の文面と id を入れて、入力欄へ移る
   function talkAbout(r) {
     if (state.filter && state.filter !== r.chief) setFilter(r.chief);
-    c.to = r.dir; to.value = r.dir;
+    c.to = r.dir;
+    save('cos-inbox-compose-to', r.dir);
+    render(); // 入力欄をその CoS の木へ動かす
     c.todo = { dir: r.dir, file: r.file, id: r.t.id, title: r.t.title || r.t.dueText || r.t.id };
     const head = `TODO「${c.todo.title}」（${r.t.id}）について: `;
     if (!c.text.startsWith(head)) c.text = head + c.text;
     text.value = c.text;
     update();
-    $('compose-box').scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    $('compose-box').scrollIntoView({ block: 'center', behavior: glide() });
     text.focus();
     text.setSelectionRange(text.value.length, text.value.length);
     grow(text);
   }
-  return { form, extra: [todoChip, pics.strip, examples], update, talkAbout };
+  return { form, extra: [todoChip, pics.strip, examples], update, talkAbout, target, setTo };
 })();
 
 // ───── TODO（CoS の TODO ファイルの行。受け箱の項目とは別で、足しても済にしても CoS は起きない） ─────
@@ -1112,18 +994,47 @@ async function todoAct(r, done, box) {
 function openAncestors(el) {
   for (let d = el.parentElement?.closest('details'); d; d = d.parentElement?.closest('details')) if (!d.open) d.open = true;
 }
-// 項目の id → 列の要素（カードか1行。ポップアップの中のカードには id が無いので当たらない）
+// 項目の id → 画面の要素（列か、指示の木のあなたの番の下のカード・1行か、開いている吹き出しの中の1行・時系列の1件。吹き出しの中のカードには id が無いので当たらない）
 const jumpTarget = (id) => document.getElementById(`item-${id}`);
-function jumpToItem(id) {
-  const el = jumpTarget(id);
-  if (!el) return showError('その項目は、いまの列に出ていません');
-  const fold = el.querySelector('details.cfold');
-  if (fold && !fold.open) fold.open = true; // TODO の行・構成図のポップアップから飛んだら、そのカードを開く（toggle で覚える）
-  openAncestors(el); // 送った指示の行の時系列・畳んだ指示の中にあれば、それも開く
-  if (el.matches('details.row, details.tl-item')) el.open = true; // 1行の項目（読むだけ・時系列の1件）は開く
-  el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+// 項目 → スレッドの頭の指示の id（指示そのものならその id）。スレッドに属さなければ null
+function threadRoot(id) {
+  let x = state.items.find((y) => y.id === id);
+  const seen = new Set();
+  while (x && x.replyTo && !seen.has(x.id)) { seen.add(x.id); x = state.items.find((y) => y.id === x.replyTo); }
+  return x && x.kind === 'message' && !x.replyTo ? x.id : null;
+}
+// 図の指示の行（.mn）。CoS の絞り込みで隠れていれば外し、「完了・静か」に畳まれていれば開いて出す。無ければ null
+const talkNode = (id) => document.querySelector(`#chief-map .mn[data-pkey="m:${CSS.escape(id)}"]`);
+function revealTalk(id) {
+  let n = talkNode(id);
+  const m = msgById(id);
+  if (!n && m && state.filter && m.chief.name !== state.filter) { setFilter(''); n = talkNode(id); }
+  if (!n) { const f = [...document.querySelectorAll('#chief-map details.mt-fold:not([open])')]; if (f.length) { for (const d of f) d.open = true; render(); n = talkNode(id); } } // 畳みの中は開いたときに組み立てる
+  if (n) openAncestors(n);
+  return n;
+}
+const glide = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+function flash(el) {
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1800);
+}
+function jumpToItem(id) {
+  let el = jumpTarget(id);
+  if (!el) { // スレッドの中の項目: 指示の行を出し、あなたの番でなければ吹き出しを開いて、その中から探す
+    const root = threadRoot(id);
+    const n = root ? revealTalk(root) : null;
+    if (n && n.dataset.turn !== 'you' && !wpop.isOpen(`m:${root}`)) wpop.show(n, `m:${root}`);
+    el = jumpTarget(id);
+    if (!el && n) { n.scrollIntoView({ block: 'center', behavior: glide() }); flash(n); return undefined; } // 指示そのもの
+  }
+  if (!el) return showError('その項目は、いまの画面に出ていません');
+  const fold = el.querySelector('details.cfold');
+  if (fold && !fold.open) fold.open = true; // TODO の行・構成図の吹き出しから飛んだら、そのカードを開く（toggle で覚える）
+  openAncestors(el); // 吹き出しの時系列・畳んだ中にあれば、それも開く
+  if (el.matches('details.row, details.tl-item')) el.open = true; // 1行の項目（読むだけ・時系列の1件）は開く
+  el.scrollIntoView({ block: el.closest('.wpop') ? 'nearest' : 'center', behavior: glide() });
+  flash(el);
+  return undefined;
 }
 // 期日の表示を「1/5(火) 以降」の形にそろえる（書き方が 2027-01-05・1/6・1/15(金) とばらばらでも）。
 // 日付は due（YYYY-MM-DD）から作り、書いた文の日付と曜日を除いた残り（以降・朝・16:30 など）を後ろに付ける。年は今日から半年より離れたときだけ。
@@ -1162,16 +1073,16 @@ function todoRow(r) {
     state.todos.length > 1 && !state.filter ? chiefTag(r.chief) : null);
 }
 const todoSig = (r) => JSON.stringify([r.id, r.t, state.todos.length > 1 && !state.filter, state.today]);
-// 話した指示へ: 「送った指示」の行へ移る。手が要るカードがあればその行のまま、無ければ行を開いて時系列を出す（畳んだ中なら畳みも開く）
+// 話した指示へ: 構成図の指示の行へ移る。あなたの番の指示は行のまま（下に答える欄が出ている）、ほかの指示は吹き出しを開いて全文と時系列を出す
+// （絞り込みで隠れていれば外し、畳んだ中なら畳みも開く）
 function jumpToTalk(id) {
-  const el = document.getElementById(`msg-${id}`);
-  if (!el) return showError('その指示は「送った指示」の一覧から外れています（完了・静かな指示は新しい 30 件だけを出しています）');
-  openAncestors(el);
-  const det = el.querySelector('details.row.msg');
-  if (det && !el.querySelector('.msg-below')) det.open = true;
-  el.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  el.classList.add('flash');
-  setTimeout(() => el.classList.remove('flash'), 1800);
+  const root = threadRoot(id) || id;
+  const n = revealTalk(root);
+  if (!n) return showError('その指示は図に出ていません（完了・静かな指示は新しい 30 件だけを出しています）');
+  n.scrollIntoView({ block: 'center', behavior: glide() });
+  flash(n);
+  if (n.dataset.turn !== 'you') wpop.show(n, `m:${root}`);
+  return undefined;
 }
 
 // TODO は画面からは足さない（ユーザーの決定: CoS に「TODO: 〜」と指示で頼み、CoS が cos todo-file で整えて足す）。
@@ -1189,13 +1100,6 @@ const todoAdd = (() => {
 
 // 描き直さずに変えられるところ（経過・赤・既読の印）
 function touch(el, item) {
-  if (item.kind === 'message') {
-    el.querySelector('.age').textContent = ago(item.createdAt);
-    el.classList.toggle('pending', item.status === 'open');
-    el.querySelector('.state').textContent = msgState(item);
-    paintSteps(el, item);
-    return;
-  }
   const age = el.querySelector('.age');
   if (age) age.textContent = ago(item.status === 'open' ? item.createdAt : (item.answer?.at || item.readAt || item.withdrawnAt || item.createdAt));
   paintSent(el, item);
@@ -1316,41 +1220,21 @@ function render() {
   // スレッド: 指示（message）に replyTo でつながる項目をまとめる。それらは「送った指示」の行の中だけに出し、列には出さない。
   const T = buildThreads(all, { kept: state.kept });
   state.threads = T.byRoot;
-  state.derive = deriveForest(all); // 指示の派生の森（スレッドの「派生元」「ここから派生」と、つながりの木）
+  state.derive = deriveForest(all); // 指示の派生の森（構成図の指示の木と、吹き出しの「派生元」「ここから派生」）
+  state.homes = workerHomes(state.chiefs); // 作業セッション → それを立てた指示（構成図で指示の行の右に札を付ける）
   const loose = (x) => !T.inThread.has(x.id);
 
-  // CoS の状況と、指示の入力欄・送った指示
+  // CoS の状況と指示の木（構成図。game.js）。記録の無い CoS に宛てた指示も、その名前の枝で出す（指示だけが残っていても見えるように）
   const cards = state.chiefs.filter((c) => !state.filter || c.name === state.filter);
+  const roots = all.filter((x) => x.kind === 'message' && !x.replyTo && seen(x));
+  const missing = [...new Set(roots.map((x) => x.chief.name))].filter((n) => !state.chiefs.some((c) => c.name === n))
+    .map((name) => ({ name, dir: roots.find((x) => x.chief.name === name).chief.dir, workers: [], missing: true }));
   const waitOf = (name) => open.filter((x) => WAIT_KINDS.includes(x.kind) && x.chief.name === name).length + wqN(name);
-  paintChiefMap($('chief-map'), cards, waitOf);
+  compose.update();
+  paintChiefMap($('chief-map'), [...cards, ...missing], waitOf);
   paintChiefLists($('chief-lists'), cards); // 課題リスト・タスクリスト（lists.js）
   if (!$('compose-slot').firstChild) $('compose-slot').append(compose.form, ...compose.extra);
-  compose.update();
-  // 送った指示の並び: あなたの番（手が要るカードがある）を頭に、待っているものの古い順。次に、それ以外の新しい順。
-  // 完了の行と、最後の出来事が 24 時間より前の静かな行は、下に畳む（件数だけ出し、押すと開く。新しい 30 件まで）。
-  // ただし CoS がまだ読んでいない指示・作業中の指示は畳まない。完了の行も、締めの報告が未読のうち（24 時間以内）は畳まない。
-  // 未読の読むだけが残っていても、最後の出来事が 24 時間より前なら畳む（読まずに置いた古い知らせで、この場所を埋めない）。
-  const msgsAll = all.filter((x) => x.kind === 'message' && !x.replyTo && seen(x)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const thr = (m) => T.byRoot.get(m.id);
-  const yours = msgsAll.filter((m) => thr(m)?.focus.length).sort((a, b) => String(thr(a).at).localeCompare(String(thr(b).at)));
-  const restMsgs = msgsAll.filter((m) => !thr(m)?.focus.length);
-  const quietMsg = (m) => {
-    if (m.status === 'open' || msgStage(m).stage === 2) return false;
-    if (m.status === 'withdrawn') return true;
-    const s = stateOf(m);
-    if (Date.now() - Date.parse(s.at || m.createdAt) > QUIET_MS) return true;
-    return s.turn === 'done' && !thr(m)?.unread.length;
-  };
-  const msgs = [...yours, ...restMsgs.filter((m) => !quietMsg(m))];
-  const quietAll = restMsgs.filter(quietMsg);
-  const quiet = quietAll.slice(0, 30);
-  reconcile($('list-msg'), msgs, msgRow, msgSig, touchMsg);
-  reconcile($('list-msg-old'), quiet, msgRow, msgSig, touchMsg);
-  $('list-msg').hidden = !msgs.length;
-  $('msg-fold').hidden = !quiet.length;
-  $('msg-fold-sum').textContent = `完了・静かな指示 ${quietAll.length} 件${quietAll.length > quiet.length ? `（新しい ${quiet.length} 件を出す）` : ''}`;
-  paintDeriveTree(seen);
-  $('sec-chiefs').hidden = !state.chiefs.length && !msgs.length && !quiet.length;
+  $('sec-chiefs').hidden = !state.chiefs.length && !roots.length;
   $('compose-box').hidden = !state.chiefs.length;
 
   const kindOk = (k) => !state.kind || state.kind === k; // 種類で絞っているときは、その種類の列だけ
@@ -1360,8 +1244,8 @@ function render() {
   const todos = kindOk('todo') ? entriesOf(open.filter((x) => x.kind === 'todo' && seen(x) && loose(x))) : [];
   const looseTells = all.filter((x) => x.kind === 'tell' && (x.status === 'open' || (state.kept.has(x.id) && x.status === 'read')) && seen(x) && loose(x));
   const tells = kindOk('tell') ? entriesOf(looseTells) : [];
-  // 送った指示の行の中で待っているもの（「いま待っているものはありません」を出さないため。種類で絞っていればその種類だけ）
-  const inMsgs = yours.reduce((n, m) => n + thr(m).focus.filter((x) => kindOk(x.kind)).length, 0);
+  // 指示の木の中で待っているもの（「いま待っているものはありません」を出さないため。種類で絞っていればその種類だけ）
+  const inMsgs = [...T.threads].filter((t) => seen(t.root)).reduce((n, t) => n + t.focus.filter((x) => kindOk(x.kind)).length, 0);
   const done = state.kind ? [] : all.filter((x) => x.status !== 'open' && x.kind !== 'message' && !looseTells.includes(x) && seen(x) && loose(x)).slice(0, 30);
   document.querySelector('main').classList.toggle('by-kind', Boolean(state.kind));
 
@@ -1429,23 +1313,20 @@ function render() {
   // 消えた項目の書きかけは捨てる
   for (const id of [...state.drafts.keys()]) if (!open.some((x) => x.id === id) && !wqAll.some((q) => q.id === id)) state.drafts.delete(id);
   for (const id of [...state.openBodies]) if (!all.some((x) => x.id === id) && !wqAll.some((q) => q.id === id)) state.openBodies.delete(id);
-  // 答えて片付いた項目の「開いている」印は捨てる（スレッドは指示が残っている間は覚える）
+  // 答えて片付いた項目の「開いている」印は捨てる
   const before = state.openCards.size;
   for (const key of [...state.openCards]) {
-    const live = key.startsWith('msg:') ? all.some((x) => x.id === key.slice(4)) : open.some((x) => x.id === key) || wqAll.some((q) => q.id === key);
+    const live = open.some((x) => x.id === key) || wqAll.some((q) => q.id === key);
     if (!live) state.openCards.delete(key);
   }
   if (state.openCards.size !== before) saveOpenCards();
   if (!foldAllBtn.isConnected) $('conn').before(foldAllBtn);
   if (!webNotify.btn.isConnected) $('conn').before(webNotify.btn);
   syncFoldAll();
-  syncWorkerPop(); // 構成図のポップアップが開いていれば、中身を今の項目に合わせる（wpop.js）
+  syncWorkerPop(); // 構成図の吹き出しが開いていれば、中身を今の項目に合わせる（wpop.js）
   paintMorning(); // 一番上の「おはよう」・今朝のまとめ（morning.js）
 }
 
-// 完了・静かな指示の畳みの開閉は localStorage に覚える
-{ const f = $('msg-tree'); f.open = load('cos-inbox-msg-tree') === '1'; f.addEventListener('toggle', () => save('cos-inbox-msg-tree', f.open ? '1' : '0')); }
-{ const f = $('msg-fold'); f.open = load('cos-inbox-msg-fold') === '1'; f.addEventListener('toggle', () => save('cos-inbox-msg-fold', f.open ? '1' : '0')); }
 history.replaceState(null, '', viewUrl()); // 前に選んだ絞り込みで開いたときも URL に出す（再読み込み・戻るの起点）
 connect();
 refresh();
