@@ -340,6 +340,18 @@ main > .chiefs[hidden] { display: none; }
 .msg-wrap[data-turn="cos"] > .row.msg > summary .t,
 .msg-wrap[data-turn="quiet"] > .row.msg > summary .t,
 .msg-wrap[data-turn="done"] > .row.msg > summary .t { color: var(--sub); font-size: 13.5px; }
+/* 送った指示の頭の行の本文（app.js の msgRow の .pv）: 閉じているあいだは最初の2行まで。2行に収まらないとき（.more）だけ、
+   2行目の途中から下へ透明にする（mask なので背景色はそのまま出る）。開いたら頭の行の本文は隠し、中の全文だけを出す。
+   前置きの印（☑ TODO・↩ 返事・▣ 画像）は本文の頭に並べる。開いたら ☑・↩ だけを頭の行に残し、残る印が無ければ .t ごと消す。 */
+.row.msg > summary .pv { white-space: pre-wrap; }
+.row.msg:not([open]) > summary .t { max-height: 2lh; overflow: hidden; }
+.row.msg:not([open]) > summary .t.more {
+  -webkit-mask-image: linear-gradient(to bottom, #000 1.15lh, transparent 2lh);
+  mask-image: linear-gradient(to bottom, #000 1.15lh, transparent 2lh);
+}
+.row.msg[open] > summary .pv, .row.msg[open] > summary .img-n { display: none; } /* 画像の枚数は、開くと中の縮小画像で分かる */
+.row.msg[open] > summary .t:not(:has(> :not(.pv, .img-n))) { display: none; }
+.row.msg[open] > summary:has(> .t > .todo-mark) { padding-bottom: 2px; }
 .msg-wrap[data-turn="cos"] .th-now, .msg-wrap[data-turn="done"] .th-now { font-weight: 400; }
 .msg-wrap.flash { outline: 2px solid var(--accent); outline-offset: -2px; }
 .msg-below { display: grid; gap: 8px; padding: 0 14px 12px 26px; }

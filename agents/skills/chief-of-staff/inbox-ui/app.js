@@ -701,7 +701,20 @@ function threadTimeline(id) {
 const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ' };
 const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
 
+// 閉じた指示の行の本文（.pv）が2行に収まらないときだけ、.t に more を付けて2行目の途中から薄くする（style.css）。
+// 幅が変わると折り返しも変わるので、ResizeObserver で測り直す。1行で収まる本文は薄くしない（続きが無いのに押せそうに見せない）。
+const pvMeasure = typeof ResizeObserver === 'function' ? new ResizeObserver((es) => {
+  for (const e of es) {
+    const t = e.target;
+    if (!t.isConnected) { pvMeasure.unobserve(t); continue; }
+    if (t.closest('details[open]')) continue; // 開いているあいだは本文を出していないので測らない（閉じると大きさが変わって、また来る）
+    t.classList.toggle('more', t.scrollHeight > t.clientHeight + 1);
+  }
+}) : null;
+
 // 送った指示の1行。開くと全文と、CoS の返事（--reply-to で出された項目）の時系列。
+// 閉じているあいだは題の代わりに本文そのものを出し、2行目の途中から下へ薄くする（続きがあると見て分かる）。
+// 開いたら頭の行の本文は隠し、中に全文を1回だけ出す（題として1行目を重ねない）。
 // 頭の行に段階のバー（送った → CoS が読んだ → 作業中 → 返事あり。game.js の paintSteps が touch で進める）。
 // 行の下（閉じていても見える）に、この指示から続く手が要る項目のカードと、未読の読むだけの1行を出す。答える場所はここだけ（列には出さない）。
 // 外側は article（id は msg-<id>）。番（data-turn）で目立ち方を変える（style.css の .msg-wrap）。
@@ -711,17 +724,18 @@ function msgRow(item) {
   const parts = []; // [要素, 項目の id]（touchMsg が経過・既読の印を進める）
   const part = (el, x) => { parts.push([el, x.id]); return el; };
   const key = `msg:${item.id}`;
+  const tl = h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, aboutMark(item), item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, h('span', { class: 'pv', text: item.body || item.title }));
+  if (pvMeasure) pvMeasure.observe(tl);
   const det = h('details', { class: 'row msg', open: state.openCards.has(key) },
     h('summary', {},
       h('span', { class: 'who' }, '→ ', chiefTag(item.chief.name)),
-      h('span', { class: 't' }, item.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${item.todoLine.id}）について話した指示`, text: `☑ ${item.todoLine.title}` }) : null, aboutMark(item), item.images && item.images.length ? h('span', { class: 'img-n', title: `画像 ${item.images.length} 枚`, text: `▣${item.images.length}` }) : null, item.title),
+      tl,
       stepsBar(),
       h('span', { class: 'state' }),
       h('span', { class: 'age' }),
       replies.length && !shownBelow(item, t) ? nowLine(item) : null),
     h('div', { class: 'inner' },
-      // 1行だけの指示は題＝本文なので、開いたときに同じ文を2回出さない
-      (item.body || '').trim() === (item.title || '').trim() ? null : h('p', { class: 'body plain', text: item.body }),
+      h('p', { class: 'body plain', text: item.body || item.title }),
       sentThumbs(item),
       threadTimeline(item.id),
       t && (t.focus.length || t.unread.length) ? null : h('p', { class: 'reply-line' }, replyButton(item)))); // 下に項目が出ていれば、そちらの「返事する」1つにする
