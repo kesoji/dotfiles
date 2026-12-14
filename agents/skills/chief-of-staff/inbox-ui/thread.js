@@ -75,6 +75,7 @@ function answerText(x) {
 //        'cos'  それ以外。why 'followup'＝最後がユーザーの続きの指示（at はその時刻。取り下げでなければ、完了していたスレッドもここに戻る）・'answer'＝最後がユーザーの答え（at はその時刻）・'tell'＝最後が締めでない読むだけ・'none'＝続きがまだ無い
 //        'quiet' 最後が締めでない読むだけで、それが nowMs から QUIET_MS（24 時間）より前（why 'old-tell'）。
 //               締めの印ができる前の古いスレッドに「CoS の番」を出し続けないため、番は出さない。最後がユーザーの答えなら古くても 'cos' のまま。
+//               CoS のペインで打った文の指示（source: cli）で、続きがまだ無いもの（why 'cli'）も 'quiet'（nowMs に関係なく）。
 // 出来事は、CoS の項目が出た時刻と、ユーザーが答えた時刻。取り下げた項目は数えない。nowMs を渡さなければ 'quiet' にしない。
 const QUIET_MS = 24 * 3600000;
 function threadState(root, items, nowMs) {
@@ -86,6 +87,8 @@ function threadState(root, items, nowMs) {
     ev.push({ at: String(x.createdAt), who: x.kind === 'message' ? 'you' : 'cos', item: x });
     if (x.status === 'answered' && x.answer && x.answer.at) ev.push({ at: String(x.answer.at), who: 'you', item: x });
   }
+  // CoS のペインで打った文（source: cli）は、CoS がまだ何もつないでいなければ番を出さない（相づち・前の件への返事も置くため）
+  if (!ev.length && root && root.source === 'cli') return { turn: 'quiet', why: 'cli', item: null, at: root.readAt || root.createdAt || null };
   if (!ev.length) return { turn: 'cos', why: 'none', item: null, at: (root && (root.readAt || root.createdAt)) || null };
   ev.sort((a, b) => a.at.localeCompare(b.at));
   const last = ev[ev.length - 1];

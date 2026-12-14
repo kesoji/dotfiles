@@ -148,12 +148,12 @@ const wpop = (() => {
     paintSteps(head, m);
     // 本文・派生・作業セッション（変わったときだけ作り直す）
     const ws = homesOf(m.id);
-    const sig = JSON.stringify([cur.key, m.body, (m.images || []).length, m.todoLine || null, m.inReplyTo || null, m.derivedFrom || null, m.derivedBy || null, m.derivedFrom ? msgById(m.derivedFrom)?.title ?? null : null, derivedKids(m.id).map((k) => [k.id, k.title]),
+    const sig = JSON.stringify([cur.key, m.body, m.source || null, (m.images || []).length, m.todoLine || null, m.inReplyTo || null, m.derivedFrom || null, m.derivedBy || null, m.derivedFrom ? msgById(m.derivedFrom)?.title ?? null : null, derivedKids(m.id).map((k) => [k.id, k.title]),
       ws.map(({ c, w }) => [wpopKey(c, w), w.label, w.title, workerKind(w), w.reportPending != null, staleDays(w)])]);
     if (sig !== sumSig) {
       sumSig = sig;
       sum.replaceChildren(...[
-        m.todoLine || aboutMark(m) ? h('p', { class: 'wp-marks' }, m.todoLine ? h('span', { class: 'todo-mark', text: `☑ ${m.todoLine.title}` }) : null, aboutMark(m)) : null,
+        m.todoLine || aboutMark(m) || cliMark(m) ? h('p', { class: 'wp-marks' }, cliMark(m), m.todoLine ? h('span', { class: 'todo-mark', text: `☑ ${m.todoLine.title}` }) : null, aboutMark(m)) : null,
         h('p', { class: 'body plain wp-body', text: m.body || m.title }),
         sentThumbs(m),
         deriveBlock(m),

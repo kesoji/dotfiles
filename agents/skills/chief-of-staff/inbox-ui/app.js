@@ -686,6 +686,7 @@ function nowText(root) {
   const s = stateOf(root);
   if (s.turn === 'you') return `あなたの番: ${s.item.title}`;
   if (s.turn === 'done') return `完了: ${s.item.title}`;
+  if (s.why === 'cli') return '';
   if (s.turn === 'quiet') return `最後の知らせ ${when(s.at)}`;
   if (s.why === 'followup') return s.item.status === 'open' ? 'CoS の番（続きの指示が未読）' : `CoS の番（続きの指示を読んだ・${when(s.at)}・まだ返事なし）`;
   if (s.why === 'answer') return `CoS の番（最後の答え ${when(s.at)}・まだ報告なし）`;
@@ -730,6 +731,10 @@ function threadTimeline(id) {
 const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ' };
 const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
 
+// CoS のペイン（Claude Code の CLI）で打った文の指示の印（source: cli。図の指示の行の本文の前・吹き出し）
+function cliMark(item) {
+  return item.source === 'cli' ? h('span', { class: 'src-mark', title: 'CoS のペイン（Claude Code の CLI）で頼んだ指示', text: 'CLI' }) : null;
+}
 // スレッドに属さない項目への返事から始まった指示の、相手の項目の印（図の指示の行の本文の前・吹き出し）
 function aboutMark(item) {
   if (item.replyTo || !item.inReplyTo) return null;
@@ -766,7 +771,8 @@ function deriveBlock(item) {
 
 // 行の番（目立ち方に使う）: you・cos・done・quiet、続きがまだ無く CoS も読んでいなければ ''
 function msgTurn(item) {
-  if (!repliesOf(item.id).length) return item.status === 'open' ? '' : 'cos';
+  // CoS のペインで打った文の指示（source: cli）で返事がまだ無いものは「静か」（相づちも置くので、CoS の番を出さない。threadState の why 'cli'）
+  if (!repliesOf(item.id).length) return item.status === 'open' ? '' : item.source === 'cli' ? 'quiet' : 'cos';
   return stateOf(item).turn;
 }
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };

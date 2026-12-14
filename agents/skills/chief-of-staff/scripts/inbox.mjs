@@ -797,6 +797,8 @@ export function pendingThreads(items, chiefDir, nowMs = Date.now(), hours = THRE
   return items
     .filter((m) => m.kind === 'message' && !m.replyTo && m.status === 'read' && nowMs - Date.parse(m.createdAt) < hours * 3600000 && sameDir(m.chief?.dir, chiefDir))
     .filter((m) => items.every((x) => x.replyTo !== m.id || x.status === 'withdrawn' || x.kind === 'tell'))
+    // CoS のペインで打った文の指示（source: cli）は、まだ何もつながっていなければ入れない（相づちも置くので、画面の指示の注意を押し出さない。id はフックがそのターンに渡している）
+    .filter((m) => m.source !== 'cli' || items.some((x) => x.replyTo === m.id && x.status !== 'withdrawn'))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
@@ -840,7 +842,8 @@ export function unclosedThread(items, rootId) {
   if (root?.kind === 'message' && root.replyTo) root = items.find((x) => x.id === root.replyTo);
   if (!root || root.kind !== 'message' || root.replyTo || root.status === 'withdrawn') return null;
   const s = threadState(root, threadLog(items, root.id));
-  return s.turn === 'cos' ? { id: root.id, title: root.title, why: s.why, at: s.at } : null;
+  // CoS のペインで打った文（why 'cli'）も、ここに来る＝作業セッションなどでつながった依頼なので締まっていないと数える
+  return s.turn === 'cos' || s.why === 'cli' ? { id: root.id, title: root.title, why: s.why, at: s.at } : null;
 }
 
 // 作業セッション w を片付けた（cos close・cos land・見張りの auto-closed）ときに知らせる、締まっていない元の指示。
@@ -878,7 +881,8 @@ export function unclosedThreads(items, chiefDir, { nowMs = Date.now(), hours = 2
     const mine = workers.filter((w) => w && w.replyTo === m.id);
     if (mine.some((w) => w.state !== 'closed' && !w.doneAt)) continue;
     const s = threadState(m, threadLog(items, m.id));
-    if (s.turn !== 'cos' || !s.at) continue;
+    // CoS のペインで打った文（why 'cli'）は、作業セッションがつながっていれば依頼として数える（何もつながっていなければ相づちかもしれないので鳴らさない）
+    if ((s.turn !== 'cos' && !(s.why === 'cli' && mine.length)) || !s.at) continue;
     const since = [s.at, ...mine.map((w) => (w.state === 'closed' ? w.closedAt : w.doneAt)).filter(Boolean)].map(String).sort().at(-1);
     const age = nowMs - Date.parse(since);
     if (!(age >= hours * 3600000 && age < maxHours * 3600000)) continue;
@@ -1229,6 +1233,54 @@ export function createMessage(dir, { chief, text, worker = null, images = null, 
     }
     writeItem(dir, item);
     return item;
+  });
+}
+
+// CoS のペイン（Claude Code の CLI）でユーザーが打った文のうち、受け箱に指示として置かないものの理由（置くなら null）。
+// フックの入力には出どころ（人が打ったか・mod が差し込んだか）が無いので、本文の頭で見分ける。
+//   空の文・スラッシュコマンド（/ で始まる）・mod の差し込み（[cos-watch] で始まる）・裏のコマンドの知らせなど Claude Code が差し込む文（<task-notification> などのタグで始まる）。
+// 短い相づち（「はい」「ok」）や前の件への返事も置く（どれが依頼かを本文から決めない。CoS が --reply-to でつなぐ）。
+const CLI_INJECTED = /^<(command-message|command-name|command-args|local-command-|task-notification|cross-session-message|agent-message|system-reminder|bash-input|bash-stdout|bash-stderr)/;
+export function cliPromptSkip(text) {
+  const t = String(text ?? '').trim();
+  if (!t) return 'empty';
+  if (t.startsWith('/')) return 'slash';
+  if (/^\[cos-watch\]/.test(t)) return 'mod';
+  if (CLI_INJECTED.test(t)) return 'injected';
+  return null;
+}
+
+// CoS のペインで打った文を、宛先がその CoS の指示（kind: "message"・source: "cli"）として置く。CoS は同じターンで読んでいるので、
+// 最初から既読（status: read）・渡し済み（deliveredAt）にする（cos watch の message で起こさない・知らせない）。
+// cli は { promptId, session }（フックの入力の prompt_id・session_id）。同じ promptId の項目がもうあれば置かずにそれを返す（フックの二重起動への備え）。
+// promptId が無ければ、同じセッション・同じ本文で 60 秒以内の項目を同じものとみなす。長すぎる文は MAX_MESSAGE_CHARS までで切る。
+// 戻り値は { item, created }。
+export function createCliMessage(dir, { chief, text, promptId = null, session = null }, opts = {}) {
+  let body = String(text ?? '').trim();
+  if ([...body].length > MAX_MESSAGE_CHARS) body = `${[...body].slice(0, MAX_MESSAGE_CHARS - 20).join('')}…（長いので途中まで）`;
+  return withInboxLock(dir, () => {
+    const nowMs = opts.nowMs ?? stampMs();
+    const same = listItems(dir).items.find((x) => x.kind === 'message' && x.source === 'cli' && sameDir(x.chief?.dir, chief?.dir)
+      && (promptId ? x.cli?.promptId === String(promptId)
+        : x.body === body && (x.cli?.session ?? null) === (session ?? null) && Math.abs(Date.parse(x.createdAt) - nowMs) < 60_000));
+    if (same) return { item: same, created: false };
+    const mk = (o) => buildMessage({ chief, text: body }, { nowMs, ...o });
+    let item = mk(opts);
+    for (let i = 0; existsSync(join(dir, `${item.id}.json`)); i++) {
+      if (i > 20) throw new InboxError(409, `受け箱に ${item.id} がもうあります`);
+      item = mk({ ...opts, rand: Math.random });
+    }
+    item = {
+      ...item,
+      chief: { ...item.chief, session: session ? String(session) : null },
+      source: 'cli',
+      cli: { promptId: promptId ? String(promptId) : null, session: session ? String(session) : null },
+      status: 'read',
+      readAt: item.createdAt,
+      deliveredAt: item.createdAt,
+    };
+    writeItem(dir, item);
+    return { item, created: true };
   });
 }
 
@@ -2282,6 +2334,35 @@ export function selfTestInbox(assert) {
   const T0 = Date.parse('2026-11-25T07:12:00Z');
   const A = { name: 'cos-main', dir: '/r/main', session: 's1' };
   const B = { name: '経理IT', dir: '/r/it', session: null };
+  // CoS のペイン（CLI）で打った文の指示
+  {
+    const skip = (t) => cliPromptSkip(t);
+    assert(skip('') === 'empty' && skip(' \n ') === 'empty' && skip('/clear') === 'slash' && skip('  /chief-of-staff 動いて') === 'slash' && skip('[cos-watch] 見張りの出来事です') === 'mod'
+      && skip('<task-notification>\n<task-id>x</task-id>') === 'injected' && skip('<command-name>/x</command-name>') === 'injected' && skip('はい') === null && skip('この /path を見て') === null && skip('[メモ] 直して') === null,
+      'inbox cli: 置かない文（空・スラッシュコマンド・mod の差し込み・Claude Code が差し込むタグ）と置く文');
+    const cdir = mkdtempSync(join(tmpdir(), 'cos-inbox-cli-selftest-'));
+    try {
+      const r1 = createCliMessage(cdir, { chief: A, text: '  依頼の1行目\n2行目 ', promptId: 'p1', session: 'sx' }, { nowMs: T0 });
+      const r2 = createCliMessage(cdir, { chief: A, text: '依頼の1行目\n2行目', promptId: 'p1', session: 'sx' }, { nowMs: T0 + 5000 });
+      assert(r1.created && !r2.created && r2.item.id === r1.item.id && listItems(cdir).items.length === 1 && r1.item.title === '依頼の1行目' && r1.item.status === 'read' && r1.item.readAt === r1.item.createdAt && r1.item.deliveredAt === r1.item.createdAt && r1.item.chief.session === 'sx',
+        `inbox cli: 既読・渡し済みで置き、同じ promptId は二度置かない ${JSON.stringify(r1.item)}`);
+      assert(createCliMessage(cdir, { chief: B, text: '依頼の1行目\n2行目', promptId: 'p1' }, { nowMs: T0 }).created, 'inbox cli: 宛先の CoS が違えば別の項目');
+      const n1 = createCliMessage(cdir, { chief: A, text: 'id なし', session: 'sx' }, { nowMs: T0 });
+      assert(n1.created && !createCliMessage(cdir, { chief: A, text: 'id なし', session: 'sx' }, { nowMs: T0 + 30_000 }).created && createCliMessage(cdir, { chief: A, text: 'id なし', session: 'sx' }, { nowMs: T0 + 61_000 }).created && createCliMessage(cdir, { chief: A, text: 'id なし', session: 'sy' }, { nowMs: T0 + 1000 }).created,
+        'inbox cli: promptId が無ければ、同じセッション・同じ本文で 60 秒以内を同じものとみなす');
+      const long = createCliMessage(cdir, { chief: A, text: 'あ'.repeat(MAX_MESSAGE_CHARS + 50), promptId: 'p-long' }, { nowMs: T0 });
+      assert(long.created && [...long.item.body].length <= MAX_MESSAGE_CHARS && long.item.body.endsWith('（長いので途中まで）'), 'inbox cli: 長すぎる文は切って置く（断らない）');
+      assert(pendingThreads(listItems(cdir).items, '/r/main', T0 + 60_000).length === 0, 'inbox cli: 何もつながっていない CLI の指示は --reply-to の付け忘れの注意に出さない');
+      assert(messagesFor(listItems(cdir).items, '/r/main').length === 0 && unackedFor(listItems(cdir).items, '/r/main').length === 0 && notifyNew(r1.item, {}).length === 0, 'inbox cli: 見張りの message・未読・知らせに出ない');
+      const { threadState } = threadFns();
+      const cs = threadState(r1.item, []);
+      assert(cs.turn === 'quiet' && cs.why === 'cli' && threadState({ ...r1.item, source: undefined }, []).why === 'none', `inbox cli: 続きがまだ無い CLI の指示は番を出さない ${JSON.stringify(cs)}`);
+      const tl = createItem(cdir, { kind: 'tell', chief: A, title: '始めました', replyTo: r1.item.id });
+      assert(threadState(r1.item, [tl]).turn === 'cos' && createItem(cdir, { kind: 'tell', chief: A, title: '終わりました', replyTo: r1.item.id, closes: true }).replyTo === r1.item.id, 'inbox cli: --reply-to でつなげば今までの指示と同じ（締めの報告も出せる）');
+    } finally {
+      rmSync(cdir, { recursive: true, force: true });
+    }
+  }
 
   // 選択肢・リンク・id
   assert(JSON.stringify(parseOption('rec:おすすめどおり:B1〜B3: 全部')) === JSON.stringify({ key: 'rec', label: 'おすすめどおり', detail: 'B1〜B3: 全部' }), 'inbox: 選択肢 説明つき');

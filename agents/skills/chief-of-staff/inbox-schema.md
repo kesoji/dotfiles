@@ -122,6 +122,9 @@ CoS の受け箱の項目の形は、このファイルだけに書く。形を�
   - 別の Mac の項目（`@<名前>:`）: `derivedFrom` にも印が付く。「派生させる」と「外す」は向こうへ中継する（派生元は同じ Mac の指示だけ。違えば 400）。向こうが前の版のサーバーなら、`derivedFrom` は読み飛ばされて普通の新しい指示になり、外すは 405 になる。`cos inbox link`／`unlink` は手元の受け箱の指示だけ（`@` の付いた id は断る）。
   - 足しただけなので `v` は 1 のまま（前の版は派生を読み飛ばし、派生した指示も普通の新しい指示に見える）。
 
+- **CoS のペインで打った文（`source`・`cli`・任意）**: CoS のペイン（Claude Code の CLI）で打たれた文を、UserPromptSubmit のフック（`cos inbox pending-hook`）が置いた指示は `"source": "cli"` と `"cli": { "promptId": フックの入力の prompt_id か null, "session": session_id か null }` を持つ（画面から送った指示は `source` を持たない）。`chief.session` にもそのセッションが入る。置いた時点で `status: "read"`・`readAt`・`deliveredAt`（どれも `createdAt` と同じ）なので、`cos watch` の `message`・未読の数・知らせには出ない。`title`・`body` の作り方は画面の指示と同じ（4000 字を超える本文は切って置く）。同じ CoS で同じ `cli.promptId` の項目があれば二度は置かない（`promptId` が無ければ、同じ `cli.session`・同じ `body` で 60 秒以内を同じとみなす）。
+  - スレッドの番（`threadState`）: 続きがまだ1つも無ければ `turn: "quiet"`・`why: "cli"`（`nowMs` に関係なく。相づちも置くので「CoS の番」を出さない）。`cos watch` の `unclosed` も、つながる作業セッション（`replyTo` がこの id）が無ければ起こさない。`--reply-to` の付け忘れの注意（`pendingThreads`）にも、`replyTo` でつながる項目が無いうちは入れない。`--reply-to` の項目が出れば、画面の指示と同じ番になる。画面は行と吹き出しに「CLI」の印を出す。
+  - 足しただけなので `v` は 1 のまま。
 - **朝のまとめの依頼（`intent`・任意）**: 画面の「おはよう」ボタンから送った指示は `"intent": "morning"`（本文は「おはよう」）を持つ。`POST /api/messages` の `intent` に書けるのは `morning` だけ（ほかは 400）。`cos watch` の `message` の出来事にも `intent` が付き、案内に「朝のまとめの依頼: … cos brief --reply-to <id> --file <JSON> で返す」が足される（月曜は「範囲は金曜の夜から」も）。足しただけなので `v` は 1 のまま。
 
 ### 今朝のまとめ（kind: "brief"）

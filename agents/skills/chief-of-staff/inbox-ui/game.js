@@ -167,6 +167,7 @@ function msgNode(m) {
       h('span', { class: 'mn-turn', text: MSG_TURN_JA[turn] ?? turn }),
       h('span', { class: 't' },
         m.todoLine ? h('span', { class: 'todo-mark', title: `TODO の行（${m.todoLine.id}）について話した指示`, text: `☑ ${m.todoLine.title}` }) : null,
+        cliMark(m),
         aboutMark(m),
         m.images && m.images.length ? h('span', { class: 'img-n', title: `画像 ${m.images.length} 枚`, text: `▣${m.images.length}` }) : null,
         h('span', { class: 'pv', text }))),
@@ -181,7 +182,7 @@ function msgNode(m) {
 const msgNodeSig = (m) => {
   const t = state.threads.get(m.id);
   const you = Boolean(t && t.focus.length);
-  return JSON.stringify([m.id, m.body, m.title, nodeTurn(m), (m.images || []).length, m.todoLine || null, m.inReplyTo || null, m.inReplyTo ? state.items.find((y) => y.id === m.inReplyTo)?.title ?? null : null, you,
+  return JSON.stringify([m.id, m.body, m.title, m.source || null, nodeTurn(m), (m.images || []).length, m.todoLine || null, m.inReplyTo || null, m.inReplyTo ? state.items.find((y) => y.id === m.inReplyTo)?.title ?? null : null, you,
     !you && t && t.unread.length ? [t.unread.map((x) => [x.id, x.title, x.status])] : null,
     homesOf(m.id).map(({ c, w }) => [wpopKey(c, w), w.label, w.title, workerKind(w), w.reportPending != null, staleDays(w), workerStateText(w)])]);
 };

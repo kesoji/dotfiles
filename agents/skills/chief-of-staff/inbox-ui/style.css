@@ -558,7 +558,7 @@ main > .chiefs[hidden] { display: none; }
 .mn-main { display: flex; align-items: center; gap: 8px; min-width: 0; font: inherit; font-size: 13.5px; color: inherit; text-align: left; background: none; border: 0; padding: 1px 2px; cursor: inherit; border-radius: 5px; }
 .mn-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .mn-main .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mn-main .todo-mark, .mn-main .img-n { margin-right: 4px; }
+.mn-main .todo-mark, .mn-main .img-n, .mn-main .src-mark { margin-right: 4px; }
 .mn-main .about-mark { max-width: 14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .mn-turn { flex: none; font-size: 11px; font-weight: 700; line-height: 1.6; border-radius: 4px; padding: 0 6px; white-space: nowrap; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .mn-ws { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; min-width: 0; }
@@ -670,6 +670,7 @@ main > .chiefs[hidden] { display: none; }
 .steps[data-turn="done"] i:nth-child(n) { background: var(--ok); } /* :nth-child(n) は data-stage の塗りに勝つため */
 .steps[data-turn="quiet"] i:nth-child(n) { background: color-mix(in srgb, var(--sub) 45%, transparent); }
 .todo-mark { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 4px; font-size: 12px; color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.src-mark { display: inline-block; margin-right: 6px; padding: 0 5px; border-radius: 4px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; color: var(--sub); border: 1px solid var(--line); }
 .img-n { display: inline-block; margin-right: 6px; font-size: 12px; color: var(--sub); }
 
 /* 指示の欄: 例・使い方・TODO の行とのつながり */

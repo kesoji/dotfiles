@@ -86,7 +86,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   INBOX_DEFAULT_PORT, InboxError, KIND_LABEL, SERVICE_LABEL, STALE_ASK_DAYS,
-  ackItem, answerItem, answerLabel, linkDerived, unlinkDerived, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
+  ackItem, answerItem, answerLabel, cliPromptSkip, createCliMessage, linkDerived, unlinkDerived, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
   messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, selfTestReveal, serveInbox, threadsWaitingCos, serverInfo, sortInbox, unclosedAfterClose, unclosedNoticeLine, unclosedThread, unclosedThreads, UNCLOSED_NOTICE_RE,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
   briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
@@ -5001,18 +5001,68 @@ export function pendingHookText(items, chiefDir, maxTitles = 5) {
   return [`受け箱に答えが付いて未読の項目が ${xs.length} 件あります（cos inbox）。cos watch を張って受け取ってください（run_in_background で。動いていれば張らなくてよい。ステータスラインに「[CoS] 見張り ● mod」と出ていれば mod が渡すので張らない）。`, ...lines].join('\n');
 }
 
+// CoS のペインで打った文を受け箱に置いたことを CoS に戻す文（UserPromptSubmit の additionalContext）。
+export function cliPromptHookText(item) {
+  return `この依頼は受け箱の指示 ${item.id}「${item.title}」として置いた（画面の構成図に「CLI」の印で出る。既読・渡し済みなので ack は要らない）。`
+    + `返事・途中の知らせ・締めの報告は --reply-to ${item.id} で出す（cos tell --reply-to ${item.id} --closes など）。相づちや前の件への返事なら、この id は使わなくてよい。`;
+}
+
+// フックで使う CoS（受け箱の項目の chief）。repoCtx と違い、設定が壊れていても止まらない（die しない）。
+function chiefForHook(loc) {
+  let user = {};
+  try {
+    const f = join(loc.root, '.claude', 'cos.json');
+    if (existsSync(f)) user = JSON.parse(readFileSync(f, 'utf8'));
+  } catch {
+    user = {};
+  }
+  const main = git(['worktree', 'list', '--porcelain'], loc.top).split('\n').find((l) => l.startsWith('worktree '))?.slice('worktree '.length) ?? loc.top;
+  const name = (typeof user.chiefName === 'string' && user.chiefName) || `${basename(main)}${loc.sub ? `/${loc.sub}` : ''}`;
+  return { name, dir: realpathSync(loc.root), session: null };
+}
+
+// CoS のペインで打った文を指示として置く（cos is-chief と同じ判定で CoS のときだけ）。置いたら CoS に戻す文、置かなければ（置いてあったときも）null。
+function cliPromptToInbox(input, loc, env = process.env) {
+  if (typeof input.prompt !== 'string' || cliPromptSkip(input.prompt)) return null;
+  const sid = typeof input.session_id === 'string' ? input.session_id : env.CLAUDE_CODE_SESSION_ID;
+  let sessions;
+  try {
+    const file = join(loc.dir, 'chief.json');
+    sessions = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).sessions : undefined;
+  } catch {
+    sessions = undefined;
+  }
+  const d = knownOnlyDecision({ env, sid, sessions });
+  if (d !== 'chief' && d !== 'emit') return null;
+  const { item, created } = createCliMessage(inboxDir(), { chief: chiefForHook(loc), text: input.prompt, promptId: input.prompt_id ?? null, session: sid ?? null });
+  // 二度目（同じ prompt_id）は置かず、文も出さない（同じ案内を二度足さない）
+  return created ? cliPromptHookText(item) : null;
+}
+
 // cos inbox pending-hook: chief-settings.json の UserPromptSubmit から呼ぶ。どの CoS かは COS_ROOT（cos chief が入れる）、
 // 無ければフックの入力の cwd から cos.json を探して決める（chiefDirSoft と同じ）。何が起きても終了コード 0・壊れていれば何も出さない。
+// 1. CoS のペインで打った文を受け箱の指示として置き（cliPromptToInbox）、その id を戻す。
+// 2. この CoS の、答えが付いて見張りが未配達の項目があれば知らせる。
 function inboxPendingHook() {
   try {
     let input = {};
     try { input = JSON.parse(readFileSync(0, 'utf8') || '{}'); } catch { input = {}; }
+    if (!input || typeof input !== 'object') input = {};
     if (process.env.COS_WORKER_ID) return;
     const env = process.env;
     const cwd = env.COS_ROOT && existsSync(env.COS_ROOT) ? env.COS_ROOT : input.cwd && existsSync(input.cwd) ? input.cwd : process.cwd();
-    const me = realpathSync(locate(cwd, env.COS_DIR).root);
+    const loc = locate(cwd, env.COS_DIR);
+    const me = realpathSync(loc.root);
+    const out = [];
+    try {
+      const t = cliPromptToInbox(input, loc, env);
+      if (t) out.push(t);
+    } catch {
+      // 置けなくても答えの知らせは出す
+    }
     const text = pendingHookText(listItems(inboxDir()).items, me);
-    if (text) emitHookContext(text, 'UserPromptSubmit');
+    if (text) out.push(text);
+    if (out.length) emitHookContext(out.join('\n\n'), 'UserPromptSubmit');
   } catch {
     // ユーザーの入力を止めない
   }
@@ -6329,6 +6379,7 @@ function selfTestPendingHook(assert) {
     const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_INBOX_NOTIFY: '0' };
     delete env.COS_WORKER_ID;
     delete env.COS_ROOT;
+    delete env.COS_CHIEF;
     const me = realpathSync(locate(SKILL_DIR, env.COS_DIR).root);
     const other = realpathSync(tmp);
     const hook = (input = { cwd: SKILL_DIR }, e = env) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'inbox', 'pending-hook'], { cwd: SKILL_DIR, env: e, input: JSON.stringify(input), encoding: 'utf8', timeout: 20_000 });
@@ -6358,6 +6409,36 @@ function selfTestPendingHook(assert) {
     const t = pendingHookText(items, me, 2);
     assert(t.includes('3 件') && t.includes('q1「題1」') && t.includes('q2') && !t.includes('q3') && t.includes('ほか 1 件'), `pending-hook: 件名は上限まで ${t}`);
     assert(pendingHookText(items, other) === null, 'pending-hook: 他の CoS なら null');
+    // CoS のペインで打った文を受け箱の指示として置く（COS_CHIEF=1 か chief.json に記録されたセッションだけ）
+    const ctxOf = (r) => { try { return JSON.parse(r.stdout).hookSpecificOutput.additionalContext; } catch { return ''; } };
+    const cliItems = () => listItems(inbox).items.filter((x) => x.source === 'cli');
+    const P = (o) => ({ cwd: SKILL_DIR, session_id: 'sess-1', prompt_id: 'pr-1', hook_event_name: 'UserPromptSubmit', prompt: 'ログイン画面の文言を直して\n細かいことは任せる', ...o });
+    const c1 = hook(P(), { ...env, COS_CHIEF: '1' });
+    const made = cliItems();
+    const m = made[0];
+    assert(c1.status === 0 && made.length === 1 && m.kind === 'message' && m.status === 'read' && m.readAt && m.deliveredAt && m.source === 'cli' && m.cli?.promptId === 'pr-1' && m.chief.dir === me && m.title === 'ログイン画面の文言を直して' && m.body.includes('細かいことは任せる'),
+      `cli-prompt: CoS の文は既読・渡し済み・source cli の指示になる ${JSON.stringify(made)}`);
+    assert(ctxOf(c1).includes(m.id) && ctxOf(c1).includes(`--reply-to ${m.id}`), `cli-prompt: additionalContext に id を出す ${c1.stdout}`);
+    assert(messagesFor(listItems(inbox).items, me).length === 0 && unackedFor(listItems(inbox).items, me).length === 0, 'cli-prompt: 見張りの message で起こさない・未読に数えない');
+    const c2 = hook(P(), { ...env, COS_CHIEF: '1' });
+    assert(c2.status === 0 && c2.stdout === '' && cliItems().length === 1, `cli-prompt: 同じ prompt_id は一度だけ置く・二度目は何も出さない ${c2.stdout}`);
+    const quiet = [
+      ['作業セッション', P({ prompt_id: 'pr-w' }), { ...env, COS_CHIEF: '1', COS_WORKER_ID: 'w1' }],
+      ['ふつうの claude', P({ prompt_id: 'pr-n', session_id: 'sess-x' }), env],
+      ['スラッシュコマンド', P({ prompt_id: 'pr-s', prompt: '/clear' }), { ...env, COS_CHIEF: '1' }],
+      ['cos-watch の差し込み', P({ prompt_id: 'pr-m', prompt: '[cos-watch] 見張りの出来事です（cos-watch の mod が起こしました）。\n{}' }), { ...env, COS_CHIEF: '1' }],
+      ['裏のコマンドの知らせ', P({ prompt_id: 'pr-t', prompt: '<task-notification>\n<task-id>x</task-id>' }), { ...env, COS_CHIEF: '1' }],
+      ['空の文', P({ prompt_id: 'pr-e', prompt: '  \n ' }), { ...env, COS_CHIEF: '1' }],
+    ];
+    for (const [what, input, e] of quiet) {
+      const r = hook(input, e);
+      assert(r.status === 0 && r.stdout === '' && cliItems().length === 1, `cli-prompt: ${what}では何もしない ${JSON.stringify([r.status, r.stdout])}`);
+    }
+    // chief.json に記録されたセッション（cos chief を使わずに CoS になった）も CoS とみなす（cos is-chief と同じ）
+    mkdirSync(env.COS_DIR, { recursive: true });
+    writeFileSync(join(env.COS_DIR, 'chief.json'), JSON.stringify({ sessions: { 'sess-k': { at: 'T' } } }));
+    const c3 = hook(P({ prompt_id: 'pr-k', session_id: 'sess-k', prompt: 'はい' }), env);
+    assert(c3.status === 0 && cliItems().length === 2 && ctxOf(c3).includes(cliItems().find((x) => x.cli.promptId === 'pr-k')?.id), `cli-prompt: chief.json のセッションも置く（相づちも置く） ${c3.stdout}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -6482,6 +6563,10 @@ async function selfTest() {
     assert(U([root, tell], { nowMs: Date.parse(T(1, 5)) + 73 * 3600000 }).length === 0 && U([root, tell], { nowMs: Date.parse(T(1, 5)) + 30 * 3600000 }).length === 1, 'unclosed watch: 72 時間より古いものは出さない（古い tell の quiet の時間帯も出す）');
     assert(U([root, tell], { notified: { m1: tell.createdAt } }).length === 0 && U([root, tell, { ...tell, id: 't3', createdAt: T(5) }], { notified: { m1: tell.createdAt } }).length === 1, 'unclosed watch: 1スレッドにつき1回・新しい項目が出たら数え直す');
     assert(U([{ ...root, chief: { dir: '/tmp/elsewhere' } }, tell]).length === 0, 'unclosed watch: ほかの CoS のスレッドは出さない');
+    // CoS のペインで打った文の指示（source: cli）: 何もつながっていなければ鳴らさない（相づちも置くため）。作業セッションがつながっていれば今までどおり
+    const cliRoot = { ...root, source: 'cli', status: 'read', readAt: root.createdAt };
+    assert(U([cliRoot]).length === 0 && U([cliRoot], { workers: [w1] }).map((x) => x.why).join() === 'cli' && unclosedThread([cliRoot], 'm1')?.why === 'cli' && U([cliRoot, tell], { workers: [w1] }).map((x) => x.why).join() === 'tell',
+      `unclosed watch: CLI の指示は何もつながっていなければ出さず、作業セッションがつながれば出す ${JSON.stringify(U([cliRoot], { workers: [w1] }))}`);
     const ul = unclosedLine(U([root, tell])[0]);
     assert(ul.includes('指示 m1「直して」') && ul.includes('--closes') && !/がまだ締まっていない/.test(ul) && alertFor({ event: 'unclosed', id: 'm1' }) === null, `unclosed watch: 案内の1行（Stop フックの拾う形ではない）・鳴らさない ${ul}`);
   }
@@ -7173,7 +7258,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos inbox ack <id> [--force]              ユーザーからの指示（cos watch の message）を読んだ印を付ける（この CoS 宛てだけ。画面に「CoS が読んだ」と出る）
   cos inbox link <id> [--derived-from <id>] 指示を、別の指示から派生した件としてつなぐ（この CoS の指示だけ。続きの指示はスレッドから外して派生にし、--derived-from を省けば元のスレッドの頭から）。画面に「CoS がつないだ」と出て、ユーザーが外せる
   cos inbox unlink <id>                     派生のつながりを外す（スレッドから外した続きの指示は元のスレッドに戻る）
-  cos inbox pending-hook                    UserPromptSubmit のフック用: この CoS の、答えが付いて見張りが未配達の項目があれば知らせる文を出す（無ければ何も出さない）
+  cos inbox pending-hook                    UserPromptSubmit のフック用: CoS のペインで打った文を受け箱の指示（source: cli・既読・渡し済み）として置いて id を出し、この CoS の、答えが付いて見張りが未配達の項目があれば知らせる文を出す（無ければ何も出さない）
   cos inbox serve [--port 7788] [--ui-dir DIR]   受け箱の画面を 127.0.0.1 に出す（1つだけ動かす。画面のファイルは --ui-dir で差し替えられる）
   cos inbox service install [--port 7788] | uninstall | status | plist
                                             画面を macOS の launchd で常に動かす（LaunchAgent。install は入っていれば入れ直す・plist は書く中身を出すだけ）
