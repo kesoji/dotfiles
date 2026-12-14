@@ -3,7 +3,7 @@
 //   2. 返事待ち     経路（GET /api/todos の channel: slack・mail）がある未完了の TODO の行。依頼してきた人ごとにまとめ、待たせている日数の長い人から。
 //                   人ごとに経路のラベル（Slack・メール）を出し、開くボタンは経路で文言を変える（CH_JA）
 //   3. ほかの TODO     期日の近い順。畳める（開閉は localStorage に覚える）。済んだものはその中にさらに畳む。
-//                   着手日が先すぎる行（app.js の tfIsFar）は末尾の「先の着手日 n 件」に畳み、件数に数えない（開閉はこのページを開いている間だけ覚える）
+//                   着手日がまだ来ていない行（app.js の tfIsFar）は末尾の「着手日がまだ n 件」に畳み、件数に数えない（開閉はこのページを開いている間だけ覚える）
 // 1つの TODO の行は、上の段に入ったら下の段には出さない（今日 → 返事待ち → ほか の順で先に入る）。
 // 済のチェックは todoAct、「話す」は compose.talkAbout、吹き出しは jumpToTalk（下の TODO の欄と同じ関数）。
 // 待たせている日数は、リンクから読めた投稿の時刻（Slack の p の数字）が先、読めなければ TODO に足した時刻（GET /api/todos の addedAt）。
@@ -13,7 +13,7 @@
 
 const YT_FOLD_KEY = 'cos-inbox-yt-other'; // ほかの TODO の開閉
 const YT_DONE_KEY = 'cos-inbox-yt-done';
-let ytFarOpen = false; // 「先の着手日」の開閉。面は中身が変わるたびに作り直すので、ここに持つ（ブラウザには残さない）
+let ytFarOpen = false; // 「着手日がまだ」の開閉。面は中身が変わるたびに作り直すので、ここに持つ（ブラウザには残さない）
 const DAY = 86400000;
 // 経路の表示名と開くボタンの文言（経路を足すときは、ここと todofile.mjs の CHANNELS に足す）
 const CH_JA = { slack: { label: 'Slack', open: 'Slack で開く' }, mail: { label: 'メール', open: 'メールで開く' } };
@@ -127,7 +127,7 @@ function paintYourTurn(slot, { boards, items: allItems }) {
   const slack = open.filter((r) => !isToday(r) && rowChannel(r.t)); // 返事待ち（経路のある行）
   const rest = open.filter((r) => !isToday(r) && !rowChannel(r.t));
   const other = rest.filter((r) => !tfIsFar(r.t));
-  const far = rest.filter((r) => tfIsFar(r.t)); // 先の着手日: ほかの TODO の末尾に畳む
+  const far = rest.filter((r) => tfIsFar(r.t)); // 着手日がまだ: ほかの TODO の末尾に畳む
   const show = Boolean(boards.length || items.length);
   slot.hidden = !show;
   if (!show) { slot.replaceChildren(); slot.ytSig = ''; return false; }
@@ -165,7 +165,7 @@ function paintYourTurn(slot, { boards, items: allItems }) {
     })) : h('p', { class: 'yt-none', text: '返事待ちはありません' })) : null;
 
   const farBox = far.length ? h('details', { class: 'yt-fold yt-done-fold yt-far-fold', open: ytFarOpen, ontoggle: (e) => { ytFarOpen = e.currentTarget.open; } },
-    h('summary', {}, h('span', { class: 'yt-done-h', text: `先の着手日 ${far.length} 件` })),
+    h('summary', {}, h('span', { class: 'yt-done-h', text: `着手日がまだ ${far.length} 件` })),
     h('div', { class: 'yt-list yt-compact' }, far.map((r) => ytTodo(r, { from: true })))) : null;
   const secOther = rest.length || done.length ? h('section', { class: 'yt-sec yt-other' },
     foldBox(YT_FOLD_KEY, 'yt-other-fold', [ytHead('h-other', 'ほかの TODO', other.length, '期日の近い順')],
