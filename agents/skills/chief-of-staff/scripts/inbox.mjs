@@ -1243,20 +1243,27 @@ export function createMessage(dir, { chief, text, worker = null, images = null, 
 const CLI_INJECTED = /^<(command-message|command-name|command-args|local-command-|task-notification|cross-session-message|agent-message|system-reminder|bash-input|bash-stdout|bash-stderr)/;
 export function cliPromptSkip(text) {
   const t = String(text ?? '').trim();
-  if (!t) return 'empty';
+  if (!unwrapPasted(t)) return 'empty';
   if (t.startsWith('/')) return 'slash';
   if (/^\[cos-watch\]/.test(t)) return 'mod';
   if (CLI_INJECTED.test(t)) return 'injected';
   return null;
 }
 
+// Claude Code は貼り付けた文を <pasted_content id="xxxx"> … </pasted_content id="xxxx"> で包んでフックに渡すので、タグの行を外して中身だけにする。
+// 同じ id の開きと閉じがそろったものだけを外す（文の中でタグの名前に触れただけのもの・中身に含まれる別の id のタグは残す）。前後の文はそのまま。
+const PASTED = /\n?<pasted_content id="([^"\n]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\n?/g;
+export function unwrapPasted(text) {
+  return String(text ?? '').replace(PASTED, '\n$2\n').trim();
+}
+
 // CoS のペインで打った文を、宛先がその CoS の指示（kind: "message"・source: "cli"）として置く。CoS は同じターンで読んでいるので、
 // 最初から既読（status: read）・渡し済み（deliveredAt）にする（cos watch の message で起こさない・知らせない）。
 // cli は { promptId, session }（フックの入力の prompt_id・session_id）。同じ promptId の項目がもうあれば置かずにそれを返す（フックの二重起動への備え）。
-// promptId が無ければ、同じセッション・同じ本文で 60 秒以内の項目を同じものとみなす。長すぎる文は MAX_MESSAGE_CHARS までで切る。
+// promptId が無ければ、同じセッション・同じ本文で 60 秒以内の項目を同じものとみなす。貼り付けを包むタグは外し（unwrapPasted）、長すぎる文は MAX_MESSAGE_CHARS までで切る。
 // 戻り値は { item, created }。
 export function createCliMessage(dir, { chief, text, promptId = null, session = null }, opts = {}) {
-  let body = String(text ?? '').trim();
+  let body = unwrapPasted(text);
   if ([...body].length > MAX_MESSAGE_CHARS) body = `${[...body].slice(0, MAX_MESSAGE_CHARS - 20).join('')}…（長いので途中まで）`;
   return withInboxLock(dir, () => {
     const nowMs = opts.nowMs ?? stampMs();
@@ -2359,6 +2366,26 @@ export function selfTestInbox(assert) {
       assert(cs.turn === 'quiet' && cs.why === 'cli' && threadState({ ...r1.item, source: undefined }, []).why === 'none', `inbox cli: 続きがまだ無い CLI の指示は番を出さない ${JSON.stringify(cs)}`);
       const tl = createItem(cdir, { kind: 'tell', chief: A, title: '始めました', replyTo: r1.item.id });
       assert(threadState(r1.item, [tl]).turn === 'cos' && createItem(cdir, { kind: 'tell', chief: A, title: '終わりました', replyTo: r1.item.id, closes: true }).replyTo === r1.item.id, 'inbox cli: --reply-to でつなげば今までの指示と同じ（締めの報告も出せる）');
+    } finally {
+      rmSync(cdir, { recursive: true, force: true });
+    }
+  }
+
+  // CoS のペインで貼り付けた文: 包むタグ（<pasted_content id=…>）を外して置く
+  {
+    const paste = (s, id = 'e7c5') => `<pasted_content id="${id}">\n${s}\n</pasted_content id="${id}">`;
+    const cdir = mkdtempSync(join(tmpdir(), 'cos-inbox-paste-selftest-'));
+    try {
+      const put = (text, promptId) => createCliMessage(cdir, { chief: A, text, promptId }, { nowMs: T0 }).item;
+      const only = put(paste('貼り付けの1行目\n\n3行目'), 'q1');
+      assert(only.title === '貼り付けの1行目' && only.body === '貼り付けの1行目\n\n3行目', `inbox paste: 貼り付けだけならタグを外して中身だけ ${JSON.stringify(only)}`);
+      const mixed = put(`これを見て\n\n${paste('一つ目', 'aaaa')}\n${paste('二つ目', 'bbbb')}\nお願い`, 'q2');
+      assert(mixed.title === 'これを見て' && mixed.body === 'これを見て\n\n一つ目\n\n二つ目\nお願い', `inbox paste: 前後の文は残してタグだけ外す ${JSON.stringify(mixed.body)}`);
+      assert(unwrapPasted(`前${paste('中')}後`) === '前\n中\n後', 'inbox paste: 行の途中のタグでも前後の文とくっつけない');
+      assert(cliPromptSkip(paste('')) === 'empty' && cliPromptSkip(paste(' \n ')) === 'empty' && cliPromptSkip(`${paste('')}\n直して`) === null, 'inbox paste: 空の貼り付けだけなら置かない');
+      assert(cliPromptSkip(paste('/usr/bin のログ')) === null, 'inbox paste: 貼り付けの中身が / で始まっても置く');
+      const literal = '<pasted_content id="e7c5"> というタグが題に入る';
+      assert(unwrapPasted(literal) === literal && unwrapPasted(paste(paste('内', 'bbbb'), 'aaaa')) === paste('内', 'bbbb'), 'inbox paste: 対になっていないタグと、貼り付けの中身のタグは残す');
     } finally {
       rmSync(cdir, { recursive: true, force: true });
     }
