@@ -167,6 +167,7 @@ const DEFAULT_CFG = {
   askCategories: [],
   // 受け箱: 報告書が「完了」のままこの日数たっても片付いていない作業セッションに、cos watch が確認依頼（review）を出す（0 で出さない）。
   staleDoneReviewDays: 3,
+  landRequiresReview: false,
   // cos send: 同じ作業セッションへの追加の指示がこの回数を超えたら、区切って取り込むよう注意する（止めない・0 で出さない）。
   sendWarnAt: 8,
   // cos spawn: 依頼書に出てくるパスに触る、対象のリポジトリの開いている PR を知らせる（gh を1回呼ぶ・止めない。false で見ない）。
@@ -661,6 +662,11 @@ export function staleLabel(ms) {
 // cos land の判断。止まる理由（reason）か、すること（action: 'ff'＝そのまま ff・'rebase'＝載せ直してから ff・'already'＝取り込み済み）。
 // agentStatus: herdr のエージェントの状態（いなければ null）。dirty: 作業ツリーの git status --porcelain（作業ツリーが無ければ null）。
 // headInBranch: CoS のツリーの HEAD をブランチが含む。branchInHead: ブランチが HEAD に含まれる（＝取り込み済み）。
+// landRequiresReview: その作業セッションの --worker の確認依頼に、この CoS の承認が付いているか。
+export function hasApprovedReview(items, chiefDir, id) {
+  return items.some((x) => x.kind === 'review' && x.worker === id && x.chief?.dir === chiefDir && x.status === 'answered' && x.answer?.choice === 'approve');
+}
+
 export function landPlan({ where, agentStatus, reportState: rs, dirty, headInBranch, branchInHead }) {
   if (where !== 'worktree') return { reason: 'ブランチのある依頼（worktree）ではありません' };
   if (agentStatus === 'working') return { reason: '作業セッションがまだ作業中です（ターンが終わってから）' };
@@ -3400,7 +3406,7 @@ function gitTry(args, cwd) {
 // HEAD を含んでいればそのまま ff、含んでいなければ作業セッションの worktree で HEAD の上に載せ直してから ff。
 // 衝突したら載せ直しをやめて終了コード 1（作業セッションに頼む）。マージの後の検証はしない（chiefRules・CoS の仕事）。
 function cmdLand(argv) {
-  const { pos } = parseArgs(argv);
+  const { pos, opt } = parseArgs(argv, ['force']);
   const id = checkId(pos[0]);
   requireHerdr();
   const ctx = repoCtx();
@@ -3420,6 +3426,9 @@ function cmdLand(argv) {
     branchInHead: hasBranch && gitOk(['merge-base', '--is-ancestor', w.branch, 'HEAD'], gdir),
   });
   if (plan.reason) die(`${id} は取り込めません: ${plan.reason}`);
+  if (ctx.cfg.landRequiresReview && !opt.force && plan.action !== 'already' && !hasApprovedReview(listItems(inboxDir()).items, chiefOf(ctx).dir, id)) {
+    die(`${id} は取り込めません: 確認依頼（cos review --worker ${id}）に承認がまだありません（cos.json の landRequiresReview）。承認をもらうか、ユーザーに確かめてから --force`);
+  }
   // 取り込む前に検査の結果を出す（警告があっても止めない＝close と同じ）。
   try {
     printCheck(id, runCheck(ctx, w));
@@ -5921,6 +5930,10 @@ function selfTestLand(assert) {
   assert(staleLabel(30 * H + 59 * 60_000) === '← 取り込み待ち（完了から 30 時間）', 'stale: 2日未満は時間');
   assert(staleLabel(73 * H) === '← 取り込み待ち（完了から 3 日）', 'stale: 2日以上は日');
   // cos land の判断
+  {
+    const R = (o) => ({ kind: 'review', worker: 'w1', chief: { dir: '/c' }, status: 'answered', answer: { choice: 'approve' }, ...o });
+    assert(hasApprovedReview([R({})], '/c', 'w1') && !hasApprovedReview([R({ answer: { choice: 'reject', text: 'x' } })], '/c', 'w1') && !hasApprovedReview([R({ status: 'open', answer: null })], '/c', 'w1') && !hasApprovedReview([R({ worker: 'w2' })], '/c', 'w1') && !hasApprovedReview([R({ chief: { dir: '/d' } })], '/c', 'w1') && !hasApprovedReview([R({ kind: 'ask' })], '/c', 'w1'), 'land: 承認の付いた確認依頼だけを数える');
+  }
   const P = (o) => landPlan({ where: 'worktree', agentStatus: 'idle', reportState: '完了', dirty: '', headInBranch: true, branchInHead: false, ...o });
   assert(P({}).action === 'ff', 'land: HEAD を含めば ff');
   assert(P({ headInBranch: false }).action === 'rebase', 'land: 含まなければ載せ直す');

@@ -477,6 +477,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
   "inboxMaxOpen": 10,
   "askCategories": [],
   "staleDoneReviewDays": 3,
+  "landRequiresReview": false,
   "reportPendingMin": 15,
   "unclosedHours": 2,
   "sendWarnAt": 8,
@@ -511,6 +512,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 - `reportPendingMin`: 報告書が「完了」になってからこの分数たっても、CoS がその作業セッションの `--worker` の項目を受け箱に出していなければ、`cos watch` が `report-pending` を1回出す（1分に1回見る・`0` で出さない）。画面の「CoS の報告待ち」は既定の 15 分で見る（cos.json の値は読まない）。
 - `unclosedHours`: 指示のスレッドが「CoS の番」のまま、そのスレッドに動いている作業セッション（「完了」でターンが終わったまま片付けていないものは数えない）も未対応の要返事・確認依頼・やることも無い状態がこの時間続いたら、`cos watch` が `unclosed` を1スレッドにつき1回出す（1分に1回見る・数え始めから 72 時間まで・`0` で出さない）。出した印は状態の置き場所の `unclosed.json`。
 - `staleDoneReviewDays`: 報告書が「完了」になってからこの日数たっても片付いていない作業セッションに、`cos watch` が受け箱の確認依頼を1回出す（10 分に1回見る。同じ作業セッションには一度だけ。`0` で出さない）。マージ済みか push 済みで未コミットが無ければ、確認依頼の代わりに片付ける（`auto-closed`。確認依頼を出した後でも片付け、その確認依頼は取り下げる）。
+- `landRequiresReview`: `true` なら、`cos land <ID>` はその作業セッションの `--worker` の確認依頼（`cos review`）にユーザーの承認が付いているときだけ取り込む（無ければ止まる。取り込み済みなら止めない）。ユーザーに確かめたうえで越えるなら `--force`。取り込みの OK の前に land してしまう誤りを止めるため。
 - `periodic`: 定期の見回り。`[{ "name": "slack-check", "everyMin": 30, "hours": "09:00-20:00", "days": "mon-fri" }]` の形。`cos watch` は1周ごとに、前回の実施（`cos periodic done`）から `everyMin` 分を過ぎ、いまが時間帯の中なら `periodic` を出して終わる（上の「見張りと対応」）。`hours`（`"HH:MM-HH:MM"`・終わりは含まない・日をまたがない）と `days`（`sun mon tue wed thu fri sat` の範囲 `"mon-fri"` か並び `"mon,wed,fri"`）は省略でき、省略したら常に対象。時刻はローカル時刻。`name` は英数字・`. _ -`。形が違えば cos のコマンドが止まって知らせる。`cos status` と `cos reorient --hook` に次回が1行出る。手順そのもの（何を見回るか）は `chiefRules` や CLAUDE.md に書く。
 - `issueLists` / `taskLists`: この CoS の課題リスト／タスクリスト（上の「課題とタスク」）。`issueLists` が空でなければ `cos spawn` に関所が付く。形が違えば cos のコマンドが止まって知らせる。1つの要素の形:
   ```json
