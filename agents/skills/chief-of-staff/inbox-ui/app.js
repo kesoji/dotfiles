@@ -958,6 +958,12 @@ const compose = (() => {
 // 締切を過ぎた → 今日 → 着手できる → 先のもの → 起きた日だけ → いつでも → 読めない行 → 済（todofile.mjs の STATE_RANK と同じ）。知らない state は先のものと同じに
 const TF_RANK = { overdue: 0, today: 1, startable: 2, future: 3, noted: 4, anytime: 5, unreadable: 6, done: 7 };
 const tfRank = (t) => TF_RANK[t.state] ?? TF_RANK.future;
+// 着手日がこの日数より先の行は、TODO の欄と「あなたの番」の「ほかの TODO」で末尾の「先の着手日 n 件」に畳む（件数にも数えない）。
+// 14 日＝2週間先まで見えていれば、次の週の準備に間に合う。それより先は、いま見る行を埋もれさせるだけなので隠す。
+// 畳むのは着手日（after）でまだ来ていない（future）行だけ。締切・起きた日・いつでも・読めない行は近さによらず出す。CLI の一覧は変えない（画面だけ）
+const TF_FAR_AFTER_DAYS = 14;
+const tfDaysAhead = (t) => (t.due && state.today ? Math.round((Date.parse(`${t.due}T00:00:00Z`) - Date.parse(`${state.today}T00:00:00Z`)) / 86400000) : null);
+const tfIsFar = (t) => !t.done && t.dueKind === 'after' && t.state === 'future' && tfDaysAhead(t) > TF_FAR_AFTER_DAYS;
 function todoRows(boards) {
   const rows = boards.flatMap((b) => b.files.flatMap((f) => f.todos.map((t) => ({ id: `${b.dir}\n${f.path}\n${t.id}`, chief: b.name, dir: b.dir, file: f.path, label: f.label, t }))));
   return rows.sort((a, b) => tfRank(a.t) - tfRank(b.t)
@@ -1182,7 +1188,7 @@ function render() {
   // TODO（TODO ファイルの未完了の行。受け箱の項目ではないので、返事待ちには数えない）
   if (state.kind === 'tfile' && state.todosLoaded && !state.todos.length) state.kind = '';
   const tfAll = todoRows(state.todos);
-  const tfOpenN = (name) => tfAll.filter((r) => !r.t.done && (!name || r.chief === name)).length;
+  const tfOpenN = (name) => tfAll.filter((r) => !r.t.done && !tfIsFar(r.t) && (!name || r.chief === name)).length; // 先の着手日（畳む行）は数えない
   const tfDueN = tfAll.filter((r) => (r.t.state === 'overdue' || r.t.state === 'today') && (!state.filter || r.chief === state.filter)).length;
   const allN = { ask: c.ask + wqN(''), review: c.review, todo: nTodo, tell: c.tell, tfile: tfOpenN('') };
   const kindLabel = { ask: '要返事', review: '確認', todo: 'やること', tell: '読むだけ', tfile: 'TODO' };
@@ -1281,11 +1287,15 @@ function render() {
   // TODO の欄: 絞り込んだ CoS の TODO ファイルの行。未完了を期日の近い順に、済んだものは畳んで下に。
   const boards = kindOk('tfile') ? state.todos.filter((b) => !state.filter || b.name === state.filter) : [];
   const tfRows = todoRows(boards);
-  const tfOpen = tfRows.filter((r) => !r.t.done);
+  const tfOpen = tfRows.filter((r) => !r.t.done && !tfIsFar(r.t));
+  const tfFar = tfRows.filter((r) => tfIsFar(r.t)); // 先の着手日: 末尾に畳む（開閉はこの details が覚える。ブラウザには残さない）
   const tfDone = tfRows.filter((r) => r.t.done);
   const noTouch = () => {};
   reconcile($('list-tfile'), tfOpen, todoRow, todoSig, noTouch);
+  reconcile($('list-tfile-far'), tfFar, todoRow, todoSig, noTouch);
   reconcile($('list-tfile-done'), tfDone, todoRow, todoSig, noTouch);
+  $('tfile-far').hidden = !tfFar.length;
+  $('tfile-far-n').textContent = String(tfFar.length);
   if (!$('tfile-add-slot').firstChild) $('tfile-add-slot').append(todoAdd.form);
   todoAdd.update();
   // TODO の列は、TODO ファイルを持つ CoS がいる限り残す（絞り込んだ CoS に無ければ「未完了の TODO はありません」）
@@ -1293,7 +1303,7 @@ function render() {
   colN('n-tfile', tfOpen.length);
   if (!state.todos.length) $('sec-tfile').hidden = true;
   $('list-tfile').hidden = !tfOpen.length;
-  $('tfile-empty').hidden = Boolean(tfOpen.length);
+  $('tfile-empty').hidden = Boolean(tfOpen.length || tfFar.length);
   $('tfile-done').hidden = !tfDone.length;
   $('tfile-done-count').textContent = `（${tfDone.length} 件）`;
   $('tfile-sub').textContent = boards.flatMap((b) => b.files.map((f) => `${boards.length > 1 ? `${b.name} の ` : ''}${f.label}`)).join('・');
