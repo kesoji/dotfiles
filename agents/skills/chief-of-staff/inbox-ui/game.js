@@ -121,11 +121,14 @@ const nodeTurn = (m) => (m.status === 'withdrawn' ? 'withdrawn' : msgTurn(m));
 // 未読の読むだけ（まだ読んでいないもの。既読になって薄くなっている途中のものは数えない）
 const unreadOf = (m) => { const t = state.threads.get(m.id); return t ? t.unread.filter((x) => x.status === 'open') : []; };
 // 完了・静かな指示（畳んでよい）。あなたの番・CoS が未読・作業中・未読の読むだけが残るものは畳まない（畳むと残っていると分からない）。
+// 読むだけは、既読になって薄くなって消えるまで畳まない（吹き出しの中で開いて既読にした行が、図から行ごと消えて吹き出しが閉じないように）。
+// 吹き出しを開いている指示も畳まない（読んでいる最中に起点が図から消えて閉じないように。閉じた後の描き直しで畳む）。
 // 完了は、締めの報告が薄くなって消えるまで畳まない。それ以外は、最後の出来事が 24 時間より前なら畳む
 function msgSettled(m) {
   const t = state.threads.get(m.id);
   if (t && t.focus.length) return false;
-  if (unreadOf(m).length) return false;
+  if (t && t.unread.length) return false; // 未読と、既読になって薄くなっている途中（kept）
+  if (wpop.isOpen(`m:${m.id}`)) return false;
   if (m.status === 'open' || msgStage(m).stage === 2) return false;
   if (m.status === 'withdrawn') return true;
   const s = stateOf(m);
