@@ -73,6 +73,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  closeSync,
+  readSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -3652,12 +3655,38 @@ function findTranscript(sid, known) {
   return null;
 }
 
-// 会話ログは大きい（100MB を超えることもある）ので、人の発言を含みうる行（"human" を含む行）だけを JSON として読む。
+// ファイルを chunk バイトずつ読んで行に切る。会話ログは 512MB（Node の文字列の上限）を超えることがあり、
+// readFileSync で丸ごと読むと ERR_STRING_TOO_LONG で落ちる（2026-12-14 の振り返りで 629MB のログが落ちた）。
+// 行の途中で切れた分は次の塊につなぐ。UTF-8 の文字の途中で切れないよう、行の区切り（0x0a）までをバイトで切ってから文字にする。
+export function* readLinesSync(file, chunk = 64 * 1024 * 1024) {
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(chunk);
+    let rest = Buffer.alloc(0);
+    for (;;) {
+      const n = readSync(fd, buf, 0, chunk, null);
+      if (n === 0) break;
+      let data = Buffer.concat([rest, buf.subarray(0, n)]);
+      let start = 0;
+      for (let i = data.indexOf(0x0a, start); i !== -1; i = data.indexOf(0x0a, start)) {
+        yield data.subarray(start, i).toString('utf8');
+        start = i + 1;
+      }
+      rest = Buffer.from(data.subarray(start));
+    }
+    if (rest.length) yield rest.toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// 会話ログは大きい（100MB を超え、512MB を超えることもある）ので、少しずつ読み、
+// 人の発言を含みうる行（"human" を含む行）だけを JSON として読む。
 // 読めない行（書きかけの最終行など）は数えて下書きに出す（黙って捨てない）。
 function readHumanEntries(file) {
   const entries = [];
   let bad = 0;
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
+  for (const line of readLinesSync(file)) {
     if (!line.includes('"human"')) continue;
     try {
       entries.push(JSON.parse(line));
@@ -6328,6 +6357,21 @@ function selfTestPeriodic(assert) {
 }
 
 // cos retro collect の受け箱の分: 期間の内外・他の CoS の指示が混ざらないこと（試験用の受け箱＝COS_INBOX_DIR で通しで試す）。
+function selfTestReadLines(assert) {
+  const d = mkdtempSync(join(tmpdir(), 'cos-lines-'));
+  try {
+    const f = join(d, 'log.jsonl');
+    // 小さな塊（7 バイト）で、行が塊をまたぐ・多バイト文字が塊の境目にかかる・最後に改行が無い、を通す
+    writeFileSync(f, 'あいう\n{"human":1}\n\nえお');
+    const got = [...readLinesSync(f, 7)];
+    assert(JSON.stringify(got) === JSON.stringify(['あいう', '{"human":1}', '', 'えお']), `readLinesSync: 塊をまたぐ行と多バイト文字 ${JSON.stringify(got)}`);
+    writeFileSync(f, 'a\n');
+    assert(JSON.stringify([...readLinesSync(f, 1)]) === JSON.stringify(['a']), 'readLinesSync: 最後の改行のあとに空の行を出さない');
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+}
+
 function selfTestRetroInbox(assert) {
   const tmp = mkdtempSync(join(tmpdir(), 'cos-retro-inbox-selftest-'));
   try {
@@ -6457,6 +6501,7 @@ async function selfTest() {
   selfTestStopHookTurn(assert);
   selfTestPendingHook(assert);
   selfTestPeriodic(assert);
+  selfTestReadLines(assert);
   selfTestRetroInbox(assert);
   selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
