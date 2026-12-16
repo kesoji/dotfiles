@@ -122,6 +122,10 @@ const DEFAULT_CFG = {
   agentPrefix: '',
   setup: '',
   setupTimeoutSec: 1200,
+  // cos close（と見張りの auto-closed）: worktree を消す前に、その worktree を cwd にして流す後始末（setup の対。空なら流さない）。
+  // 環境変数は setup と同じ（COS_WORKER_ID・COS_WORKER_REPORT・COS_WORKER_MODE・COS_REPO_MAIN）。失敗・時間切れでも片付けは続ける。
+  teardown: '',
+  teardownTimeoutSec: 300,
   workerRules: '',
   chiefRules: '',
   maxWorkers: 3,
@@ -526,6 +530,32 @@ export function autoCloseVia({ where, hasBranch, merged, pushed, dirty }) {
   return null;
 }
 
+// 題（title）の「PR #N」の N（無ければ null）。引き継ぎ（shared）・--no-worktree（detached）の依頼の自動の片付けに使う。
+export function prNumberInTitle(title) {
+  const m = /PR #(\d+)/.exec(String(title ?? ''));
+  return m ? Number(m[1]) : null;
+}
+
+// 見張りが自動の片付けを試す依頼か: 自分の worktree とブランチを持つ依頼（autoCloseVia）と、
+// 題に「PR #N」がある引き継ぎ（shared）・--no-worktree（detached）の依頼（prAutoCloseVia）。
+export function canAutoClose(w) {
+  if (w?.where === 'worktree') return true;
+  return (w?.where === 'shared' || w?.where === 'detached') && prNumberInTitle(w.title) !== null;
+}
+
+// 引き継ぎ（shared）・--no-worktree（detached）の依頼を、確認依頼を出さずに片付けてよいか。'pr-merged' | 'pr-closed' | null。
+// 題に「PR #N」があり、その PR が MERGED か CLOSED（prState は gh pr view N --json state の state。gh が失敗したら null）で、
+// 報告書が「完了」のときだけ。detached は自分の worktree を消すので、未コミットが確かめて空（''）で、
+// どこにも無いコミット（stranded: HEAD が本体の HEAD にもリモートのブランチにも含まれない）が無いときだけ。
+export function prAutoCloseVia({ where, title, report, prState, dirty = null, stranded = false }) {
+  if (where !== 'shared' && where !== 'detached') return null;
+  if (prNumberInTitle(title) === null || report !== '完了') return null;
+  if (where === 'detached' && (dirty !== '' || stranded)) return null;
+  if (prState === 'MERGED') return 'pr-merged';
+  if (prState === 'CLOSED') return 'pr-closed';
+  return null;
+}
+
 // 依頼書の本文から、リポジトリの中のパスらしいもの（cos spawn の開いている PR の注意に使う）を拾う。
 // 誤検知より取りこぼしを許す: 2段以上（a/b…）で、最後が拡張子つきのファイルか「/」で終わるディレクトリのものだけ。
 // 絶対パス・~/・URL・「..」を含むものは拾わない（手元の場所の話で、リポジトリのパスではないことが多い）。
@@ -574,7 +604,7 @@ export function autoClosePlan(stale, notYet, workers, { tried = new Map(), nowMs
   for (const s of stale) {
     const w = workers[s.id];
     const review = notYet.has(s.id);
-    const canClose = w?.where === 'worktree';
+    const canClose = canAutoClose(w);
     if (!review && (!canClose || nowMs - (tried.get(s.id) ?? -Infinity) < retryMs)) continue;
     out.push({ ...s, tryClose: canClose, review });
   }
@@ -588,10 +618,16 @@ export function openReviewsOf(items, chiefDir, id) {
 
 // 見張りが自動で片付けた件を CoS に渡す1行（会話でユーザーに一言伝える材料）。
 export function autoClosedLine(ev) {
-  const why = ev.via === 'merged' ? `${ev.branch} が HEAD にマージ済み` : `${ev.branch} が push 済み（${ev.remote}）`;
+  const why = {
+    merged: `${ev.branch} が HEAD にマージ済みで未コミットも無い`,
+    pushed: `${ev.branch} が push 済み（${ev.remote}）で未コミットも無い`,
+    'pr-merged': `PR #${ev.pr} がマージ済み`,
+    'pr-closed': `PR #${ev.pr} がマージされずに閉じられている`,
+  }[ev.via] ?? ev.via;
   const wd = ev.withdrawn?.length ? `。未対応だった確認依頼 ${ev.withdrawn.join('・')} は取り下げた` : '';
+  const td = ev.teardown && ev.teardown.result !== 'ok' ? `。${ev.teardown.line}` : '';
   const uc = ev.unclosed ? `\n${unclosedNoticeLine(ev.unclosed)}` : '';
-  return `${ev.id}${ev.title && ev.title !== ev.id ? `（${ev.title}）` : ''}: 完了のまま残っていたが、${why}で未コミットも無いので、聞かずに片付けた（cos close と同じ・控え ${ev.archive}）${wd}。ユーザーに一言伝える${uc}`;
+  return `${ev.id}${ev.title && ev.title !== ev.id ? `（${ev.title}）` : ''}: 完了のまま残っていたが、${why}ので、聞かずに片付けた（cos close と同じ・控え ${ev.archive}）${wd}${td}。ユーザーに一言伝える${uc}`;
 }
 
 // 見張りの unclosed（締め忘れ・続きの出し忘れ）を CoS に渡す1行。音は鳴らさない。
@@ -693,6 +729,29 @@ export function setupFor(where, opt, cfgSetup) {
   if (where === 'worktree') return opt['no-setup'] ? null : cfgSetup;
   if (where === 'detached') return opt.setup && !opt['no-setup'] ? cfgSetup : null;
   return null;
+}
+
+// 片付けで worktree を消す前に流す後始末（cos.json の teardown）と時間切れ（秒）。無ければ null。
+// setup と同じ選び方: CoS のリポジトリの依頼はその cos.json（hubCfg）、--repo の依頼は repos の項目（repoEnt）の teardown →
+// 対象の cos.json（targetCfg）の teardown。自分の worktree を持たない依頼（shared・tab）では流さない。
+export function teardownFor(w, { hubCfg, repoEnt = null, targetCfg = null }) {
+  if (!hasOwnWorktree(w)) return null;
+  const cfg = w.repo ? targetCfg : hubCfg;
+  const cmd = w.repo ? (repoEnt && typeof repoEnt === 'object' && repoEnt.teardown) || targetCfg?.teardown : hubCfg?.teardown;
+  if (!cmd) return null;
+  const sec = Number(cfg?.teardownTimeoutSec);
+  return { cmd, timeoutSec: sec > 0 ? sec : DEFAULT_CFG.teardownTimeoutSec };
+}
+
+// 後始末を流す（sh -c・cwd は worktree）。投げない。{ result: 'ok' | 'failed' | 'timeout', line: 出力の最後に出す1行 }。
+export function runTeardown({ cmd, timeoutSec }, { cwd, env = process.env }) {
+  const t0 = Date.now();
+  const r = spawnSync('sh', ['-c', cmd], { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutSec * 1000, maxBuffer: 16 * 1024 * 1024 });
+  const last = `${r.stdout ?? ''}\n${r.stderr ?? ''}`.split('\n').map((l) => l.trim()).filter(Boolean).pop();
+  if (r.error?.code === 'ETIMEDOUT') return { result: 'timeout', line: `後始末（teardown）が ${timeoutSec} 秒で終わらないので止めた（片付けは続けた）` };
+  if (r.error) return { result: 'failed', line: `後始末（teardown）を流せなかった: ${r.error.message}（片付けは続けた）` };
+  if (r.status !== 0) return { result: 'failed', line: `後始末（teardown）が失敗した（終了コード ${r.status ?? r.signal}${last ? `: ${last.slice(0, 200)}` : ''}）。片付けは続けた` };
+  return { result: 'ok', line: `後始末（teardown）を流した（${Math.round((Date.now() - t0) / 1000)} 秒）` };
 }
 
 // ── 週1回の振り返り ──
@@ -3319,9 +3378,39 @@ function workerGitState(ctx, w, { log = console.log, fetched = null } = {}) {
   return { hasBranch, merged, pushed, dirty };
 }
 
+// その依頼の後始末（teardownFor）。--repo の依頼は、ハブの cos.json の repos のうち同じ本体を指す項目と、対象の cos.json を読む
+// （repoCtx は読めないと die する＝見張りを落とさないよう、ここでは自分で読む。読めなければ無いものとして扱う）。
+function workerTeardown(ctx, w) {
+  let repoEnt = null;
+  let targetCfg = null;
+  if (w.repo) {
+    const same = (a, b) => {
+      try {
+        return realpathSync(a) === realpathSync(b);
+      } catch {
+        return false;
+      }
+    };
+    for (const ent of Object.values(ctx.cfg.repos ?? {})) {
+      const raw = typeof ent === 'string' ? ent : ent?.path;
+      if (raw && same(resolve(raw.replace(/^~(?=\/|$)/, homedir())), w.repo)) {
+        repoEnt = ent;
+        break;
+      }
+    }
+    try {
+      targetCfg = JSON.parse(readFileSync(join(w.repo, '.claude', 'cos.json'), 'utf8'));
+    } catch {
+      targetCfg = null;
+    }
+  }
+  return teardownFor(w, { hubCfg: ctx.cfg, repoEnt, targetCfg });
+}
+
 // cos close の片付けの本体（判定は済んでいる前提）。cmdClose と見張りの自動の片付け（autoStaleReviews）が呼ぶ。
 // 控えを archive に取り、エージェントを止め、worktree（とブランチ）か、ワークスペース・受け箱を片付けて台帳に残す。
-// auto: 見張りが聞かずに片付けたとき 'merged' | 'pushed'（台帳と出来事の記録に残す）。投げることがある（呼ぶ側が受ける）。
+// auto: 見張りが聞かずに片付けたとき 'merged' | 'pushed' | 'pr-merged' | 'pr-closed'（台帳と出来事の記録に残す）。投げることがある（呼ぶ側が受ける）。
+// 自分の worktree を持つ依頼は、消す前に cos.json の teardown を流す（失敗・時間切れでも続ける）。返す teardown は { result, line } か null。
 function closeWorker(ctx, w, { merged, pushed, dirty, force = false, keepBranch = false, auto = null }) {
   const { id } = w;
   const gdir = gitDirOf(ctx, w);
@@ -3335,7 +3424,14 @@ function closeWorker(ctx, w, { merged, pushed, dirty, force = false, keepBranch 
   // エージェントを止める前に見張りの対象から外す。止めてから closed を書くまでの間に cos watch が gone を拾い、誤って急ぎの知らせを鳴らしていた
   setWorker(ctx, id, { state: 'closing' });
   stopAgent(w);
+  let teardown = null;
   if (hasOwnWorktree(w)) {
+    // 後始末（docker compose のコンテナ・ネットワークなど、worktree を消しても残るもの）。エージェントを止めてから、worktree を消す前に流す。
+    const td = existsSync(w.cwd) ? workerTeardown(ctx, w) : null;
+    if (td) {
+      const env = { ...process.env, COS_WORKER_ID: id, COS_WORKER_REPORT: w.report ?? '', COS_WORKER_MODE: w.where, COS_REPO_MAIN: w.repo ?? ctx.main };
+      teardown = runTeardown(td, { cwd: w.cwd, env });
+    }
     // マージ済み・未コミット無しなら worktree の削除にだけ --force を付ける（サブモジュールを持つ worktree は git が消さない）。
     // 台帳の forced はユーザーが --force を付けたときだけ（振り返りの数字を濁さない）。
     const rmForce = worktreeRemoveForce({ userForce: force, merged, pushed, dirty }) ? ['--force'] : [];
@@ -3363,8 +3459,8 @@ function closeWorker(ctx, w, { merged, pushed, dirty, force = false, keepBranch 
     ...(pushed ? { pushed } : {}),
     ...(auto ? { autoClosed: auto } : {}),
   });
-  logEvent(ctx, { id, kind: 'closed', forced: Boolean(force), auto: auto ?? undefined });
-  return { archive };
+  logEvent(ctx, { id, kind: 'closed', forced: Boolean(force), auto: auto ?? undefined, teardown: teardown?.result });
+  return { archive, teardown };
 }
 
 function cmdClose(argv) {
@@ -3383,11 +3479,13 @@ function cmdClose(argv) {
   const st = workerGitState(ctx, w);
   if (st.dirty && !opt.force) die(`未コミットの変更があります（捨ててよければ --force）:\n${st.dirty}`);
   if (w.where === 'worktree' && !st.merged && !st.pushed && !opt.force) die(`${w.branch} は${w.repo ? ` ${w.repo} の` : 'このツリーの'} HEAD にマージされておらず、push もされていません（捨ててよければ --force）`);
-  const { archive } = closeWorker(ctx, w, { ...st, force: Boolean(opt.force), keepBranch: Boolean(opt['keep-branch']) });
+  const { archive, teardown } = closeWorker(ctx, w, { ...st, force: Boolean(opt.force), keepBranch: Boolean(opt['keep-branch']) });
   const { pushed } = st;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'close');
   if (pushed) console.log(`push 済み（${pushed}）なので片付けました`);
   console.log(`片付けました: ${id}（控え ${archive}）`);
+  // 後始末の結果は片付けの出力の最後に1行（締め忘れの知らせはその後＝いつも最後）
+  if (teardown) console.log(teardown.line);
   // 締め忘れの知らせは出力の最後に（Stop フックがこの行を会話ログから拾い、ターンの終わりまでに締めか続きが無ければ止める）
   const uc = unclosedFor(ctx, w);
   if (uc) console.log(`\n${unclosedNoticeLine(uc)}`);
@@ -5401,8 +5499,20 @@ function inboxLine(ctx) {
 
 // 報告書が「完了」のまま staleDoneReviewDays 日たっても片付いていない作業セッションに、確認依頼を1回だけ出す。
 // ただしブランチがマージ済みか push 済みで未コミットも無ければ（autoCloseVia）、聞かずに cos close と同じ片付けをする。
+// 引き継ぎ（shared）・--no-worktree（detached）は、題の「PR #N」が MERGED・CLOSED なら同じく片付ける（prAutoCloseVia・gh は対象のリポジトリで）。
 // 確認依頼を出し済みでも同じ条件で片付け、未対応のまま残っている確認依頼は取り下げる（試すのは1時間に1回・autoClosePlan）。
 // { reviews: 出した項目, closed: 片付けた件の出来事（event 'auto-closed'） } を返す。cos watch が10分に1回呼ぶ（LLM を起こさずに、取り込み待ちをユーザーの画面に出す）。
+// --no-worktree（detached）の worktree の HEAD に、どこにも無いコミットがあるか（本体の HEAD にもリモートのブランチにも含まれない）。
+// 確かめられなければ true（消すと失うかもしれないものは片付けない）。
+function strandedHead(ctx, w) {
+  if (!existsSync(w.cwd ?? '')) return false; // worktree が無ければ失うものも無い
+  const head = gitTry(['rev-parse', 'HEAD'], w.cwd);
+  if (!head.ok) return true;
+  if (gitOk(['merge-base', '--is-ancestor', head.out, 'HEAD'], gitDirOf(ctx, w))) return false;
+  const r = gitTry(['branch', '-r', '--contains', head.out], w.cwd);
+  return !(r.ok && remoteBranchesContaining(r.out).length > 0);
+}
+
 function autoStaleReviews(ctx, led, { tried = new Map() } = {}) {
   const none = { reviews: [], closed: [] };
   const days = Number(ctx.cfg.staleDoneReviewDays);
@@ -5424,9 +5534,25 @@ function autoStaleReviews(ctx, led, { tried = new Map() } = {}) {
       tried.set(w.id, Date.now());
       try {
         const st = workerGitState(ctx, w, { log: () => {}, fetched });
-        const via = autoCloseVia({ where: w.where, ...st });
+        let via;
+        let pr = null;
+        if (w.where === 'worktree') {
+          via = autoCloseVia({ where: w.where, ...st });
+        } else {
+          pr = prNumberInTitle(w.title);
+          const report = readReport(w).state;
+          let prState = null;
+          if (report === '完了') {
+            try {
+              prState = execFileSync('gh', ['pr', 'view', String(pr), '--json', 'state', '-q', '.state'], { cwd: gitDirOf(ctx, w), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 }).trim();
+            } catch {
+              // gh が無い・認証切れ・通信の失敗は、今までどおり確認依頼
+            }
+          }
+          via = prAutoCloseVia({ where: w.where, title: w.title, report, prState, dirty: w.where === 'detached' && !existsSync(w.cwd ?? '') ? '' : st.dirty, stranded: w.where === 'detached' && strandedHead(ctx, w) });
+        }
         if (via) {
-          const { archive } = closeWorker(ctx, w, { ...st, auto: via });
+          const { archive, teardown } = closeWorker(ctx, w, { ...st, auto: via });
           // 出してあった確認依頼が未対応で残っていれば取り下げる（片付いたものをユーザーに聞き続けない）
           const withdrawn = [];
           for (const x of openReviewsOf(items, ctx.root, w.id)) {
@@ -5439,7 +5565,7 @@ function autoStaleReviews(ctx, led, { tried = new Map() } = {}) {
           }
           // 元の指示がまだ締まっていなければ出来事に添える（autoClosedLine が知らせの1行を足す）。取り下げた確認依頼は数えない
           const uc = unclosedFor(ctx, w, items.map((x) => (withdrawn.includes(x.id) ? { ...x, status: 'withdrawn' } : x)));
-          closed.push({ event: 'auto-closed', id: w.id, title: w.title ?? w.id, via, branch: w.branch, ...(via === 'pushed' ? { remote: st.pushed } : {}), archive, ...(withdrawn.length ? { withdrawn } : {}), ...(uc ? { unclosed: { id: uc.id, title: uc.title } } : {}) });
+          closed.push({ event: 'auto-closed', id: w.id, title: w.title ?? w.id, via, ...(pr ? { pr } : { branch: w.branch }), ...(via === 'pushed' ? { remote: st.pushed } : {}), archive, ...(withdrawn.length ? { withdrawn } : {}), ...(teardown ? { teardown } : {}), ...(uc ? { unclosed: { id: uc.id, title: uc.title } } : {}) });
           continue;
         }
       } catch (e) {
@@ -5830,7 +5956,7 @@ function selfTestLand(assert) {
   assert(autoCloseVia({ ...wt, merged: true, dirty: null }) === null, 'auto-close: 作業ツリーが確かめられなければ確認依頼のまま');
   assert(autoCloseVia(wt) === null, 'auto-close: マージも push もされていなければ確認依頼のまま');
   assert(autoCloseVia({ ...wt, where: 'detached', merged: true }) === null, 'auto-close: --no-worktree（detached）は確認依頼のまま');
-  assert(autoCloseVia({ where: 'shared', hasBranch: false, merged: true, pushed: null, dirty: null }) === null, 'auto-close: 引き継ぎ（shared）は確認依頼のまま');
+  assert(autoCloseVia({ where: 'shared', hasBranch: false, merged: true, pushed: null, dirty: null }) === null, 'auto-close: 引き継ぎ（shared）はブランチの判定では片付けない（PR の判定は prAutoCloseVia）');
   assert(autoCloseVia({ ...wt, hasBranch: false, merged: true }) === null, 'auto-close: ブランチが無ければ確認依頼のまま');
   assert(autoClosedLine({ id: 'p2', title: '片付け', via: 'pushed', branch: 'cos/p2', remote: 'origin/cos/p2', archive: '/a' }).includes('cos/p2 が push 済み（origin/cos/p2）'), 'auto-close: 知らせの1行');
   assert(autoClosedLine({ id: 'p2', via: 'merged', branch: 'cos/p2', archive: '/a', withdrawn: ['i1'] }).includes('確認依頼 i1 は取り下げた'), 'auto-close: 取り下げた確認依頼も1行に');
@@ -5844,6 +5970,58 @@ function selfTestLand(assert) {
     assert(plan([], { tried }) === 'a:T-', `auto-close plan: 出し済みは1時間たつまで試し直さない ${plan([], { tried })}`);
     assert(plan([], { tried: new Map([['b', 8 * 3_600_000]]) }) === 'a:T- b:T-', 'auto-close plan: 1時間たてば試し直す');
     assert(plan(['b'], { tried }) === 'a:T- b:TR', 'auto-close plan: 確認依頼をまだ出していなければ間隔に関係なく試す');
+  }
+  // 引き継ぎ（shared）・--no-worktree（detached）: 題の PR #N が MERGED・CLOSED なら片付ける（prAutoCloseVia）
+  {
+    assert(prNumberInTitle('PR #123 のレビュー対応') === 123 && prNumberInTitle('PR#9') === null && prNumberInTitle(null) === null, 'auto-close pr: 題の PR 番号');
+    const sh = { where: 'shared', title: 'PR #42 の引き継ぎ', report: '完了', prState: 'MERGED' };
+    assert(prAutoCloseVia(sh) === 'pr-merged', 'auto-close pr: 引き継ぎで PR がマージ済みなら片付ける');
+    assert(prAutoCloseVia({ ...sh, prState: 'CLOSED' }) === 'pr-closed', 'auto-close pr: PR が閉じていれば片付ける');
+    assert(prAutoCloseVia({ ...sh, prState: 'OPEN' }) === null && prAutoCloseVia({ ...sh, prState: null }) === null, 'auto-close pr: PR が開いている・gh が失敗したら確認依頼のまま');
+    assert(prAutoCloseVia({ ...sh, report: '進行中' }) === null, 'auto-close pr: 報告書が「完了」でなければ片付けない');
+    assert(prAutoCloseVia({ ...sh, title: '引き継ぎ' }) === null, 'auto-close pr: 題に PR 番号が無ければ確認依頼のまま');
+    assert(prAutoCloseVia({ ...sh, where: 'worktree' }) === null && prAutoCloseVia({ ...sh, where: 'tab' }) === null, 'auto-close pr: worktree（ブランチの判定）と tab は対象外');
+    const dt = { ...sh, where: 'detached', dirty: '' };
+    assert(prAutoCloseVia(dt) === 'pr-merged', 'auto-close pr: detached も未コミット無しなら片付ける');
+    assert(prAutoCloseVia({ ...dt, dirty: ' M a' }) === null && prAutoCloseVia({ ...dt, dirty: null }) === null, 'auto-close pr: detached に未コミットがある・確かめられなければ確認依頼のまま');
+    assert(prAutoCloseVia({ ...dt, stranded: true }) === null, 'auto-close pr: detached にどこにも無いコミットがあれば確認依頼のまま');
+    assert(canAutoClose({ where: 'worktree' }) && canAutoClose({ where: 'shared', title: 'PR #1' }) && canAutoClose({ where: 'detached', title: 'x PR #1' }), 'auto-close pr: 試す対象');
+    assert(!canAutoClose({ where: 'shared', title: 'x' }) && !canAutoClose({ where: 'tab', title: 'PR #1' }) && !canAutoClose(undefined), 'auto-close pr: PR 番号の無い引き継ぎ・tab は試さない');
+    // 段取り: PR 番号のある引き継ぎは、確認依頼を出し済みでも1時間に1回試す（gh を10分ごとに呼ばない）
+    const W = { s: { where: 'shared', title: 'PR #5' }, n: { where: 'shared', title: 'x' } };
+    const st2 = [{ id: 's', ms: 1 }, { id: 'n', ms: 1 }];
+    const plan = (notYet, o) => autoClosePlan(st2, new Set(notYet), W, { nowMs: 10 * 3_600_000, ...o }).map((x) => `${x.id}:${x.tryClose ? 'T' : '-'}${x.review ? 'R' : '-'}`).join(' ');
+    assert(plan(['s', 'n']) === 's:TR n:-R', `auto-close pr plan: 未依頼の引き継ぎ ${plan(['s', 'n'])}`);
+    assert(plan([]) === 's:T-' && plan([], { tried: new Map([['s', 10 * 3_600_000 - 60_000]]) }) === '', 'auto-close pr plan: 出し済みは1時間に1回');
+    const l = autoClosedLine({ id: 'h1', title: 'PR #5 の引き継ぎ', via: 'pr-merged', pr: 5, archive: '/a', withdrawn: ['i9'] });
+    assert(l.includes('PR #5 がマージ済み') && l.includes('確認依頼 i9 は取り下げた') && !l.includes('undefined'), `auto-close pr: 知らせの1行 ${l}`);
+    assert(autoClosedLine({ id: 'h1', via: 'pr-closed', pr: 5, archive: '/a' }).includes('PR #5 がマージされずに閉じられている'), 'auto-close pr: 閉じた PR の1行');
+  }
+  // 後始末（teardown）: 選び方と流し方
+  {
+    const hub = { teardown: 'hub-td', teardownTimeoutSec: 10 };
+    assert(teardownFor({ where: 'worktree' }, { hubCfg: hub })?.cmd === 'hub-td' && teardownFor({ where: 'worktree' }, { hubCfg: hub }).timeoutSec === 10, 'teardown: ハブの依頼はハブの cos.json');
+    assert(teardownFor({ where: 'detached' }, { hubCfg: hub })?.cmd === 'hub-td', 'teardown: detached も worktree を持つので流す');
+    assert(teardownFor({ where: 'shared' }, { hubCfg: hub }) === null && teardownFor({ where: 'tab' }, { hubCfg: hub }) === null, 'teardown: worktree を持たない依頼では流さない');
+    assert(teardownFor({ where: 'worktree' }, { hubCfg: { teardown: '' } }) === null, 'teardown: 空なら流さない');
+    assert(teardownFor({ where: 'worktree' }, { hubCfg: { teardown: 'x' } }).timeoutSec === 300, 'teardown: 時間切れの既定は 300 秒');
+    const rw = { where: 'worktree', repo: '/r' };
+    assert(teardownFor(rw, { hubCfg: hub, targetCfg: { teardown: 'tgt' } })?.cmd === 'tgt', 'teardown: --repo の依頼は対象の cos.json（ハブのものは使わない）');
+    assert(teardownFor(rw, { hubCfg: hub, repoEnt: { path: '/r', teardown: 'ent' }, targetCfg: { teardown: 'tgt' } })?.cmd === 'ent', 'teardown: --repo は repos の項目の teardown を先に');
+    assert(teardownFor(rw, { hubCfg: hub, repoEnt: '/r', targetCfg: null }) === null, 'teardown: 対象の cos.json が無ければ流さない');
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'cos-teardown-selftest-')));
+    try {
+      const env = { ...process.env, COS_WORKER_ID: 'w1', COS_REPO_MAIN: '/main' };
+      const ok = runTeardown({ cmd: 'printf "%s %s %s" "$COS_WORKER_ID" "$COS_REPO_MAIN" "$(pwd -P)" > out.txt', timeoutSec: 10 }, { cwd: tmp, env });
+      assert(ok.result === 'ok' && readFileSync(join(tmp, 'out.txt'), 'utf8') === `w1 /main ${tmp}`, `teardown: worktree を cwd に、setup と同じ環境変数で流す ${ok.line}`);
+      const ng = runTeardown({ cmd: 'echo だめ >&2; exit 3', timeoutSec: 10 }, { cwd: tmp, env });
+      assert(ng.result === 'failed' && ng.line.includes('終了コード 3') && ng.line.includes('だめ') && ng.line.includes('片付けは続けた'), `teardown: 失敗は1行に ${ng.line}`);
+      const to = runTeardown({ cmd: 'sleep 5', timeoutSec: 0.3 }, { cwd: tmp, env });
+      assert(to.result === 'timeout' && to.line.includes('片付けは続けた'), `teardown: 時間切れ ${to.line}`);
+      assert(autoClosedLine({ id: 'w', via: 'merged', branch: 'cos/w', archive: '/a', teardown: ng }).includes('終了コード 3') && !autoClosedLine({ id: 'w', via: 'merged', branch: 'cos/w', archive: '/a', teardown: ok }).includes('teardown'), 'teardown: auto-closed の1行には失敗だけ添える');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   }
   // 一時リポジトリで git の状態の判定を通しで（マージ済み・push 済み・未コミットあり）
   {
@@ -7271,7 +7449,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos read <ID> [--lines N]
   cos check <ID>                            取り込み前の機械検査（報告書の状態と検証の記録・他のセッションのコミット・土台の遅れ）。PR を作る前に打つ
   cos land <ID>                             完了した作業セッションのブランチを HEAD に取り込む（HEAD を含まなければ作業セッションの worktree で載せ直してから ff。衝突したら戻して終了コード 1）
-  cos close <ID> [--force] [--keep-branch]  （先に cos check の結果を出す。警告があっても止めない。HEAD にマージされていなくても push 済みなら片付ける。マージ済みか push 済みで未コミット無しなら worktree の削除に --force を自動で付ける）
+  cos close <ID> [--force] [--keep-branch]  （先に cos check の結果を出す。警告があっても止めない。HEAD にマージされていなくても push 済みなら片付ける。マージ済みか push 済みで未コミット無しなら worktree の削除に --force を自動で付ける。cos.json の teardown を worktree を消す前に流す）
   cos retro status                          週1回の振り返りの期限・前回
   cos retro collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force]
                                             期間の材料（依頼ごとの数字・CoS の会話と受け箱の指示のユーザーの発言・受け箱の答えの一言）を集めて記録の下書きを作る
