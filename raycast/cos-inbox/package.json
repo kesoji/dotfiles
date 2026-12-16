@@ -2,7 +2,7 @@
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "cos-inbox",
   "title": "Cos Inbox",
-  "description": "Send an instruction to a chief of staff through the local cos inbox server.",
+  "description": "Send an instruction to a chief of staff and see what is waiting for you, through the local cos inbox server.",
   "icon": "icon.png",
   "author": "kesoji",
   "license": "MIT",
@@ -17,6 +17,21 @@
       "subtitle": "cos inbox",
       "description": "Write an instruction and send it to a chief of staff (default cos-hub).",
       "mode": "view"
+    },
+    {
+      "name": "your-turn",
+      "title": "Your Turn",
+      "subtitle": "cos inbox",
+      "description": "List what is waiting for your answer in the cos inbox (asks, reviews, todos, approvals, worker questions).",
+      "mode": "view"
+    }
+  ],
+  "widgets": [
+    {
+      "name": "your-turn-widget",
+      "title": "Cos Your Turn",
+      "description": "How many items are waiting for you in the cos inbox, and the oldest few.",
+      "interval": "5m"
     }
   ],
   "preferences": [
