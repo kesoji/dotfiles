@@ -24,6 +24,14 @@
       "subtitle": "cos inbox",
       "description": "List what is waiting for your answer in the cos inbox (asks, reviews, todos, approvals, worker questions).",
       "mode": "view"
+    },
+    {
+      "name": "your-turn-menubar",
+      "title": "Your Turn Menu Bar",
+      "subtitle": "cos inbox",
+      "description": "Show how many items are waiting for you in the macOS menu bar.",
+      "mode": "menu-bar",
+      "interval": "2m"
     }
   ],
   "widgets": [
