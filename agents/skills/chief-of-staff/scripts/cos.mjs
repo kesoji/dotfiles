@@ -159,6 +159,7 @@ const DEFAULT_CFG = {
   // cos watch: macOS で動いている作業セッションがいるあいだ `caffeinate -i -w <watch の pid>` を抱えてスリープを止める。
   keepAwake: true,
   // cos status・cos spawn: 報告書が「完了」になってからこの時間（h）たっても片付いていない作業セッションを「取り込み待ち」として目立たせる。
+  // cos watch も、その作業セッションごとに stale-done を出して CoS を起こす（残っていれば 24 時間ごとにもう一度。0 で出さない）。
   staleDoneHours: 24,
   // cos watch・受け箱の画面: 報告書が「完了」になってからこの分数たっても、CoS がその作業セッションの項目（--worker）を受け箱に出していなければ
   // 「CoS の報告待ち」として、画面の構成図とポップアップに出し、cos watch が report-pending を1回出す（0 で見ない）。
@@ -321,6 +322,29 @@ export function detectReportPending(workers, { nowMs, min, items, chiefDir, repo
     const ms = reportPendingMs({ report: rep.state, doneMs, nowMs, min, items, chiefDir, worker: w.id });
     if (ms == null) continue;
     out.push({ event: 'report-pending', id: w.id, agent: w.agent, title: w.title ?? w.id, doneAt: new Date(doneMs).toISOString(), min: Math.floor(ms / 60_000) });
+  }
+  return out;
+}
+
+// cos watch: 取り込み待ち（完了から hours 時間以上）の作業セッションを出来事にして CoS を起こす。片付くまで 24 時間ごとにもう一度出す。
+// 除くもの: direct（ユーザーが直接やり取り中）・その作業セッションの要返事／確認依頼／やることが未対応（ユーザーの番）。
+export function detectStaleDone(workers, { nowMs, hours, items, chiefDir, reportOf, doneMsOf }) {
+  const out = [];
+  if (!(hours > 0)) return out;
+  const norm = (d) => String(d || '').replace(/\/+$/, '');
+  for (const w of workers) {
+    if (w.direct) continue;
+    const rep = reportOf(w);
+    if (rep.state !== '完了') continue;
+    const doneMs = doneMsOf(w, rep);
+    const ms = staleDoneMs({ report: rep.state, doneMs, nowMs, hours });
+    if (ms == null) continue;
+    const last = Date.parse(w.staleDoneNotifiedAt ?? '');
+    if (last >= doneMs && nowMs - last < DAY_MS) continue;
+    const users = (items ?? []).some((x) => x.status === 'open' && ['ask', 'review', 'todo'].includes(x.kind)
+      && x.worker === w.id && x.chief && norm(x.chief.dir) === norm(chiefDir));
+    if (users) continue;
+    out.push({ event: 'stale-done', id: w.id, agent: w.agent, title: w.title ?? w.id, doneAt: new Date(doneMs).toISOString(), hours: Math.floor(ms / 3_600_000) });
   }
   return out;
 }
@@ -1777,6 +1801,11 @@ export function reportPendingLine(ev) {
   return `${ev.id}（${ev.title}）: 報告書が「完了」になって ${ev.min} 分、受け箱にこの作業セッションの項目がありません（画面の構成図に「CoS の報告待ち」と出ています）。報告書を読み、取り込むか判断して、結果を cos tell --worker ${ev.id}（判断が要れば cos ask・cos review --worker ${ev.id}）で受け箱に出す`;
 }
 
+// cos watch の stale-done の1行（CoS への指示）。
+export function staleDoneLine(ev) {
+  return `${ev.id}（${ev.title}）: 報告書が「完了」になって ${ev.hours} 時間、取り込みも片付けもされていません（CoS の番）。取り込んで片付ける（cos land・cos close）か、続きを進める。まだ残すなら、何を待っているかを cos tell --worker ${ev.id} で伝える（ユーザーの判断が要れば cos ask・cos review --worker ${ev.id}）。残っていれば 24 時間後にもう一度出ます`;
+}
+
 function deployLine(ev) {
   const name = `デプロイ ${ev.id}${ev.label ? `「${ev.label}」` : ''}（${ev.repo} ${ev.sha.slice(0, 7)}）`;
   if (ev.event === 'deploy-done') return `${name}: 成功（${ev.runs.map((r) => r.workflow).join('・')}）`;
@@ -2915,15 +2944,21 @@ async function cmdWatch(argv) {
     }
     // 完了したのに CoS が受け箱に何も出していない作業セッション（reportPendingMin 分。1分に1回見る・完了1回につき一度だけ）
     let pendingEvents = [];
+    let staleEvents = []; // 取り込み待ち（staleDoneHours。片付くまで 24 時間ごと）
     try {
       if (Date.now() - inbox.pendingCheckedAt > 60_000) {
         inbox.pendingCheckedAt = Date.now();
         const evs = readEventsSoft(ctx);
-        pendingEvents = detectReportPending(ws, {
-          nowMs: Date.now(), min: Number(ctx.cfg.reportPendingMin), items: listItems(inbox.dir).items, chiefDir: chiefOf(ctx).dir,
+        const look = {
+          nowMs: Date.now(), items: listItems(inbox.dir).items, chiefDir: chiefOf(ctx).dir,
           reportOf: readReport,
           doneMsOf: (w, rep) => doneSinceMs({ id: w.id, createdAt: w.createdAt, events: evs, reportMtimeMs: rep.mtime ? Date.parse(rep.mtime) : null }),
-        });
+        };
+        pendingEvents = detectReportPending(ws, { ...look, min: Number(ctx.cfg.reportPendingMin) });
+        // 台帳の片付いていない件を全部見る（エージェントがいなくなって見張りの対象から外れた件も、台帳に残っていれば取り込み待ち）。
+        // この周で片付けた件（auto-closed）と、報告待ちを出す件は除く
+        const skip = new Set([...pendingEvents, ...inbox.autoClosed].map((e) => e.id));
+        staleEvents = detectStaleDone(Object.values(led.workers).filter((w) => w.state !== 'closed' && !skip.has(w.id)), { ...look, hours: Number(ctx.cfg.staleDoneHours) });
       }
     } catch (e) {
       if (!inbox.pendingWarned) console.error(`cos watch: CoS の報告待ちを確かめられません: ${e.message}`);
@@ -2956,7 +2991,7 @@ async function cmdWatch(argv) {
         inbox.runWarned = true;
       }
     }
-    const others = events.length + deployEvents.length + pendingEvents.length + answeredEvents.length + autoClosedEvents.length + unclosedEvents.length + runEvents.length;
+    const others = events.length + deployEvents.length + pendingEvents.length + staleEvents.length + answeredEvents.length + autoClosedEvents.length + unclosedEvents.length + runEvents.length;
     // 定期の見回り（ほかの出来事が無い周だけ。拾ったら出した時刻を記録する＝出さずに終わる周では記録しない）
     // run のあるものは CoS を起こさず、ここで裏の見回りを起こす（結果は periodic-runs/・CoS を呼ぶときは wake/ 経由）
     let periodicEvents = [];
@@ -2983,7 +3018,7 @@ async function cmdWatch(argv) {
         return true;
       });
     }
-    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
+    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...staleEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
     if (step === 'periodic') {
       // 音は鳴らさない（alertOn の対象外。決まった時刻の仕事で、ユーザーの手は要らない）
       for (const ev of periodicEvents) {
@@ -3048,6 +3083,15 @@ async function cmdWatch(argv) {
         logEvent(ctx, { kind: 'report-pending', id: ev.id, doneAt: ev.doneAt, min: ev.min });
         say(JSON.stringify(ev));
       }
+      if (staleEvents.length) {
+        updateLedger(ctx, (l) => {
+          for (const ev of staleEvents) if (l.workers[ev.id]) l.workers[ev.id].staleDoneNotifiedAt = now();
+        });
+      }
+      for (const ev of staleEvents) {
+        logEvent(ctx, { kind: 'stale-done', id: ev.id, doneAt: ev.doneAt, hours: ev.hours });
+        say(JSON.stringify(ev));
+      }
       for (const ev of answeredEvents) {
         logEvent(ctx, ev.event === 'message' ? { kind: 'message', item: ev.id } : { kind: 'answered', item: ev.id, itemKind: ev.kind, worker: ev.worker, choice: ev.choice });
         say(JSON.stringify(ev));
@@ -3108,6 +3152,7 @@ async function cmdWatch(argv) {
       }
       for (const ev of deployEvents) say(deployLine(ev));
       for (const ev of pendingEvents) say(reportPendingLine(ev));
+      for (const ev of staleEvents) say(staleDoneLine(ev));
       for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev, ctx.cfg.periodic) : messageLine(ev, ctx.cfg.periodic)) : answeredLine(ev));
       for (const ev of autoClosedEvents) say(autoClosedLine(ev));
       for (const ev of unclosedEvents) say(unclosedLine(ev));
@@ -3126,7 +3171,7 @@ async function cmdWatch(argv) {
       if (rang.length) say(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
       say(`\n${again}`);
       if (!stream) return;
-      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents.map(({ wakeFile, ...rest }) => rest)]))) process.exit(1);
+      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...staleEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents.map(({ wakeFile, ...rest }) => rest)]))) process.exit(1);
       markUnclosed();
       dropWakes();
       // 印を付けられなかった答えは次の周でもう一度出る。5 秒ごとに起こし続けないよう、少し待ってから回る
@@ -7710,6 +7755,17 @@ async function selfTest() {
     assert(D({ doneMsOf: () => done - 60_000 }).some((e) => e.id === 'w4'), 'detectReportPending: 新しい完了ならもう一度出す');
     assert(reportPendingLine(d[0]).includes('cos tell --worker w1') && reportPendingLine(d[0]).includes('20 分'), 'reportPendingLine');
     assert(alertFor(d[0]) === null && watchStep({ events: d, timedOut: false }) === 'events', 'report-pending: 音は鳴らさず、出来事として CoS を起こす');
+    const H1 = 3_600_000;
+    const ago = (h) => new Date(T - h * H1).toISOString();
+    const SD = (w = {}, o = {}) => detectStaleDone([{ id: 'w1', agent: 'a1', title: '色決め', ...w }], { nowMs: T, hours: 24, items: [], chiefDir: '/c', reportOf: () => ({ state: '完了' }), doneMsOf: () => T - 50 * H1, ...o });
+    const s1 = SD();
+    assert(s1.length === 1 && s1[0].event === 'stale-done' && s1[0].hours === 50 && s1[0].doneAt === ago(50), `detectStaleDone: 24 時間を過ぎたら出す ${JSON.stringify(s1)}`);
+    assert(SD({}, { doneMsOf: () => T - 23 * H1 }).length === 0 && SD({}, { reportOf: () => ({ state: '質問' }) }).length === 0 && SD({ direct: true }).length === 0 && SD({}, { hours: 0 }).length === 0 && SD({}, { doneMsOf: () => null }).length === 0, 'detectStaleDone: 24 時間前・完了でない・direct・0 時間・時刻なしは出さない');
+    assert(SD({ staleDoneNotifiedAt: ago(23) }).length === 0 && SD({ staleDoneNotifiedAt: ago(24) }).length === 1, 'detectStaleDone: 出してから 24 時間は出さず、残っていればもう一度');
+    assert(SD({ staleDoneNotifiedAt: ago(20) }, { doneMsOf: () => T - 24 * H1 }).length === 0 && SD({ staleDoneNotifiedAt: ago(60) }).length === 1, 'detectStaleDone: 前の完了で出した印では止めない');
+    assert(SD({}, { items: [it({ kind: 'review' })] }).length === 0 && SD({}, { items: [it({ kind: 'review', status: 'answered' })] }).length === 1
+      && SD({}, { items: [it({ kind: 'tell' })] }).length === 1 && SD({}, { items: [it({ kind: 'ask', chief: { dir: '/other' } })] }).length === 1, 'detectStaleDone: ユーザーの番（未対応の要返事・確認依頼・やること）のあいだだけ出さない');
+    assert(staleDoneLine(s1[0]).includes('50 時間') && staleDoneLine(s1[0]).includes('cos close') && alertFor(s1[0]) === null && watchStep({ events: s1, timedOut: false }) === 'events', 'stale-done: 音は鳴らさず CoS を起こす');
   }
   let threw = false;
   try {
