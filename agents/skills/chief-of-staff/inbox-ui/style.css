@@ -760,6 +760,8 @@ main > .chiefs[hidden] { display: none; }
 .wp-state .led { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
 .wp-state.k-work { --k: var(--st-work); } .wp-state.k-wait { --k: var(--st-wait); } .wp-state.k-done { --k: var(--st-done); } .wp-state.k-stale { --k: var(--st-stale); }
 .wp-state.k-idle .led { background: transparent; border: 1.5px solid var(--k); }
+.wp-acts { flex: none; display: flex; align-items: center; gap: 8px; }
+.wp-acts .reply-btn { padding: 3px 12px; font-size: 13px; }
 .wp-x { flex: none; width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 50%; background: var(--card); color: var(--sub); font-size: 16px; line-height: 1; cursor: pointer; }
 .wp-x:hover { color: var(--ink); border-color: var(--ink); }
 .wp-sum { display: grid; gap: 6px; padding: 10px 14px 0; font-size: 13px; }

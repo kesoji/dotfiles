@@ -5,7 +5,7 @@
 //     カードは app.js の askCard・reviewCard・todoCard・wqCard を inPop 付きで呼んで作る（描き方・答えの送り方は列と同じ。id は付けない・最初から開いて出す）。
 //     答えを送ったら、画面の自動更新（refresh → render → syncWorkerPop）で項目が片付き、吹き出しに「送りました」が出る。頭には報告書の要約。
 //   指示（m:<指示の id>。図の指示の行を押す）: 本文の全文・画像・派生元と派生先・作業セッション（札を押すとその作業セッションの吹き出しへ）・
-//     未読の読むだけ（開くと既読。fade.js で薄くなってから消える）・時系列（済んだ項目は押すと本文）・「返事する」「派生させる」。
+//     未読の読むだけ（開くと既読。fade.js で薄くなってから消える）・時系列（済んだ項目は押すと本文）・「返事する」（頭に固定）「派生させる」。
 //     あなたの番の指示の答える欄は、図の行のすぐ下に開いたまま出ているので、ここには出さない（同じカードを2か所に出さない）。
 // 吹き出しは HTML の popover 属性（Esc・外側を押すと閉じる）。広い幅は CSS anchor positioning で押した行の下に、狭い幅は画面下からのシート（style.css の「吹き出し」）。
 // 図は描き直しで行を差し替えることがある。開いている間は、描き直しのたびに同じ key の行（data-pkey）を探して起点を付け替える（sync）。
@@ -144,7 +144,7 @@ const wpop = (() => {
       h('div', { class: 'wp-titles' },
         h('p', { class: 'wp-who wp-mhead' }, state.filter ? null : chiefTag(m.chief.name), h('span', { class: 'mn-turn', 'data-turn': turn, text: MSG_TURN_JA[turn] ?? turn }), stepsBar(), h('span', { class: 'state' }), h('span', { class: 'wp-at', text: `送った ${ago(m.createdAt)}` })),
         nowLine(m)),
-      closeBtn());
+      h('div', { class: 'wp-acts' }, replyButton(m), closeBtn())); // 頭は吹き出しの上に固定（sticky）なので、本文が長くても「返事する」にスクロールなしで届く
     paintSteps(head, m);
     // 本文・派生・作業セッション（変わったときだけ作り直す）
     const ws = homesOf(m.id);
@@ -171,8 +171,8 @@ const wpop = (() => {
     const fs = JSON.stringify([cur.key, threadLog(state.items, m.id).map((x) => [x.id, x.title, x.status, x.answer, x.closes || false]), t ? [t.focus.map((x) => x.id), t.unread.map((x) => x.id)] : null]);
     if (fs !== footSig) {
       footSig = fs;
-      // 下に項目が出ていれば、「返事する」はそちらの1つにする（読むだけの行・カードの「質問する」）
-      foot.replaceChildren(...[threadTimeline(m.id), h('p', { class: 'reply-line' }, t && (t.focus.length || t.unread.length) ? null : replyButton(m), deriveButton(m))].filter(Boolean));
+      // 「返事する」は頭に常に出す。下には「派生させる」だけ
+      foot.replaceChildren(...[threadTimeline(m.id), h('p', { class: 'reply-line' }, deriveButton(m))].filter(Boolean));
     }
   }
 
