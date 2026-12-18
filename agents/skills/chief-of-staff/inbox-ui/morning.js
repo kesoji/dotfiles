@@ -7,7 +7,7 @@
 //                    そのあとは「済んだもの」の1行になる（app.js の render）。消えたあとは、その日の「おはよう」は出し直さない（カードごと隠す）
 // 宛先の CoS は、前に選んだもの（localStorage）→ cos-hub → CoS が1つならそれ。カードの下の「宛先」で変えられる。
 // 片付けた行は、構成図の「あなた」の今日のクリアと連続日数に数える（game.js の clearsByDay）。
-// 行の吹き出し（FB）は、その場のモーダル（app.js の openMessageModal）で、まとめを出した CoS への指示（briefLine 付き）を送る。行の片付けには触らない。
+// 行の「対応する」は、同じモーダルで intent: act の指示を送る。行の吹き出し（FB）は、その場のモーダル（app.js の openMessageModal）で、まとめを出した CoS への指示（briefLine 付き）を送る。行の片付けには触らない。
 // app.js の関数（h・state・api・refresh・showError・chiefTag・inline・ago・load・save・openMessageModal）と game.js の dayOf を使う。
 'use strict';
 
@@ -77,10 +77,13 @@ async function briefAct(item, line, choice) {
 }
 
 // この行に送った FB（取り下げを除く・古い順）
-function lineFbs(item, l) {
+function lineMsgs(item, l) {
   return state.items.filter((m) => m.kind === 'message' && m.briefLine && m.briefLine.item === item.id && m.briefLine.line === l.id && m.status !== 'withdrawn')
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
 }
+const lineFbs = (item, l) => lineMsgs(item, l).filter((m) => m.intent !== 'act');
+// この行に「対応する」で送った依頼（取り下げを除く・古い順）
+const lineActs = (item, l) => lineMsgs(item, l).filter((m) => m.intent === 'act');
 const sectionTitle = (item, l) => (item.brief.sections.find((s) => s.lines.some((x) => x.id === l.id)) || {}).title || '';
 
 // 行への FB: その場のモーダル（app.js の openMessageModal＝スレッドの「返事する」と同じもの）で、まとめを出した CoS への指示として送る。
@@ -95,6 +98,22 @@ function openBriefFb(item, l) {
     key: `brief-fb:${item.id}/${l.id}`, heading: 'この行について CoS に伝える', chief: item.chief, note: '今朝のまとめの行への FB', quote,
     placeholder: '例: この種類は読まなくていい・もっと詳しく・誰に聞けばいい？（Enter で送る・Shift+Enter で改行）', label: '今朝のまとめの行への FB',
     extra: { briefLine: { item: item.id, line: l.id } },
+  });
+}
+
+// 「対応する」: この行を「自分（か CoS）が動く件」に回す。まとめを出した CoS への指示（intent: act・briefLine 付き）として、一言（任意）を添えて送る。
+// 行の片付け（済・あとで・要らない）には触らない（押した行は片付いていない行のまま、「対応する」に回したと分かる表示になる）。
+function openBriefAct(item, l) {
+  const acts = lineActs(item, l);
+  const last = acts[acts.length - 1];
+  const quote = h('blockquote', { class: 'rm-quote' },
+    h('p', { class: 'rm-qhead' }, `今朝のまとめ・${sectionTitle(item, l)}`),
+    h('p', { class: 'rm-qbody', text: `${l.person ? `${l.person}: ` : ''}${l.text}${l.note ? `\n${l.note}` : ''}` }),
+    last ? h('p', { class: 'rm-qbody', text: `この行はもう「対応する」に回した（${ago(last.createdAt)}・${last.status === 'open' ? 'CoS は未読' : 'CoS が読んだ'}）` }) : null);
+  openMessageModal({
+    key: `brief-act:${item.id}/${l.id}`, heading: 'この行に対応する', chief: item.chief, note: '今朝のまとめの行への対応の依頼', quote,
+    placeholder: '一言（任意）: 例: 返事の案を作って・作業セッションを立てて・TODO に足しておいて（Enter で送る・Shift+Enter で改行）', label: '今朝のまとめの行に対応する',
+    extra: { briefLine: { item: item.id, line: l.id }, intent: 'act' }, allowEmpty: true, sendLabel: '対応する',
   });
 }
 
@@ -116,6 +135,12 @@ function briefLineEl(item, l) {
     l.draft ? h('a', { class: 'bl-link draft', href: l.draft, target: '_blank', rel: 'noopener', text: '下書きを開く' }) : null,
     l.from ? h('span', { class: 'bl-carried', title: `前のまとめ（${l.from.split('/')[0]}）で「あとで」にした行`, text: '前回のあとで' }) : null,
     l.todo ? h('span', { class: 'bl-todo', title: `TODO の行「${l.todo.title || l.todo.id}」に紐づいている（済・要らないで、その行も済になる）`, text: '☑ TODO' }) : null,
+    (() => { // 「対応する」（押すとモーダル。送った後は「対応に回した」。もう一度押すと続けて書ける）
+      const a = lineActs(item, l);
+      const unread = a.some((m) => m.status === 'open');
+      return h('button', { class: `bl-go${a.length ? ' has' : ''}`, type: 'button', 'aria-label': `この行に対応する: ${l.text}${a.length ? `（対応に回した ${a.length} 件）` : ''}`, title: a.length ? `この行は「対応する」に回した${unread ? '（CoS は未読）' : '（CoS が読んだ）'}。押すと続けて頼める` : 'この行に対応したい（CoS が TODO に足す・作業セッションを立てる・やることにする のどれかで受ける）', onclick: () => openBriefAct(item, l) },
+        a.length ? '→ 対応に回した' : '対応する', unread ? h('span', { class: 'bl-fb-unread', 'aria-hidden': 'true' }) : null);
+    })(),
     (() => { // FB の吹き出し（送った件数）。片付けた行にも出す
       const n = lineFbs(item, l);
       const unread = n.some((m) => m.status === 'open');
@@ -134,7 +159,7 @@ function briefLineEl(item, l) {
     : h('div', { class: 'bl-acts', role: 'group', 'aria-label': '片付ける' }, BRIEF_ACTS.map((a) => h('button', {
       class: `bl-act act-${a.choice}`, type: 'button', title: a.title, 'aria-label': `${a.label}: ${l.text}`, disabled: busy, onclick: () => briefAct(item, l, a.choice),
     }, h('span', { class: 'bl-icon', 'aria-hidden': 'true', text: a.icon }), h('span', { class: 'bl-alabel', text: a.label }))));
-  return h('li', { class: 'bl', 'data-result': r ? r.choice : '', 'aria-busy': busy ? 'true' : null },
+  return h('li', { class: 'bl', 'data-result': r ? r.choice : '', 'data-acting': lineActs(item, l).length ? '1' : null, 'aria-busy': busy ? 'true' : null },
     h('div', { class: 'bl-main' },
       h('p', { class: 'bl-text' }, person, h('span', {}, inline(l.text, null))),
       l.note ? h('p', { class: 'bl-note' }, inline(l.note, null)) : null,
@@ -265,7 +290,7 @@ function paintMorning(force = false) {
   const night = new Date().getHours() < MORNING_FROM_HOUR && !brief && !asked;
   const hide = Boolean(state.kind) || skipped || night || (!state.chiefs.length && !brief) || (gone && !asked);
   const minute = Math.floor(Date.now() / 60000);
-  const fbSig = brief ? state.items.filter((m) => m.kind === 'message' && m.briefLine && m.briefLine.item === brief.id).map((m) => [m.id, m.status]) : null;
+  const fbSig = brief ? state.items.filter((m) => m.kind === 'message' && m.briefLine && m.briefLine.item === brief.id).map((m) => [m.id, m.status, m.intent]) : null;
   const sig = JSON.stringify([hide, today, brief && [brief.id, brief.status, brief.brief, state.kept.has(brief.id)], fbSig, asked && [asked.id, asked.status], target && [target.name, target.watch && target.watch.alive], state.chiefs.map((c) => c.name), morningUi.sending, [...state.busy].filter((k) => k.includes('/')), new Date().getHours() < 9, minute]);
   if (!force && sig === morningUi.sig) return;
   morningUi.sig = sig;

@@ -5100,7 +5100,9 @@ export function briefLineHint(ev) {
   const b = ev.briefLine;
   if (!b) return '';
   const sec = BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section;
-  return `\n今朝のまとめ ${b.item} の行 ${b.line}（${sec}「${b.text}」${b.link || b.slack ? `・${b.link || b.slack}` : ''}）への FB。朝のまとめの選び方（何を拾う・拾わない・段・書き方）への FB なら、CoS の CLAUDE.md の「朝の「おはよう」」の節に反映する`;
+  const where = `今朝のまとめ ${b.item} の行 ${b.line}（${sec}「${b.text}」${b.link || b.slack ? `・${b.link || b.slack}` : ''}）`;
+  if (ev.intent === 'act') return `\n${where}への対応の依頼（FB ではない。ユーザーが「この件に対応したい」と押した）: ack して、TODO に足す（cos todo-file add）・作業セッションを立てる（cos spawn）・やることにする（cos todo）のどれかで受け、cos tell --reply-to ${ev.id} で何で受けたかを返す`;
+  return `\n${where}への FB。朝のまとめの選び方（何を拾う・拾わない・段・書き方）への FB なら、CoS の CLAUDE.md の「朝の「おはよう」」の節に反映する`;
 }
 
 // 出し続ける型（mod が CoS を起こす文）の指示: 本文と画像のパスまで入れる（cos inbox show を打たなくてよい）。ack は今までどおり CoS が打つ。
@@ -6739,6 +6741,8 @@ async function selfTest() {
     assert(pendingMorning(items, d, nowMs)?.id === 'a' && pendingMorning(items.slice(0, 1), '/tmp/elsewhere', nowMs) === null, 'brief: cos brief がつなぐのは、今日のまだまとめを返していない「おはよう」');
     const fbev = messageEvent({ id: 'fb1', kind: 'message', title: 't', body: 't', createdAt: at, briefLine: { item: 'b1', line: 'read-2', section: 'read', text: '障害の告知' } });
     assert(messageLine(fbev).includes('今朝のまとめ b1 の行 read-2（読んでおくとよいこと「障害の告知」）への FB') && messageStreamLines(fbev).includes('「朝の「おはよう」」の節に反映する') && !messageLine(mev).includes('への FB'), `brief fb: 行への FB の案内 ${messageLine(fbev)}`);
+    const actev = messageEvent({ id: 'ac1', kind: 'message', title: 't', body: 't', createdAt: at, intent: 'act', briefLine: { item: 'b1', line: 'read-2', section: 'read', text: '障害の告知' } });
+    assert(messageLine(actev).includes('への対応の依頼（FB ではない') && messageLine(actev).includes('TODO に足す') && messageStreamLines(actev).includes('cos tell --reply-to ac1') && !messageLine(actev).includes('への FB。') && !messageLine(actev).includes('選び方'), `brief act: 対応の依頼の案内 ${messageLine(actev)}`);
     assert(/^今朝のまとめ 12\/14\(月\)$/.test(briefTitle(nowMs)), `brief: 題に日付と曜日 ${briefTitle(nowMs)}`);
   }
   {

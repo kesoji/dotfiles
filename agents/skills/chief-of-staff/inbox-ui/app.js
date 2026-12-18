@@ -557,8 +557,9 @@ function replyButton(target) {
 let replyModal = null;
 // その場で書いて送るモーダル（スレッドへの返事・今朝のまとめの行への FB が使う）。
 //   key: 書きかけの鍵・heading: 見出し・chief: 宛先の CoS（{ name, dir }）・note: 宛先の横の一言・quote: 上に出す引用（要素）・
-//   placeholder・label: 入力欄・extra: POST /api/messages に足すもの（replyTo・briefLine など）・onsent: 送った後
-function openMessageModal({ key, heading, chief, note, quote, placeholder, label, extra, onsent }) {
+//   placeholder・label: 入力欄・extra: POST /api/messages に足すもの（replyTo・briefLine など）・onsent: 送った後・
+//   allowEmpty: 一言が空でも送れる（「対応する」）・sendLabel: 送るボタンの文字
+function openMessageModal({ key, heading, chief, note, quote, placeholder, label, extra, onsent, allowEmpty = false, sendLabel = 'CoS に送る' }) {
   if (!replyModal) {
     const dlg = h('dialog', { class: 'reply-modal', 'aria-labelledby': 'reply-modal-title' });
     dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); }); // 外（暗いところ）を押したら閉じる
@@ -568,8 +569,8 @@ function openMessageModal({ key, heading, chief, note, quote, placeholder, label
   const dlg = replyModal;
   const d = draftOf(key);
   if (!d.images) d.images = [];
-  const send = h('button', { class: 'btn primary', type: 'submit', text: 'CoS に送る', title: `Enter か ${MOD_ENTER} でも送れる` });
-  const sync = () => { send.disabled = d.sending || !(d.text.trim() || d.images.length); };
+  const send = h('button', { class: 'btn primary', type: 'submit', text: sendLabel, title: `Enter か ${MOD_ENTER} でも送れる` });
+  const sync = () => { send.disabled = d.sending || !(allowEmpty || d.text.trim() || d.images.length); };
   const pics = imagePicker({ list: d.images, onchange: sync, onerror: showError });
   const text = autoText({ value: d.text, placeholder, label, oninput: (v) => { d.text = v; sync(); }, onsubmit: () => form.requestSubmit() });
   const form = h('form', {

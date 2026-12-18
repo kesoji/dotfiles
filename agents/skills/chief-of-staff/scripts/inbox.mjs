@@ -565,10 +565,10 @@ export function messageTitle(text, max = 60) {
 export const workerAnswerPrefix = (worker) => `作業セッション ${worker} の質問への答え: `;
 // imageCount は貼った画像の枚数。画像があれば文が空でも送れる（本文は「（画像 N 枚）」）。
 // todoLine は、TODO の行から「話す」で書いた指示のときの、その行（{ file, id, title }。todoLineRef の形）。
-// intent は指示の種類の印（今は 'morning'＝朝のまとめの依頼＝画面の「おはよう」ボタンだけ）。
-export const MESSAGE_INTENTS = ['morning'];
+// intent は指示の種類の印（'morning'＝朝のまとめの依頼＝画面の「おはよう」ボタン・'act'＝今朝のまとめの行への「対応する」。briefLine が要り、一言は任意）。
+export const MESSAGE_INTENTS = ['morning', 'act'];
 // briefLine は、今朝のまとめの行から FB を送ったときの、その行（{ item, line, section, text, slack? }。briefLineRef の形）。本文の頭に briefLinePrefix が付く。
-export const briefLinePrefix = (b) => `今朝のまとめ「${b.text}」（${BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section}）について: `;
+export const briefLinePrefix = (b, intent = null) => `今朝のまとめ「${b.text}」（${BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section}）${intent === 'act' ? 'に対応したい' : 'について'}: `;
 // derivedFrom は、ある指示の途中から派生させた指示のときの、派生元の指示（スレッドの頭）の id。derivedBy は誰が決めたか（'user'＝画面の「派生させる」・'chief'＝cos inbox link）。
 // 派生した指示はそれ自体が新しいスレッドの頭（replyTo は持たない）。
 export const DERIVED_BY = ['user', 'chief'];
@@ -580,7 +580,8 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
   if (worker != null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(String(worker))) throw new InboxError(400, `作業セッションの ID が不正です: ${worker}`);
   if (!String(text ?? '').trim() && imageCount > 0) text = `（画像 ${imageCount} 枚）`;
   if (worker != null && String(text ?? '').trim()) text = `${workerAnswerPrefix(worker)}${String(text).trim()}`;
-  if (briefLine && String(text ?? '').trim()) text = `${briefLinePrefix(briefLine)}${String(text).trim()}`;
+  if (intent === 'act' && !briefLine) throw new InboxError(400, '「対応する」（intent: act）は今朝のまとめの行（briefLine）から送ります');
+  if (briefLine && (String(text ?? '').trim() || intent === 'act')) text = `${briefLinePrefix(briefLine, intent)}${String(text ?? '').trim()}`;
   const body = String(text ?? '').trim();
   if (!body) throw new InboxError(400, '指示が空です');
   if ([...body].length > MAX_MESSAGE_CHARS) throw new InboxError(400, `指示が長すぎます（${MAX_MESSAGE_CHARS} 字まで。長いやり取りは herdr のペインで）`);
@@ -1562,7 +1563,7 @@ function closedAt(x) {
 //                                         issuelist.mjs の openListItems。fresh=1 で覚えを使わず取り直す
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
 //   GET  /api/items/:id/answer-images/:n  答えに添えた画像（同じく <受け箱>/files/ の中のものだけ）
-//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine?, derivedFrom? }   derivedFrom＝派生元の指示の id（「派生させる」。replyTo とは一緒に使えない）   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
+//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine?, derivedFrom? }   derivedFrom＝派生元の指示の id（「派生させる」。replyTo とは一緒に使えない）   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）・'act'＝まとめの行への「対応する」（briefLine が要る。一言は任意）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
 //   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）。
@@ -3127,6 +3128,12 @@ export function selfTestBrief(assert) {
       const ev = messageEvent(f.json);
       assert(ev.briefLine.item === b.id && ev.briefLine.line === 'read-1' && ev.briefLine.section === 'read', 'brief fb: 見張りの出来事に briefLine');
       assert(JSON.stringify(getItem(dir, b.id)) === before, 'brief fb: まとめ（行の片付け・状態）は変えない');
+      // 対応する（intent: act）: briefLine が要る・一言は任意・本文の頭が違う・行の片付けは変えない
+      const ac = api('POST', '/api/messages', { to: hub, text: '', intent: 'act', briefLine: { item: b.id, line: 'read-1' } });
+      assert(ac.status === 200 && ac.json.intent === 'act' && ac.json.body === '今朝のまとめ「障害の振り返り」（読んでおくとよいこと）に対応したい:' && ac.json.briefLine.line === 'read-1', `brief act: 一言なしでも送れる ${JSON.stringify(ac.json)}`);
+      const ac2 = api('POST', '/api/messages', { to: hub, text: '案を作って', intent: 'act', briefLine: { item: b.id, line: 'read-1' } }).json;
+      assert(ac2.body.endsWith('に対応したい: 案を作って') && messageEvent(ac2).intent === 'act', 'brief act: 一言つき・出来事に intent');
+      assert(api('POST', '/api/messages', { to: hub, text: 'x', intent: 'act' }).status === 400, 'brief act: briefLine なしは 400');
       const t2 = api('POST', '/api/messages', { to: hub, text: 'x', briefLine: { item: b.id, line: 'todo-1' } }).json;
       assert(t2.briefLine.slack === 'https://x.slack.com/archives/C1/p1' && t2.briefLine.section === 'todo', 'brief fb: 片付けた行にも送れる');
       const other = join(root, 'other');
