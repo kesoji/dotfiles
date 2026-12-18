@@ -498,13 +498,35 @@ export function briefCarry(items, chiefDir) {
 
 // cos brief の JSON の行の todo（TODO の行の id か { file, id }）を、その CoS の TODO ファイルの行（{ file, id, title }）にする。
 // carry の行（section 付き）も段に振り分ける。resolve は (files, key) → { file, id, title }（todoLineRef）。
-// 済の TODO の carry 行は外し、input.carryDropped（[{ from, text, todo }]）に残す（createItem が元の行に carriedTo を付ける。brief には入らない）。
+// 済の TODO の carry 行は外し、input.carryDropped（[{ from, text, todo, reason: 'done' | 'dup' }]）に残す。同じ todo.id の行（新しい行どうし・持ち越しとの重なり）も後のほうを外して残す（createItem が元の行に carriedTo を付ける。brief には入らない）。
 export function briefInput(json, { files = [], today, resolve = (fs, key) => todoLineRef(fs, key, today), isDone = (fs, key) => todoLineDone(fs, key, today) } = {}) {
   const resolveState = isDone;
   const dropped = [];
   if (!json || typeof json !== 'object' || Array.isArray(json)) throw new InboxError(400, 'まとめの JSON はオブジェクトです（{ "todo": [...], "read": [...], "reply": [...] }）');
   const nested = json.sections && typeof json.sections === 'object' && !Array.isArray(json.sections);
   const src = { ...(nested ? json.sections : json) };
+  const mapLine = (l) => {
+    if (!l || typeof l !== 'object' || !l.todo) return l;
+    const key2 = typeof l.todo === 'object' ? String(l.todo.id ?? '') : String(l.todo);
+    const fs = typeof l.todo === 'object' && l.todo.file ? files.filter((f) => f === l.todo.file) : files;
+    if (!fs.length) throw new InboxError(400, `この CoS の TODO ファイルではありません: ${l.todo.file ?? '(TODO ファイルが無い)'}`);
+    return { ...l, todo: resolve(fs, key2) };
+  };
+  for (const { key } of BRIEF_SECTIONS) {
+    if (Array.isArray(src[key])) src[key] = src[key].map(mapLine);
+  }
+  // 同じ TODO（todo.id と、あれば file）を指す行は1つだけ入れる。todo の無い行は見ない（文で重複を推測しない）
+  const seen = [];
+  const isSeen = (t) => seen.some((x) => String(x.id) === String(t.id) && (!x.file || !t.file || x.file === t.file));
+  for (const { key } of BRIEF_SECTIONS) {
+    if (!Array.isArray(src[key])) continue;
+    src[key] = src[key].filter((l) => {
+      if (!l || typeof l !== 'object' || !l.todo || typeof l.todo !== 'object' || !l.todo.id) return true;
+      if (isSeen(l.todo)) { dropped.push({ from: l.from ?? null, text: l.text, todo: l.todo, reason: 'dup' }); return false; }
+      seen.push(l.todo);
+      return true;
+    });
+  }
   // carry: [...]（cos brief carry の出力をそのまま貼ったもの）は、各行の section の段の後ろに足す
   const carry = Array.isArray(json.carry) ? json.carry : [];
   for (const c of carry) {
@@ -516,20 +538,15 @@ export function briefInput(json, { files = [], today, resolve = (fs, key) => tod
       const fs = line.todo.file ? files.filter((f) => f === line.todo.file) : files;
       let cur = null;
       try { cur = fs.length ? resolveState(fs, String(line.todo.id)) : null; } catch { cur = null; }
-      if (cur?.done && line.from) { dropped.push({ from: line.from, text: line.text, todo: line.todo }); continue; }
+      if (cur?.done && line.from) { dropped.push({ from: line.from, text: line.text, todo: line.todo, reason: 'done' }); continue; }
       if (!cur) delete line.todo;
     }
-    src[key] = [...(Array.isArray(src[key]) ? src[key] : []), line];
-  }
-  for (const { key } of BRIEF_SECTIONS) {
-    if (!Array.isArray(src[key])) continue;
-    src[key] = src[key].map((l) => {
-      if (!l || typeof l !== 'object' || !l.todo) return l;
-      const key2 = typeof l.todo === 'object' ? String(l.todo.id ?? '') : String(l.todo);
-      const fs = typeof l.todo === 'object' && l.todo.file ? files.filter((f) => f === l.todo.file) : files;
-      if (!fs.length) throw new InboxError(400, `この CoS の TODO ファイルではありません: ${l.todo.file ?? '(TODO ファイルが無い)'}`);
-      return { ...l, todo: resolve(fs, key2) };
-    });
+    // 同じまとめの新しい行・先に入れた行が同じ TODO を指していれば、この行は外す（TODO が未完了でも）
+    if (line.todo && typeof line.todo === 'object' && line.todo.id) {
+      if (isSeen(line.todo) && line.from) { dropped.push({ from: line.from, text: line.text, todo: line.todo, reason: 'dup' }); continue; }
+      seen.push(line.todo);
+    }
+    src[key] = [...(Array.isArray(src[key]) ? src[key] : []), mapLine(line)];
   }
   const { carry: _c, sections: _s, ...meta } = json;
   const out = nested ? { ...meta, sections: src } : { ...meta, ...Object.fromEntries(Object.entries(src).filter(([k]) => k !== 'carry')) };
@@ -1182,7 +1199,7 @@ export function createItem(dir, input, opts = {}) {
     // 今朝のまとめの持ち越し（行の from）: 元のまとめの行に carriedTo を付ける（cos brief carry に二度は出さない）
     if (item.kind === 'brief') {
       const marks = new Map();
-      const fromList = [...briefLines(item).filter((x) => x.from).map((x) => x.from), ...(Array.isArray(input.brief?.carryDropped) ? input.brief.carryDropped.map((x) => x.from) : [])];
+      const fromList = [...briefLines(item).filter((x) => x.from).map((x) => x.from), ...(Array.isArray(input.brief?.carryDropped) ? input.brief.carryDropped.map((x) => x.from).filter(Boolean) : [])];
       for (const from of fromList) {
         const l = { from };
         const [bid, lid] = l.from.split('/');
@@ -3166,6 +3183,17 @@ export function selfTestBrief(assert) {
       writeFileSync(tf, '');
       const gone = briefInput({ carry: [{ section: 'todo', text: '消えた TODO', todo: { file: tf, id: k1.id, title: 'x' }, from: `${cb.id}/todo-1` }] }, { files: tfs, today: D });
       assert(gone.todo.length === 1 && !gone.carryDropped, 'brief: TODO の行が見つからない carry 行は今までどおり入る');
+      // 新しい行と同じ todo.id の carry 行は、TODO が未完了でも外れ、元の行に carriedTo が付く。todo の無い carry 行は入る。重なりは後のほうを外す
+      writeFileSync(tf, '- [ ] **12/14: 持ち越す件**\n- [ ] **12/14: 別の件**\n');
+      const db = createItem(dir, { kind: 'brief', chief: cH, title: '重なり試験', body: '', brief: briefInput({ todo: [{ text: '重なる件', todo: k1.id }, '文だけの件'] }, { files: tfs, today: D }) }, { nowMs: monday + 4 * 86400000 });
+      for (const lid of ['todo-1', 'todo-2']) api('POST', `/api/items/${db.id}/lines/${lid}`, { choice: 'later' });
+      const dc = briefCarry(itemsNow(), hub).filter((r) => r.from.startsWith(`${db.id}/`));
+      const dup = briefInput({ reply: [{ text: '返事が来た', todo: k1.id }], carry: [...dc, { ...dc[0], from: `${db.id}/todo-1`, text: '二重の持ち越し' }] }, { files: tfs, today: D });
+      assert(dup.reply.length === 1 && dup.todo.length === 1 && dup.todo[0].text === '文だけの件' && dup.carryDropped.length === 2 && dup.carryDropped.every((x) => x.reason === 'dup'), `brief: 新しい行と同じ todo.id の carry 行は外れ、todo の無い行は入る ${JSON.stringify(dup)}`);
+      const nn = briefInput({ todo: [{ text: 'a', todo: k1.id }], read: [{ text: 'b', todo: k1.id }, 'c', 'c'] }, { files: tfs, today: D });
+      assert(nn.todo.length === 1 && nn.read.length === 2 && nn.carryDropped.length === 1 && nn.carryDropped[0].text === 'b', 'brief: 新しい行どうしの同じ todo.id は後のほうを外す（文の重複は見ない）');
+      const db2 = createItem(dir, { kind: 'brief', chief: cH, title: '重なり試験 2', body: '', brief: dup }, { nowMs: monday + 5 * 86400000 });
+      assert(briefLines(getItem(dir, db.id)).every((l) => l.carriedTo === db2.id), 'brief: 外した carry 行の元の行に carriedTo が付く');
     }
 
     // 行への FB（briefLine）: まとめを出した CoS への指示。本文の頭に行の text と段。出来事にも付く。行の片付け・まとめの状態は変えない
