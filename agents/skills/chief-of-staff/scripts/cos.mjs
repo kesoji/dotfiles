@@ -19,7 +19,7 @@
 //   cos close <ID> [--force] [--keep-branch]
 //   cos retro status | collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force] | done [--file F]
 //   cos metrics [--weeks N] [--since ISO] [--until ISO] [--no-github] [--no-save] [--json]   週ごとの仕事量の目安（成果・手間・つまずき・待ち・文脈・道具。metrics.mjs）
-//   cos periodic status | done <name> [--at ISO]   定期の見回り（cos.json の periodic）の前回と次回・実施の記録
+//   cos periodic status | done <name> [--at ISO] | run <name> [--dry]   定期の見回り（cos.json の periodic）の前回と次回・実施の記録・裏の見回り（run）を1回
 //   cos reorient [--hook]   （フック用）起動時は振り返りの期限を、要約・/clear のあとは CoS の立て直しの手順を文脈に戻す
 //   cos reorient --hook --known-only   （ユーザー全体の設定のフック用）chief.json にあるセッションを `cos chief` 無しで再開したときだけ戻す
 //   cos alert "<件>" "<一言>" [--level urgent|info] [--window 分]
@@ -50,7 +50,8 @@
 //   <git-common-dir>/cos/alerts.json    急ぎの知らせを最後に鳴らした時刻（同じ件を短い間に二度鳴らさない）
 //   <git-common-dir>/cos/deploys.json   見張り中のデプロイ（cos deploy-watch で登録・cos watch が出来事を出したら消す）
 //   <git-common-dir>/cos/watch.lock     動いている cos watch の pid（CoS ごとに1本だけ。終わるときに消す）
-//   <git-common-dir>/cos/periodic.json  定期の見回り（cos.json の periodic）の前回の実施と、見張りが最後に出した時刻
+//   <git-common-dir>/cos/periodic.json  定期の見回り（cos.json の periodic）の前回の実施と、見張りが最後に出した時刻・最後の裏の実行
+//   <git-common-dir>/cos/periodic-runs/ 裏の見回り（periodic の run）の結果（<name>/<時刻>.md・runs.jsonl）と、CoS を起こす分（wake/）
 // 受け箱（全 CoS 共通・リポジトリの外）: ~/.cos/inbox/<id>.json（COS_INBOX_DIR で差し替えられる）。本体は inbox.mjs・形は inbox-schema.md。
 // CoS の記録（全 CoS 共通・リポジトリの外）: ~/.cos/chiefs/<鍵>.json（受け箱の画面が CoS の一覧と状況を出すため。COS_CHIEFS_DIR で差し替えられる）。
 // 依頼書と報告書は作業セッションの作業ツリーの `.cos/<slug>/` に置く（info/exclude で git から外す）。
@@ -906,9 +907,27 @@ export function parsePeriodic(list) {
         }
       }
     }
-    out.push({ name: p.name, everyMin, hours, days, hoursText: hours ? String(p.hours) : null, daysText: days ? String(p.days) : null });
+    out.push({ name: p.name, everyMin, hours, days, hoursText: hours ? String(p.hours) : null, daysText: days ? String(p.days) : null, run: parsePeriodicRun(p.run, where) });
   }
   return out;
+}
+
+// periodic の1件の run（裏で claude -p に見回らせる）。無ければ null（今までどおり CoS を起こす）。
+// { prompt: 指示のファイル（cos.json のあるディレクトリから・~ と絶対パスも可）, model?, apply?: 反映まで, timeoutSec?: 既定 900,
+//   allowedTools?: 許す道具, disallowedTools?: 禁じる道具, wakeAfterFailures?: 何回続けて失敗したら CoS を起こすか（既定 2） }
+const STR_LIST = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string' && x.trim());
+export function parsePeriodicRun(r, where = 'run') {
+  if (r == null || r === false) return null;
+  if (typeof r !== 'object' || Array.isArray(r)) throw new Error(`${where}: run がオブジェクトではありません`);
+  if (typeof r.prompt !== 'string' || !r.prompt.trim()) throw new Error(`${where}: run.prompt（指示のファイル）がありません`);
+  if (r.model != null && (typeof r.model !== 'string' || !r.model.trim())) throw new Error(`${where}: run.model は文字列`);
+  if (r.apply != null && typeof r.apply !== 'boolean') throw new Error(`${where}: run.apply は true か false`);
+  const timeoutSec = r.timeoutSec == null ? 900 : Number(r.timeoutSec);
+  if (!(timeoutSec > 0)) throw new Error(`${where}: run.timeoutSec は正の数`);
+  const wakeAfterFailures = r.wakeAfterFailures == null ? 2 : Number(r.wakeAfterFailures);
+  if (!(Number.isInteger(wakeAfterFailures) && wakeAfterFailures >= 1)) throw new Error(`${where}: run.wakeAfterFailures は 1 以上の整数`);
+  for (const k of ['allowedTools', 'disallowedTools']) if (r[k] != null && !STR_LIST(r[k])) throw new Error(`${where}: run.${k} は空でない文字列の配列`);
+  return { prompt: r.prompt.trim(), model: r.model?.trim() || null, apply: r.apply === true, timeoutSec, wakeAfterFailures, allowedTools: r.allowedTools ?? [], disallowedTools: r.disallowedTools ?? [] };
 }
 
 // ms 以降で最初に時間帯の中にいる時刻（ms が時間帯の中なら ms）。見つからなければ null。
@@ -984,7 +1003,117 @@ export function periodicTimeoutSec(autoSec, periodic, nowMs, items = {}) {
 }
 
 export function periodicRule(p) {
-  return [`${p.everyMin} 分ごと`, p.hoursText, p.daysText].filter(Boolean).join('・');
+  return [`${p.everyMin} 分ごと`, p.hoursText, p.daysText, p.run ? '裏で実行' : null].filter(Boolean).join('・');
+}
+
+// ───── 裏の見回り（periodic の run） ─────
+// 見張りは時刻になったら CoS を起こす代わりに `cos periodic run <name>` を切り離して起こす。それが claude -p に
+// 指示のファイルを渡し、最後の1行 COS-RESULT を読んで、done・結果の記録・CoS を起こすかを決める。
+// CoS を起こすのは URGENT・見回り役が CoS の判断を求めた・失敗が wakeAfterFailures 回続いた、のときだけ
+// （<状態の置き場所>/periodic-runs/wake/ に置き、見張りが出来事 periodic-run として出す）。
+
+// ローカル時刻の 'YYYY-MM-DD HH:MM +09:00'。
+export function fmtLocalStamp(ms) {
+  const d = new Date(ms);
+  const p2 = (n) => String(n).padStart(2, '0');
+  const off = -d.getTimezoneOffset();
+  const tz = `${off >= 0 ? '+' : '-'}${p2(Math.floor(Math.abs(off) / 60))}:${p2(Math.abs(off) % 60)}`;
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())} ${tz}`;
+}
+
+// sinceMs〜untilMs にかかるローカルの日ごとの 'on:YYYY-MM-DD'（空白区切り）。
+export function periodicRunDates(sinceMs, untilMs) {
+  const out = [];
+  const d = new Date(Math.min(sinceMs, untilMs));
+  d.setHours(0, 0, 0, 0);
+  for (let i = 0; i < 60 && d.getTime() <= untilMs; i++) {
+    out.push(`on:${fmtLocalStamp(d.getTime()).slice(0, 10)}`);
+    d.setDate(d.getDate() + 1);
+  }
+  return out.join(' ');
+}
+
+export const RUN_RESULT_MARK = 'COS-RESULT';
+// 指示のファイルに範囲を埋め、反映の可否と、返し方の決まり（最後の1行）を足す。
+export function periodicRunPrompt(template, { sinceMs, untilMs, apply }) {
+  const body = template
+    .replaceAll('{{SINCE}}', fmtLocalStamp(sinceMs))
+    .replaceAll('{{UNTIL}}', fmtLocalStamp(untilMs))
+    .replaceAll('{{DATES}}', periodicRunDates(sinceMs, untilMs));
+  return `${body.trimEnd()}
+
+---
+（起動する側＝cos からの指示）
+- ${apply ? '反映まで行う。' : '反映はしない（返すだけ。TODO・受け箱には書かない）。'}
+- 返しの最後の行に、次の形の JSON を1行で必ず書く（前に何も付けず、この行のあとに何も書かない）:
+${RUN_RESULT_MARK} {"seenUntil":"<確かめられた最新の時刻 ISO 8601>","unconfirmed":"<未確認の範囲。無ければ空文字>","urgent":<URGENT の件数>,"needsCos":<CoS（右腕）の判断が要るなら true>,"summary":"<結果の1行の要約>"}
+`;
+}
+
+// 返しの最後の COS-RESULT 行を読む（無い・読めなければ null）。
+export function parseRunResult(text) {
+  const lines = String(text ?? '').split('\n').map((l) => l.trim().replace(/^`+|`+$/g, '')).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].startsWith(RUN_RESULT_MARK)) continue;
+    try {
+      const o = JSON.parse(lines[i].slice(RUN_RESULT_MARK.length).trim());
+      return o && typeof o === 'object' && !Array.isArray(o) ? o : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// 1回の裏の実行の判定（純関数）。run: { code, timedOut, isError, text, error }。
+// startedAtMs＝見回りの「いま」（UNTIL）。lastDoneMs＝前回の実施。failStreak＝続いた失敗の数（partial も数える）。
+// 返すのは { status: 'ok'|'partial'|'fail', doneAt: ISO|null, failStreak, wake: [理由], summary, result }。
+export function periodicRunOutcome(run, { startedAtMs, lastDoneMs = null, failStreak = 0, wakeAfterFailures = 2 }) {
+  const wake = [];
+  let status;
+  let doneAt = null;
+  let summary;
+  const result = run.code === 0 && !run.timedOut && !run.isError ? parseRunResult(run.text) : null;
+  if (run.timedOut) summary = '時間切れで止めた';
+  else if (run.code !== 0 || run.isError) summary = `失敗（${run.error || `終了コード ${run.code}`}）`;
+  else if (!result) summary = `返しの最後に ${RUN_RESULT_MARK} の行が無い`;
+  if (!result) status = 'fail';
+  else {
+    summary = String(result.summary ?? '').trim() || '（要約なし）';
+    const unconfirmed = String(result.unconfirmed ?? '').trim();
+    if (!unconfirmed || /^(なし|無し|none)$/i.test(unconfirmed)) {
+      status = 'ok';
+      doneAt = new Date(startedAtMs).toISOString();
+    } else {
+      status = 'partial';
+      summary = `${summary}（未確認: ${unconfirmed}）`;
+      const seen = Date.parse(result.seenUntil ?? '');
+      // 見えた最新の時刻まで進める（前回より後・いまより前のときだけ）
+      if (seen > (lastDoneMs ?? -Infinity) && seen <= startedAtMs) doneAt = new Date(seen).toISOString();
+    }
+    if (Number(result.urgent) > 0) wake.push(`URGENT ${Number(result.urgent)} 件`);
+    if (result.needsCos === true) wake.push('見回り役が CoS の判断を求めた');
+  }
+  const streak = status === 'ok' ? 0 : failStreak + 1;
+  if (streak > 0 && streak % wakeAfterFailures === 0) wake.push(`${status === 'fail' ? '失敗' : '未確認'}が ${streak} 回続いた`);
+  return { status, doneAt, failStreak: streak, wake, summary, result };
+}
+
+// 裏の claude -p に渡す引数（指示は標準入力から）。投稿などの道具は disallowedTools で消し、許していないものは聞かずに断る。
+export function periodicRunArgs(run) {
+  const args = ['-p', '--output-format', 'json', '--permission-mode', 'dontAsk', '--permission-prompts', 'none'];
+  if (run.model) args.push('--model', run.model);
+  if (run.allowedTools.length) args.push('--allowedTools', ...run.allowedTools);
+  if (run.disallowedTools.length) args.push('--disallowedTools', ...run.disallowedTools);
+  return args;
+}
+
+// 裏の claude -p の環境。herdr のペインや CoS のセッションの印を外す（CoS のペインの状態を書き換えない・CoS と見なされない）。
+export function periodicRunEnv(env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) if (!/^(HERDR_|CLAUDECODE$|CLAUDE_CODE_SESSION|CLAUDE_CODE_ENTRYPOINT$|COS_WORKER)/.test(k)) out[k] = v;
+  out.COS_PERIODIC_RUN = '1';
+  return out;
 }
 
 // 依頼書のうち CoS が書いた部分（前置き・リポジトリの決まりを除く）。renderBrief が最初の「## 依頼」の後ろに置く。
@@ -1391,6 +1520,7 @@ function repoCtx(cwd = startDir()) {
     answersFile: join(dir, 'answers.json'),
     alertsFile: join(dir, 'alerts.json'),
     periodicFile: join(dir, 'periodic.json'),
+    periodicRunsDir: join(dir, 'periodic-runs'),
   };
 }
 
@@ -1705,11 +1835,64 @@ function claimPeriodic(ctx, nowMs = Date.now()) {
       const cur = st.items[p.name] ?? {};
       const d = periodicDue(p, cur, nowMs);
       if (!d.due) continue;
-      evs.push({ event: 'periodic', name: p.name, last: cur.lastDone ?? null, dueSince: new Date(d.dueSince).toISOString() });
+      // 裏の見回りが走っているあいだは重ねて起こさない（出した印も付けない＝終わったあとの周で拾う）
+      if (p.run && periodicRunning(ctx, p.name)) continue;
+      evs.push({ event: 'periodic', name: p.name, last: cur.lastDone ?? null, dueSince: new Date(d.dueSince).toISOString(), ...(p.run ? { run: true } : {}) });
       st.items[p.name] = { ...cur, lastEmitted: new Date(nowMs).toISOString() };
     }
     return evs;
   });
+}
+
+// 裏の見回りの置き場所: periodic-runs/<name>/（結果 <時刻>.md・runs.jsonl・running.json）と periodic-runs/wake/（CoS を起こす分）。
+function periodicRunFiles(ctx, name) {
+  const dir = join(ctx.periodicRunsDir, name);
+  return { dir, running: join(dir, 'running.json'), log: join(dir, 'runs.jsonl'), wakeDir: join(ctx.periodicRunsDir, 'wake') };
+}
+
+// 走っている裏の見回り（{ pid, startedAt }）。pid が死んでいれば null。
+function periodicRunning(ctx, name) {
+  const f = periodicRunFiles(ctx, name).running;
+  if (!existsSync(f)) return null;
+  try {
+    const r = JSON.parse(readFileSync(f, 'utf8'));
+    return r && Number(r.pid) > 0 && pidAlive(Number(r.pid)) ? r : null;
+  } catch {
+    return null;
+  }
+}
+
+// 見張りから: 裏の見回りを切り離して起こす（見張りが入れ替わっても続く）。起こせなければ理由の文。
+function spawnPeriodicRun(ctx, name) {
+  try {
+    const child = spawn(process.execPath, [realpathSync(fileURLToPath(import.meta.url)), 'periodic', 'run', name], {
+      cwd: ctx.root, detached: true, stdio: 'ignore', env: process.env,
+    });
+    child.on('error', () => {});
+    child.unref();
+    return null;
+  } catch (e) {
+    return e.message;
+  }
+}
+
+// CoS を起こす分（periodic-runs/wake/*.json）を読む。古い順。
+function readPeriodicWakes(ctx) {
+  const dir = join(ctx.periodicRunsDir, 'wake');
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const f of readdirSync(dir).filter((x) => x.endsWith('.json')).sort()) {
+    try {
+      out.push({ ...JSON.parse(readFileSync(join(dir, f), 'utf8')), wakeFile: join(dir, f) });
+    } catch {
+      // 書きかけ（writeAtomic なので通常は無い）は次の周で
+    }
+  }
+  return out;
+}
+
+function periodicRunEventLine(ev) {
+  return `裏の見回り「${ev.name}」が CoS を呼んでいます（${(ev.wake ?? []).join('・')}）: ${ev.summary ?? ''}。結果 ${ev.file}${ev.status !== 'ok' ? `。done は ${ev.doneAt ? `${fmtWhen(Date.parse(ev.doneAt))} まで記録済み` : '打っていない（次の時刻にまた裏で走る）'}` : ''}。URGENT ならユーザーに知らせる（cos alert / cos todo）。失敗が続くなら結果のファイルと cos periodic status を見て直す`;
 }
 
 function periodicEventLine(ctx, ev) {
@@ -1734,13 +1917,14 @@ function periodicLine(ctx, nowMs = Date.now()) {
     const doneMs = cur.lastDone ? Date.parse(cur.lastDone) : null;
     const lastDone = doneMs === null ? '前回 なし' : `前回 ${fmtWhen(doneMs)}`;
     // 出したのにまだ done が無い＝見回りの途中か、打ち忘れ
-    const pending = cur.lastEmitted && (doneMs === null || Date.parse(cur.lastEmitted) > doneMs) ? `・${fmtWhen(Date.parse(cur.lastEmitted))} に出して done 待ち` : '';
+    const pending = !p.run && cur.lastEmitted && (doneMs === null || Date.parse(cur.lastEmitted) > doneMs) ? `・${fmtWhen(Date.parse(cur.lastEmitted))} に出して done 待ち` : '';
     const due = periodicDue(p, { lastDone: cur.lastDone }, nowMs);
     const next = due.due ? 'いま（期限を過ぎている）' : (() => {
       const t = periodicNextAt(p, { lastDone: cur.lastDone }, nowMs);
       return t === null ? 'なし' : fmtWhen(t);
     })();
-    return `${p.name} 次 ${next}（${lastDone}${pending}）`;
+    const lr = cur.lastRun ? `・裏 ${fmtWhen(Date.parse(cur.lastRun.at))} ${runStatusText(cur.lastRun.status)}` : '';
+    return `${p.name} 次 ${next}（${lastDone}${pending}${lr}）`;
   });
   return `定期の見回り: ${parts.join('・')}`;
 }
@@ -1761,6 +1945,12 @@ function cmdPeriodic(argv) {
       const nextMs = periodicNextAt(p, { lastDone: cur.lastDone }, nowMs);
       const next = due.due ? `いま（${fmtWhen(due.dueSince)} から）` : nextMs === null ? 'なし' : `${fmtWhen(nextMs)}（あと ${fmtDur(nextMs - nowMs)}）`;
       console.log(`${p.name}  ${periodicRule(p)}  前回 ${cur.lastDone ? fmtWhen(Date.parse(cur.lastDone)) : 'なし'}  次 ${next}${cur.lastEmitted ? `  最後に出した ${fmtWhen(Date.parse(cur.lastEmitted))}` : ''}`);
+      if (p.run) {
+        const lr = cur.lastRun;
+        const running = periodicRunning(ctx, p.name);
+        console.log(`  裏の実行: ${lr ? `最後 ${fmtWhen(Date.parse(lr.at))} ${runStatusText(lr.status)}・${Math.round((lr.durationMs ?? 0) / 1000)} 秒${lr.tokens != null ? `・${lr.tokens} トークン` : ''}${lr.costUsd != null ? `・$${lr.costUsd.toFixed(3)}` : ''}${cur.failStreak ? `・続けて失敗 ${cur.failStreak}` : ''}・${lr.summary}` : 'まだなし'}${running ? `（いま実行中 pid ${running.pid}・${fmtWhen(Date.parse(running.startedAt))} から）` : ''}`);
+        if (lr?.file) console.log(`  結果 ${lr.file}`);
+      }
     }
     console.log(`記録 ${ctx.periodicFile}`);
     return;
@@ -1780,7 +1970,117 @@ function cmdPeriodic(argv) {
     console.log(`${name} の実施を記録しました（${fmtWhen(Date.parse(at))}）。次は ${nextMs === null ? 'なし' : fmtWhen(nextMs)}`);
     return;
   }
-  throw new UsageError('cos periodic status | done <name> [--at ISO]');
+  if (sub === 'run') {
+    const { pos, opt } = parseArgs(rest, ['dry']);
+    const name = pos[0];
+    if (!name) throw new UsageError('cos periodic run <name> [--dry]');
+    const p = ctx.cfg.periodic.find((x) => x.name === name);
+    if (!p) die(`periodic に「${name}」がありません（${ctx.cfgFile}）`);
+    if (!p.run) die(`periodic の「${name}」に run がありません（裏では走らせない。CoS が見回る）`);
+    runPeriodic(ctx, p, { dry: Boolean(opt.dry) });
+    return;
+  }
+  throw new UsageError('cos periodic status | done <name> [--at ISO] | run <name> [--dry]');
+}
+
+function runStatusText(s) {
+  return { ok: '成功', partial: '一部未確認', fail: '失敗' }[s] ?? s;
+}
+
+// 裏の見回りを1回走らせる（見張りが切り離して起こす。手でも打てる）。
+// 環境変数 COS_PERIODIC_CLAUDE で claude の代わりのコマンドを使える（試験用）。
+function runPeriodic(ctx, p, { dry = false } = {}) {
+  const files = periodicRunFiles(ctx, p.name);
+  const startedAtMs = Date.now();
+  const promptFile = resolve(ctx.root, p.run.prompt.replace(/^~(?=\/|$)/, homedir()));
+  if (!existsSync(promptFile)) die(`run.prompt のファイルがありません: ${promptFile}`);
+  const st0 = readPeriodic(ctx).items[p.name] ?? {};
+  const lastDoneMs = st0.lastDone ? Date.parse(st0.lastDone) : null;
+  const sinceMs = lastDoneMs ?? startedAtMs - p.everyMin * 60_000;
+  const prompt = periodicRunPrompt(readFileSync(promptFile, 'utf8'), { sinceMs, untilMs: startedAtMs, apply: p.run.apply });
+  const bin = process.env.COS_PERIODIC_CLAUDE || 'claude';
+  const args = periodicRunArgs(p.run);
+  if (dry) {
+    console.log(`${bin} ${args.map((a) => (/[\s"'*()]/.test(a) ? JSON.stringify(a) : a)).join(' ')}  （cwd ${ctx.root}・指示は標準入力）\n`);
+    console.log(prompt);
+    return;
+  }
+  mkdirSync(files.dir, { recursive: true });
+  const claimed = withLock(ctx, () => {
+    const r = periodicRunning(ctx, p.name);
+    if (r && r.pid !== process.pid) return r;
+    writeAtomic(files.running, `${JSON.stringify({ pid: process.pid, startedAt: new Date(startedAtMs).toISOString() })}\n`);
+    return null;
+  });
+  if (claimed) die(`「${p.name}」は走っています（pid ${claimed.pid}・${claimed.startedAt} から）`);
+  try {
+    logEvent(ctx, { kind: 'periodic-run-start', name: p.name, since: new Date(sinceMs).toISOString() });
+    const r = spawnSync(bin, args, {
+      cwd: ctx.root, input: prompt, encoding: 'utf8', env: periodicRunEnv(process.env),
+      timeout: p.run.timeoutSec * 1000, killSignal: 'SIGTERM', maxBuffer: 64 * 1024 * 1024,
+    });
+    const durationMs = Date.now() - startedAtMs;
+    let out = null;
+    try {
+      out = JSON.parse(r.stdout);
+    } catch {
+      // json で返らなかった（落ちた・時間切れ）
+    }
+    const timedOut = r.error?.code === 'ETIMEDOUT' || (r.signal === 'SIGTERM' && durationMs >= p.run.timeoutSec * 1000 - 1000);
+    const text = out?.result ?? '';
+    const run = { code: r.status ?? -1, timedOut, isError: out ? out.is_error === true : r.status === 0, text, error: r.error?.message || (out ? null : (r.stderr || '').trim().split('\n').slice(-2).join(' ／ ') || 'claude の返しが JSON でない') };
+    const st1 = readPeriodic(ctx).items[p.name] ?? {};
+    const oc = periodicRunOutcome(run, { startedAtMs, lastDoneMs, failStreak: st1.failStreak ?? 0, wakeAfterFailures: p.run.wakeAfterFailures });
+    const u = out?.usage ?? {};
+    const tokens = out?.usage ? ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].reduce((a, k) => a + (Number(u[k]) || 0), 0) : null;
+    const stamp = new Date(startedAtMs).toISOString().replace(/[:.]/g, '-');
+    const file = join(files.dir, `${stamp}.md`);
+    const rec = {
+      at: new Date(startedAtMs).toISOString(), finishedAt: now(), name: p.name, status: oc.status, durationMs, since: new Date(sinceMs).toISOString(),
+      doneAt: oc.doneAt, wake: oc.wake, summary: oc.summary, file, exitCode: run.code, timedOut, turns: out?.num_turns ?? null,
+      costUsd: typeof out?.total_cost_usd === 'number' ? out.total_cost_usd : null, tokens, usage: out?.usage ?? null,
+      permissionDenials: Array.isArray(out?.permission_denials) ? out.permission_denials.map((d) => d.tool_name) : null, apply: p.run.apply, model: p.run.model,
+    };
+    writeAtomic(file, [
+      `# 裏の見回り ${p.name}（${fmtLocalStamp(startedAtMs)}）`,
+      '',
+      `- 結果: ${runStatusText(oc.status)}・${oc.summary}`,
+      `- 範囲: ${fmtLocalStamp(sinceMs)} 〜 ${fmtLocalStamp(startedAtMs)}${p.run.apply ? '・反映まで' : '・返すだけ'}`,
+      `- done: ${oc.doneAt ? fmtLocalStamp(Date.parse(oc.doneAt)) : '打っていない'}${oc.wake.length ? `・CoS を起こす（${oc.wake.join('・')}）` : '・CoS は起こさない'}`,
+      `- 所要: ${Math.round(durationMs / 1000)} 秒・${rec.turns ?? '?'} ターン・${tokens ?? '?'} トークン${rec.costUsd != null ? `・$${rec.costUsd.toFixed(3)}` : ''}${rec.permissionDenials?.length ? `・断った道具 ${rec.permissionDenials.join(', ')}` : ''}`,
+      ...(run.error && oc.status === 'fail' ? [`- エラー: ${run.error}`] : []),
+      // 断った道具の呼び出し（allowedTools を直す手がかり）
+      ...(Array.isArray(out?.permission_denials) ? out.permission_denials.map((d) => `- 断った呼び出し: ${d.tool_name} ${JSON.stringify(d.tool_input ?? {}).slice(0, 300)}`) : []),
+      '',
+      '## 見回り役の返し',
+      '',
+      text || '（なし）',
+      '',
+    ].join('\n'));
+    appendFileSync(files.log, `${JSON.stringify(rec)}\n`);
+    updatePeriodic(ctx, (st) => {
+      const cur = st.items[p.name] ?? {};
+      const advance = oc.doneAt && (!cur.lastDone || Date.parse(oc.doneAt) > Date.parse(cur.lastDone));
+      st.items[p.name] = {
+        ...cur, ...(advance ? { lastDone: oc.doneAt } : {}), failStreak: oc.failStreak,
+        lastRun: { at: rec.at, status: oc.status, durationMs, summary: oc.summary, file, tokens, costUsd: rec.costUsd },
+      };
+    });
+    if (oc.doneAt) logEvent(ctx, { kind: 'periodic-done', name: p.name, at: oc.doneAt, by: 'run' });
+    logEvent(ctx, { kind: 'periodic-run', name: p.name, status: oc.status, durationMs, tokens, costUsd: rec.costUsd, wake: oc.wake.length ? oc.wake : undefined, file });
+    if (oc.wake.length) {
+      mkdirSync(files.wakeDir, { recursive: true });
+      writeAtomic(join(files.wakeDir, `${stamp}-${p.name}.json`), `${JSON.stringify({ event: 'periodic-run', name: p.name, at: rec.at, status: oc.status, wake: oc.wake, summary: oc.summary, file, doneAt: oc.doneAt, urgent: Number(oc.result?.urgent) || 0, needsCos: oc.result?.needsCos === true })}\n`);
+    }
+    console.log(`${p.name}: ${runStatusText(oc.status)}・${oc.summary}（${Math.round(durationMs / 1000)} 秒・${tokens ?? '?'} トークン）${oc.wake.length ? `・CoS を起こす: ${oc.wake.join('・')}` : ''}\n結果 ${file}`);
+  } finally {
+    try {
+      const r = JSON.parse(readFileSync(files.running, 'utf8'));
+      if (r.pid === process.pid) rmSync(files.running, { force: true });
+    } catch {
+      // 無ければよい
+    }
+  }
 }
 
 // ── CoS だったセッションの記録（chief.json） ──
@@ -2579,8 +2879,19 @@ async function cmdWatch(argv) {
     const answeredEvents = [...inbox.answered.map(answeredEvent), ...inbox.messages.map((m) => messageEvent(m, inbox.items))];
     // 見張りが聞かずに片付けた件（autoStaleReviews）。鳴らさず、CoS が会話で一言伝える。
     const autoClosedEvents = inbox.autoClosed;
-    const others = events.length + deployEvents.length + pendingEvents.length + answeredEvents.length + autoClosedEvents.length + unclosedEvents.length;
+    // 裏の見回り（periodic の run）が CoS を呼んだ分。出したあとでファイルを消す
+    let runEvents = [];
+    if (ctx.cfg.periodic.some((p) => p.run)) {
+      try {
+        runEvents = readPeriodicWakes(ctx);
+      } catch (e) {
+        if (!inbox.runWarned) console.error(`cos watch: 裏の見回りの知らせ（${ctx.periodicRunsDir}/wake）が読めません: ${e.message}`);
+        inbox.runWarned = true;
+      }
+    }
+    const others = events.length + deployEvents.length + pendingEvents.length + answeredEvents.length + autoClosedEvents.length + unclosedEvents.length + runEvents.length;
     // 定期の見回り（ほかの出来事が無い周だけ。拾ったら出した時刻を記録する＝出さずに終わる周では記録しない）
+    // run のあるものは CoS を起こさず、ここで裏の見回りを起こす（結果は periodic-runs/・CoS を呼ぶときは wake/ 経由）
     let periodicEvents = [];
     if (others === 0) {
       try {
@@ -2589,6 +2900,12 @@ async function cmdWatch(argv) {
         if (!inbox.periodicWarned) console.error(`cos watch: 定期の見回りの記録（${ctx.periodicFile}）を扱えません: ${e.message}`);
         inbox.periodicWarned = true;
       }
+      for (const ev of periodicEvents.filter((x) => x.run)) {
+        const err = spawnPeriodicRun(ctx, ev.name);
+        logEvent(ctx, { kind: 'periodic-run-spawn', name: ev.name, last: ev.last, dueSince: ev.dueSince, error: err ?? undefined });
+        if (err) console.error(`cos watch: 裏の見回り「${ev.name}」を起こせません: ${err}`);
+      }
+      periodicEvents = periodicEvents.filter((x) => !x.run);
     }
     let retroNotify = false;
     if (others === 0 && periodicEvents.length === 0 && retroDue(peekRetro(ctx), interval, Date.now()).notify) {
@@ -2599,7 +2916,7 @@ async function cmdWatch(argv) {
         return true;
       });
     }
-    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
+    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
     if (step === 'periodic') {
       // 音は鳴らさない（alertOn の対象外。決まった時刻の仕事で、ユーザーの手は要らない）
       for (const ev of periodicEvents) {
@@ -2674,6 +2991,16 @@ async function cmdWatch(argv) {
         logEvent(ctx, { kind: 'unclosed', item: ev.id, why: ev.why, since: ev.since });
         say(JSON.stringify(ev));
       }
+      for (const ev of runEvents) {
+        const { wakeFile, ...rest } = ev;
+        logEvent(ctx, { kind: 'periodic-run-wake', name: ev.name, status: ev.status, wake: ev.wake });
+        say(JSON.stringify(rest));
+      }
+      // 出した印＝ファイルを消す（出し続ける型では1行を書けたあと）
+      const dropWakes = () => {
+        for (const ev of runEvents) rmSync(ev.wakeFile, { force: true });
+      };
+      if (!stream) dropWakes();
       // 出した印（since）を付ける＝同じ状態のスレッドでは二度出さない。古い印は捨てる（大きくしない）
       const markUnclosed = () => {
         if (!unclosedEvents.length) return;
@@ -2717,6 +3044,7 @@ async function cmdWatch(argv) {
       for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev) : messageLine(ev)) : answeredLine(ev));
       for (const ev of autoClosedEvents) say(autoClosedLine(ev));
       for (const ev of unclosedEvents) say(unclosedLine(ev));
+      for (const ev of runEvents) say(periodicRunEventLine(ev));
       // 急ぐ種類は音と通知で知らせる（ユーザーが CoS の画面を見ていなくても気づけるように）
       const rang = [];
       // cos close で片付けた直後の作業セッションは gone として拾われるが、CoS が自分で終わらせたので鳴らさない
@@ -2731,8 +3059,9 @@ async function cmdWatch(argv) {
       if (rang.length) say(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
       say(`\n${again}`);
       if (!stream) return;
-      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents]))) process.exit(1);
+      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents.map(({ wakeFile, ...rest }) => rest)]))) process.exit(1);
       markUnclosed();
+      dropWakes();
       // 印を付けられなかった答えは次の周でもう一度出る。5 秒ごとに起こし続けないよう、少し待ってから回る
       if (!deliver()) await new Promise((r) => setTimeout(r, 60_000));
       rearm();
@@ -3124,7 +3453,7 @@ function cmdStatus(argv) {
       return ctx.cfg.periodic.map((p) => {
         const cur = st.items[p.name] ?? {};
         const nextMs = periodicNextAt(p, { lastDone: cur.lastDone }, Date.now());
-        return { name: p.name, everyMin: p.everyMin, hours: p.hoursText, days: p.daysText, lastDone: cur.lastDone ?? null, lastEmitted: cur.lastEmitted ?? null, next: nextMs === null ? null : new Date(nextMs).toISOString() };
+        return { name: p.name, everyMin: p.everyMin, hours: p.hoursText, days: p.daysText, lastDone: cur.lastDone ?? null, lastEmitted: cur.lastEmitted ?? null, next: nextMs === null ? null : new Date(nextMs).toISOString(), ...(p.run ? { run: true, lastRun: cur.lastRun ?? null, failStreak: cur.failStreak ?? 0 } : {}) };
       });
     })() : undefined;
     console.log(JSON.stringify({ workers: rows, herdrError: herdrErr, retro, periodic, repos, deploys: Object.values(readDeploys(ctx).deploys), watch: watchState(ctx), inbox: inboxCounts(ctx) }, null, 2));
@@ -6549,6 +6878,126 @@ function selfTestPeriodic(assert) {
     assert(e2.length === 1 && e2[0].last === iso(at(7, 9, 20)) && e2[0].dueSince === iso(at(7, 9, 50)), `periodic: done から everyMin で出す ${JSON.stringify(e2)}`);
     assert(periodicLine(ctx, at(7, 9, 55)).includes('slack-check 次') && periodicLine(ctx, at(7, 9, 55)).includes('done 待ち'), `periodic: status の行 ${periodicLine(ctx, at(7, 9, 55))}`);
     assert(periodicLine({ ...ctx, cfg: { periodic: [] } }) === null, 'periodic: 設定が無ければ status に出さない');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  selfTestPeriodicRun(assert, at, iso);
+}
+
+// 裏の見回り（periodic の run）: 設定・指示の埋め込み・結果の判定・見張りの取り合い・cos periodic run（偽の claude で通し）。
+function selfTestPeriodicRun(assert, at, iso) {
+  const [r] = parsePeriodic([{ name: 'r', everyMin: 30, run: { prompt: 'patrol.md', model: 'sonnet', apply: true, allowedTools: ['Read'], disallowedTools: ['X'] } }]);
+  assert(r.run.prompt === 'patrol.md' && r.run.model === 'sonnet' && r.run.apply === true && r.run.timeoutSec === 900 && r.run.wakeAfterFailures === 2, `periodic run: 読む ${JSON.stringify(r.run)}`);
+  assert(parsePeriodic([{ name: 'n', everyMin: 30 }])[0].run === null && periodicRule(r).includes('裏で実行'), 'periodic run: 無ければ null（今までどおり CoS を起こす）・規則に出す');
+  for (const bad of [{ prompt: '' }, { prompt: 'x', apply: 'yes' }, { prompt: 'x', timeoutSec: 0 }, { prompt: 'x', allowedTools: 'Read' }, { prompt: 'x', wakeAfterFailures: 0 }, ['x']]) {
+    let threw = false;
+    try {
+      parsePeriodic([{ name: 'b', everyMin: 1, run: bad }]);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `periodic run: 形が違えば止める ${JSON.stringify(bad)}`);
+  }
+  // 埋め込み（夜をまたぐと日ごとに on: を並べる）
+  assert(periodicRunDates(at(11, 19, 30), at(14, 9, 0)) === 'on:2026-12-11 on:2026-12-12 on:2026-12-13 on:2026-12-14' && periodicRunDates(at(7, 9), at(7, 9, 30)) === 'on:2026-12-07', `periodic run: DATES ${periodicRunDates(at(11, 19, 30), at(14, 9, 0))}`);
+  assert(/^2026-12-07 09:05 [+-]\d\d:\d\d$/.test(fmtLocalStamp(at(7, 9, 5))), `periodic run: 時刻の形 ${fmtLocalStamp(at(7, 9, 5))}`);
+  const pr = periodicRunPrompt('範囲 {{SINCE}} 〜 {{UNTIL}}・{{DATES}}・{{SINCE}}', { sinceMs: at(7, 9), untilMs: at(7, 9, 30), apply: false });
+  assert(!pr.includes('{{') && pr.includes('on:2026-12-07') && pr.includes('反映はしない') && pr.includes(RUN_RESULT_MARK) && periodicRunPrompt('x', { sinceMs: 0, untilMs: 1, apply: true }).includes('反映まで行う'), 'periodic run: 指示に範囲と反映の可否と返し方を入れる');
+  // 返しの最後の行
+  assert(parseRunResult(`本文\n${RUN_RESULT_MARK} {"urgent":1,"summary":"s"}\n`)?.urgent === 1 && parseRunResult(`\`${RUN_RESULT_MARK} {"urgent":0}\``)?.urgent === 0, 'periodic run: COS-RESULT を読む（` で囲まれていても）');
+  assert(parseRunResult('本文だけ') === null && parseRunResult(`${RUN_RESULT_MARK} {こわれた`) === null, 'periodic run: 無い・読めなければ null');
+  // 判定
+  const R = (o) => `本文\n${RUN_RESULT_MARK} ${JSON.stringify({ seenUntil: iso(at(7, 9, 25)), unconfirmed: '', urgent: 0, needsCos: false, summary: '何も無し', ...o })}`;
+  const base = { startedAtMs: at(7, 9, 30), lastDoneMs: at(7, 9), failStreak: 0, wakeAfterFailures: 2 };
+  let oc = periodicRunOutcome({ code: 0, text: R({}) }, base);
+  assert(oc.status === 'ok' && oc.doneAt === iso(at(7, 9, 30)) && oc.wake.length === 0 && oc.failStreak === 0 && oc.summary === '何も無し', `periodic run: 成功は始めた時刻で done・起こさない ${JSON.stringify(oc)}`);
+  oc = periodicRunOutcome({ code: 0, text: R({ unconfirmed: 'なし' }) }, base);
+  assert(oc.status === 'ok', 'periodic run: 未確認「なし」は成功');
+  oc = periodicRunOutcome({ code: 0, text: R({ urgent: 2 }) }, base);
+  assert(oc.status === 'ok' && oc.doneAt && oc.wake.some((w) => w.includes('URGENT 2')), `periodic run: URGENT は done しつつ起こす ${JSON.stringify(oc.wake)}`);
+  oc = periodicRunOutcome({ code: 0, text: R({ needsCos: true }) }, base);
+  assert(oc.wake.some((w) => w.includes('判断')), 'periodic run: CoS の判断を求めたら起こす');
+  oc = periodicRunOutcome({ code: 0, text: R({ unconfirmed: '9:10 以降の検索が失敗' }) }, base);
+  assert(oc.status === 'partial' && oc.doneAt === iso(at(7, 9, 25)) && oc.failStreak === 1 && oc.wake.length === 0 && oc.summary.includes('未確認'), `periodic run: 未確認があれば見えた時刻まで done・1回目は起こさない ${JSON.stringify(oc)}`);
+  oc = periodicRunOutcome({ code: 0, text: R({ unconfirmed: 'x', seenUntil: iso(at(7, 8)) }) }, base);
+  assert(oc.status === 'partial' && oc.doneAt === null, 'periodic run: 見えた時刻が前回より前なら done しない');
+  oc = periodicRunOutcome({ code: 1, text: '', error: 'boom' }, base);
+  assert(oc.status === 'fail' && oc.doneAt === null && oc.failStreak === 1 && oc.wake.length === 0 && oc.summary.includes('boom'), `periodic run: 失敗の1回目は起こさない ${JSON.stringify(oc)}`);
+  oc = periodicRunOutcome({ code: 0, timedOut: true, text: '' }, { ...base, failStreak: 1 });
+  assert(oc.status === 'fail' && oc.failStreak === 2 && oc.wake.some((w) => w.includes('2 回続いた')) && oc.summary.includes('時間切れ'), `periodic run: 続けて 2 回で起こす ${JSON.stringify(oc)}`);
+  assert(periodicRunOutcome({ code: 1, text: '' }, { ...base, failStreak: 2 }).wake.length === 0 && periodicRunOutcome({ code: 1, text: '' }, { ...base, failStreak: 3 }).wake.length === 1, 'periodic run: そのあとは wakeAfterFailures 回ごと');
+  assert(periodicRunOutcome({ code: 0, text: '返しだけ' }, base).status === 'fail' && periodicRunOutcome({ code: 0, isError: true, text: R({}) }, base).status === 'fail', 'periodic run: COS-RESULT が無い・is_error は失敗');
+  assert(periodicRunOutcome({ code: 0, text: R({}) }, { ...base, failStreak: 5 }).failStreak === 0, 'periodic run: 成功で続いた失敗を戻す');
+  // 引数と環境
+  const args = periodicRunArgs(r.run);
+  assert(args.includes('-p') && args.join(' ').includes('--permission-mode dontAsk') && args.join(' ').includes('--permission-prompts none') && args.join(' ').includes('--model sonnet') && args.join(' ').includes('--allowedTools Read') && args.join(' ').includes('--disallowedTools X'), `periodic run: 引数 ${args.join(' ')}`);
+  const env = periodicRunEnv({ PATH: '/bin', HERDR_ENV: '1', HERDR_PANE_ID: 'p', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 's', COS_WORKER_ID: 'w', COS_DIR: '/d' });
+  assert(env.PATH === '/bin' && env.COS_DIR === '/d' && env.COS_PERIODIC_RUN === '1' && !('HERDR_ENV' in env) && !('HERDR_PANE_ID' in env) && !('CLAUDECODE' in env) && !('CLAUDE_CODE_SESSION_ID' in env) && !('COS_WORKER_ID' in env), `periodic run: herdr と CoS の印を外す ${JSON.stringify(env)}`);
+
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'cos-periodic-run-selftest-')));
+  try {
+    // 見張りの取り合い: run のあるものは run: true で拾う・走っているあいだは拾わない
+    const [p] = parsePeriodic([{ name: 'r', everyMin: 30, run: { prompt: 'p.md' } }]);
+    const ctx = { dir: tmp, periodicFile: join(tmp, 'periodic.json'), periodicRunsDir: join(tmp, 'periodic-runs'), cfg: { periodic: [p] } };
+    mkdirSync(join(ctx.periodicRunsDir, 'r'), { recursive: true });
+    writeFileSync(join(ctx.periodicRunsDir, 'r', 'running.json'), JSON.stringify({ pid: process.pid, startedAt: iso(at(7, 8)) }));
+    assert(claimPeriodic(ctx, at(7, 9, 5)).length === 0 && !readPeriodic(ctx).items.r?.lastEmitted, 'periodic run: 走っているあいだは重ねて起こさない（出した印も付けない）');
+    writeFileSync(join(ctx.periodicRunsDir, 'r', 'running.json'), JSON.stringify({ pid: spawnSync(process.execPath, ['-e', '']).pid, startedAt: iso(at(7, 8)) }));
+    const e = claimPeriodic(ctx, at(7, 9, 5));
+    assert(e.length === 1 && e[0].run === true, `periodic run: 終わった pid なら拾う ${JSON.stringify(e)}`);
+    mkdirSync(join(ctx.periodicRunsDir, 'wake'), { recursive: true });
+    writeFileSync(join(ctx.periodicRunsDir, 'wake', 'a.json'), JSON.stringify({ event: 'periodic-run', name: 'r', wake: ['URGENT 1 件'], summary: 's', file: '/f' }));
+    const wk = readPeriodicWakes(ctx);
+    assert(wk.length === 1 && wk[0].event === 'periodic-run' && wk[0].wakeFile.endsWith('a.json') && periodicRunEventLine(wk[0]).includes('URGENT 1 件'), `periodic run: 起こす分を読む ${JSON.stringify(wk)}`);
+
+    // cos periodic run を偽の claude で通す（試験用の git リポジトリ・COS_DIR）
+    const repo = join(tmp, 'repo');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    spawnSync('git', ['init', '-q'], { cwd: repo });
+    writeFileSync(join(repo, 'patrol.md'), '範囲 {{SINCE}} 〜 {{UNTIL}}（{{DATES}}）\n');
+    writeFileSync(join(repo, '.claude', 'cos.json'), JSON.stringify({ periodic: [{ name: 'chk', everyMin: 30, run: { prompt: 'patrol.md', model: 'sonnet', timeoutSec: 20, allowedTools: ['Read'] } }] }));
+    const fake = join(tmp, 'fake-claude.sh');
+    writeFileSync(fake, `#!/bin/sh\necho "$@" > "${tmp}/args.txt"\ncat > "${tmp}/prompt.txt"\nenv > "${tmp}/env.txt"\ncat "${tmp}/out.json"\nexit "$(cat "${tmp}/code" 2>/dev/null || echo 0)"\n`, { mode: 0o755 });
+    const out = (text, o = {}) => writeFileSync(join(tmp, 'out.json'), JSON.stringify({ type: 'result', is_error: false, result: text, num_turns: 3, total_cost_usd: 0.05, usage: { input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: 1000, output_tokens: 20 }, permission_denials: [], ...o }));
+    const state = join(tmp, 'state');
+    const runEnv = { ...process.env, COS_DIR: state, COS_PERIODIC_CLAUDE: fake, HERDR_ENV: '1', HERDR_PANE_ID: 'selftest' };
+    delete runEnv.COS_WORKER_ID;
+    const run = () => spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'periodic', 'run', 'chk'], { cwd: repo, env: runEnv, encoding: 'utf8', timeout: 30_000 });
+    const pj = () => JSON.parse(readFileSync(join(state, 'periodic.json'), 'utf8')).items.chk;
+    const wakes = () => (existsSync(join(state, 'periodic-runs', 'wake')) ? readdirSync(join(state, 'periodic-runs', 'wake')) : []);
+    out(`何も無し\n${RUN_RESULT_MARK} {"seenUntil":"","unconfirmed":"","urgent":0,"needsCos":false,"summary":"新しいものなし"}`);
+    const t0 = Date.now();
+    let x = run();
+    assert(x.status === 0 && x.stdout.includes('成功'), `periodic run: 成功 ${JSON.stringify([x.status, x.stdout, x.stderr])}`);
+    let it = pj();
+    assert(it.lastDone && Date.parse(it.lastDone) >= t0 - 1000 && it.lastRun.status === 'ok' && it.lastRun.tokens === 1130 && it.failStreak === 0 && wakes().length === 0, `periodic run: done を打ち・CoS は起こさない ${JSON.stringify(it)}`);
+    assert(existsSync(it.lastRun.file) && readFileSync(it.lastRun.file, 'utf8').includes('新しいものなし') && readFileSync(join(state, 'periodic-runs', 'chk', 'runs.jsonl'), 'utf8').includes('"status":"ok"'), 'periodic run: 結果のファイルと runs.jsonl を残す');
+    const prompt = readFileSync(join(tmp, 'prompt.txt'), 'utf8');
+    const argsTxt = readFileSync(join(tmp, 'args.txt'), 'utf8');
+    const envTxt = readFileSync(join(tmp, 'env.txt'), 'utf8');
+    assert(!prompt.includes('{{') && /on:\d{4}-\d\d-\d\d/.test(prompt) && prompt.includes('反映はしない') && argsTxt.includes('--permission-mode dontAsk') && argsTxt.includes('--model sonnet') && !/^HERDR_/m.test(envTxt) && envTxt.includes('COS_PERIODIC_RUN=1'), `periodic run: 指示・引数・環境 ${argsTxt}`);
+    assert(!existsSync(join(state, 'periodic-runs', 'chk', 'running.json')), 'periodic run: 終わったら running.json を消す');
+    // URGENT: done しつつ CoS を起こす分を置く
+    out(`急ぎあり\n${RUN_RESULT_MARK} {"unconfirmed":"","urgent":1,"needsCos":false,"summary":"障害の連絡 1 件"}`);
+    x = run();
+    const w = wakes();
+    assert(x.status === 0 && w.length === 1 && JSON.parse(readFileSync(join(state, 'periodic-runs', 'wake', w[0]), 'utf8')).urgent === 1 && x.stdout.includes('CoS を起こす'), `periodic run: URGENT で起こす分を置く ${JSON.stringify([w, x.stdout])}`);
+    rmSync(join(state, 'periodic-runs', 'wake'), { recursive: true });
+    // 失敗: 1回目は起こさず done も進めない・2回目で起こす
+    const before = pj().lastDone;
+    writeFileSync(join(tmp, 'code'), '1');
+    out('', { is_error: true, result: 'API Error' });
+    x = run();
+    it = pj();
+    assert(x.status === 0 && it.lastDone === before && it.lastRun.status === 'fail' && it.failStreak === 1 && wakes().length === 0, `periodic run: 失敗の1回目 ${JSON.stringify(it)}`);
+    x = run();
+    assert(pj().failStreak === 2 && wakes().length === 1, 'periodic run: 失敗が 2 回続いたら起こす');
+    // 走っているものがあれば2本目は止まる
+    writeFileSync(join(state, 'periodic-runs', 'chk', 'running.json'), JSON.stringify({ pid: process.pid, startedAt: now() }));
+    x = run();
+    assert(x.status !== 0 && x.stderr.includes('走っています'), `periodic run: 2本目は止まる ${x.stderr}`);
+    const st = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'periodic', 'status'], { cwd: repo, env: runEnv, encoding: 'utf8' });
+    assert(st.status === 0 && st.stdout.includes('裏の実行: 最後') && st.stdout.includes('失敗') && st.stdout.includes('いま実行中'), `periodic run: status に最後の裏の実行 ${st.stdout}`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
