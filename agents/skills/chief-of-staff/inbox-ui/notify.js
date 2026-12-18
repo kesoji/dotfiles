@@ -17,7 +17,7 @@ const webNotify = (() => {
   const supported = typeof window.Notification === 'function';
   const PREF = 'cos-inbox-notify'; // 'off' のときだけ切っている（許可したら入）
   const SEEN = 'cos-inbox-notified'; // { key: 出した時刻 } 。タブ・窓をまたいで二重に出さないため
-  const NOTIFY_KINDS = ['ask', 'review', 'todo', 'brief'];
+  const NOTIFY_KINDS = ['ask', 'review', 'todo', 'brief', 'evening'];
   const perm = () => (supported ? Notification.permission : 'unsupported');
   const enabled = () => perm() === 'granted' && load(PREF) !== 'off';
   let onChange = () => {};
@@ -114,8 +114,8 @@ const webNotify = (() => {
   }
   function openTarget(t) {
     if (!t) return;
-    if (t.brief) {
-      const el = document.getElementById('sec-morning');
+    if (t.brief || t.evening) {
+      const el = document.getElementById(t.evening ? 'sec-evening' : 'sec-morning');
       if (el && !el.hidden) el.scrollIntoView({ block: 'start' });
       return;
     }
@@ -136,8 +136,8 @@ const webNotify = (() => {
       if (x.status !== 'open' || !NOTIFY_KINDS.includes(x.kind) || known.has(x.id)) continue;
       known.add(x.id);
       if (!fresh(x.createdAt)) continue;
-      const label = { ask: '要返事', review: '確認依頼', todo: 'やること', brief: '今朝のまとめ' }[x.kind];
-      show(x.id, `${label}（${x.chief.name}）`, x.title, x.kind === 'brief' ? { brief: true } : { id: x.id });
+      const label = { ask: '要返事', review: '確認依頼', todo: 'やること', brief: '今朝のまとめ', evening: '今日のまとめ' }[x.kind];
+      show(x.id, `${label}（${x.chief.name}）`, x.title, x.kind === 'brief' ? { brief: true } : x.kind === 'evening' ? { evening: true } : { id: x.id });
     }
     for (const q of wqs) {
       if (q.answered || known.has(q.id)) continue;
@@ -168,7 +168,7 @@ const webNotify = (() => {
     const s = q.toString();
     history.replaceState(null, '', `${location.pathname}${s ? `?${s}` : ''}${location.hash}`);
     const x = state.items.find((i) => i.id === id);
-    openTarget(x?.kind === 'brief' ? { brief: true } : { id });
+    openTarget(x?.kind === 'brief' ? { brief: true } : x?.kind === 'evening' ? { evening: true } : { id });
   }
 
   sync();

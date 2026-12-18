@@ -512,6 +512,7 @@ function todoCard(item, inPop = false) {
 
 function answerSummary(item) {
   if (item.kind === 'brief' && item.brief) return briefDoneText(item); // 「済 5・あとで 2」（morning.js）
+  if (item.kind === 'evening' && item.evening) return eveningDoneText(item); // 「5件・目安 4h」（evening.js）
   if (item.status === 'read') return '既読';
   return answerText(item) || '返事済み'; // 「✓ 承認」「✓ やった: …」「選んだ: …（一言）」「取り下げ」（thread.js）
 }
@@ -526,7 +527,7 @@ function row(item, compact = false) {
       h('span', { class: 'state' }),
       h('span', { class: 'age' })),
     h('div', { class: 'inner' }, item.replyTo && !compact ? h('p', { class: 'meta' }, replyOf(item)) : null,
-      item.kind === 'brief' && item.brief ? briefBody(item) : bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), h('div', { class: 'answer-imgs' }), h('ul', { class: 'wq-answers q-sent' }), canReply(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
+      item.kind === 'brief' && item.brief ? briefBody(item) : item.kind === 'evening' && item.evening ? eveningBodyEl(item) : bodyBlock(item, false) || h('p', { class: 'body', text: '（本文なし）' }), linksBlock(item), h('p', { class: 'answer', hidden: true }), h('div', { class: 'answer-imgs' }), h('ul', { class: 'wq-answers q-sent' }), canReply(item) ? h('p', { class: 'reply-line' }, replyButton(item)) : null));
   el.addEventListener('toggle', () => {
     if (el.open) state.openRows.add(item.id); else state.openRows.delete(item.id);
     const cur = state.items.find((x) => x.id === item.id);
@@ -729,7 +730,7 @@ function threadTimeline(id) {
       h('div', { class: 'tl-body' }, bodyBlock(x, false) || h('p', { class: 'body plain', text: '（本文なし）' }), linksBlock(x), h('p', { class: 'reply-line' }, replyButton(x)))));
   }));
 }
-const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ' };
+const KIND_JA = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ', evening: '今日のまとめ' };
 const WAIT_KINDS = ['ask', 'review', 'todo']; // ユーザーの返事待ち
 
 // CoS のペイン（Claude Code の CLI）で打った文の指示の印（source: cli。図の指示の行の本文の前・吹き出し）
@@ -1228,7 +1229,7 @@ function render() {
     onclick: () => setFilter(name),
   }, name ? h('span', { class: 'swatch', 'data-chief': name }) : null, label, h('span', { class: 'n', text: String(n) }),
   keyHint(i) ? h('kbd', { class: 'key', 'aria-hidden': 'true', text: keyHint(i) }) : null);
-  const mine = open.filter((x) => x.kind !== 'message' && x.kind !== 'brief'); // 件数はユーザーの番のものだけ（今朝のまとめは一番上のカードで片付ける）
+  const mine = open.filter((x) => x.kind !== 'message' && x.kind !== 'brief' && x.kind !== 'evening'); // 件数はユーザーの番のものだけ（今朝のまとめは一番上のカードで片付ける）
   $('chips').replaceChildren(chip('', '全部', mine.length + wqN(''), 0), ...chiefs.map((n, i) => chip(n, n, mine.filter((x) => x.chief.name === n).length + wqN(n), i + 1)));
   $('chips').hidden = chiefs.length < (state.chiefs.length ? 1 : 2);
 
@@ -1262,7 +1263,7 @@ function render() {
   // 指示の木の中で待っているもの（「いま待っているものはありません」を出さないため。種類で絞っていればその種類だけ）
   const inMsgs = [...T.threads].filter((t) => seen(t.root)).reduce((n, t) => n + t.focus.filter((x) => kindOk(x.kind)).length, 0);
   // 全部片付けた今朝のまとめは「おはよう」のスレッドの中にあるが、一番上のカードから消えたらここに出す（開くと行と片付けの結果。戻すこともできる）
-  const doneBrief = (x) => x.kind === 'brief' && x.status === 'read' && !state.kept.has(x.id);
+  const doneBrief = (x) => (x.kind === 'brief' || x.kind === 'evening') && x.status === 'read' && !state.kept.has(x.id); // 読んだ今日のまとめも
   const done = state.kind ? [] : all.filter((x) => x.status !== 'open' && x.kind !== 'message' && !looseTells.includes(x) && seen(x) && (loose(x) ? !(x.kind === 'brief' && state.kept.has(x.id)) : doneBrief(x))).slice(0, 30);
   document.querySelector('main').classList.toggle('by-kind', Boolean(state.kind));
 
@@ -1346,6 +1347,7 @@ function render() {
   syncFoldAll();
   syncWorkerPop(); // 構成図の吹き出しが開いていれば、中身を今の項目に合わせる（wpop.js）
   paintMorning(); // 一番上の「おはよう」・今朝のまとめ（morning.js）
+  paintEvening(); // その下の「おつかれ」・今日のまとめ（evening.js）
 }
 
 history.replaceState(null, '', viewUrl()); // 前に選んだ絞り込みで開いたときも URL に出す（再読み込み・戻るの起点）

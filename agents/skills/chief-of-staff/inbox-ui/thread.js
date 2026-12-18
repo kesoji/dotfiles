@@ -96,6 +96,7 @@ function threadState(root, items, nowMs) {
   if (last.who === 'you') return { turn: 'cos', why: 'answer', item: last.item, at: last.at };
   if (last.item.kind === 'tell' && last.item.closes) return { turn: 'done', why: 'closes', item: last.item, at: last.at };
   if (last.item.kind === 'brief') return { turn: 'done', why: 'brief', item: last.item, at: last.at }; // 「おはよう」に今朝のまとめが返った（片付けは一番上のカードでする）
+  if (last.item.kind === 'evening') return { turn: 'done', why: 'evening', item: last.item, at: last.at }; // 「おつかれ」に今日のまとめが返った（読むのは一番上のカード）
   if (nowMs != null && nowMs - Date.parse(last.at) > QUIET_MS) return { turn: 'quiet', why: 'old-tell', item: last.item, at: last.at };
   return { turn: 'cos', why: 'tell', item: last.item, at: last.at };
 }

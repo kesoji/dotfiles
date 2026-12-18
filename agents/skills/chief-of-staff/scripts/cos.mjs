@@ -19,7 +19,7 @@
 //   cos close <ID> [--force] [--keep-branch]
 //   cos retro status | collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force] | done [--file F]
 //   cos metrics [--weeks N] [--since ISO] [--until ISO] [--no-github] [--no-save] [--json]   週ごとの仕事量の目安（成果・手間・つまずき・待ち・文脈・道具。metrics.mjs）
-//   cos periodic status | done <name> [--at ISO] | run <name> [--dry]   定期の見回り（cos.json の periodic）の前回と次回・実施の記録・裏の見回り（run）を1回
+//   cos periodic status | done <name> [--at ISO] | run <name> [--dry] [--force]   定期の見回り（cos.json の periodic）の前回と次回・実施の記録・裏の見回り（run）を1回
 //   cos reorient [--hook]   （フック用）起動時は振り返りの期限を、要約・/clear のあとは CoS の立て直しの手順を文脈に戻す
 //   cos reorient --hook --known-only   （ユーザー全体の設定のフック用）chief.json にあるセッションを `cos chief` 無しで再開したときだけ戻す
 //   cos alert "<件>" "<一言>" [--level urgent|info] [--window 分]
@@ -29,6 +29,8 @@
 //   cos todo --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--closes] [--force]
 //   cos brief --file F [--reply-to ID] [--title T] [--supersedes ID] [--no-supersede] | carry [--json]   今朝のまとめ（kind: brief）を出す・あとでにした行
+//   cos evening --file F [--reply-to ID] [--title T] [--supersedes ID] [--no-supersede]   今日のまとめ（kind: evening）を出す
+//   cos day [--date YYYY-MM-DD] [--json] [--no-logs]   その日の材料（受け箱・済にした TODO・作業セッション・人が打った時刻から出す稼働の目安）
 //   cos inbox [--all] [--mine] [--json] | show <id> | read <id> | ack <id> [--force] | pending-hook | serve [--port 7788] [--ui-dir DIR]
 //   cos inbox service install [--port 7788] | uninstall | status | plist     画面を launchd で常に動かす（macOS）
 //   cos answer <id> <choice> [テキスト]      受け箱の項目に CLI で返す（cos answer add / read / list / hook は回答の記録）
@@ -90,10 +92,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   INBOX_DEFAULT_PORT, InboxError, KIND_LABEL, SERVICE_LABEL, STALE_ASK_DAYS,
-  ackItem, answerItem, answerLabel, cliPromptSkip, createCliMessage, linkDerived, unlinkDerived, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
+  ackItem, answerItem, answerLabel, cliPromptSkip, createCliMessage, createMessage, linkDerived, unlinkDerived, handleApi, duplicateOpen, replyTarget, threadHint, isStaleItem, tellMisuse, answeredEvent, answeredFor, chiefsDir, clearServerInfo, createItem, getItem, inboxDir, inboxStamp, listItems, markDelivered,
   messageEvent, messagesFor, nodeOnPath, noteChief, notifyNew, openCounts, overLimit, githubRepoFromUrl, parseLink, parseOption, readItem, sameDir, selfTestInbox, selfTestReveal, serveInbox, threadsWaitingCos, serverInfo, sortInbox, unclosedAfterClose, unclosedNoticeLine, unclosedThread, unclosedThreads, UNCLOSED_NOTICE_RE,
   servicePlist, staleReviewTargets, unackedFor, withdrawItem, writeServerInfo, closeTodoLine, todoLineRef, selfTestTodoApi, WAITING_KINDS,
-  briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief,
+  briefCarry, briefInput, briefLines, BRIEF_SECTIONS, selfTestBrief, eveningInput, EVENING_SECTIONS, selfTestEvening,
   binOnPath, clearWebNotify, macNotifyCommand, postWebAlert, webNotifyActive,
 } from './inbox.mjs';
 import {
@@ -101,7 +103,7 @@ import {
 } from './todofile.mjs';
 import { runApprovalHook, selfTestApproval } from './approval.mjs';
 import { readRemotes, remotesFile, selfTestRemote } from './remote.mjs';
-import { collectMetrics, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
+import { activeSpans, collectMetrics, humanPrompts, metricsMarkdown, weekStart, main as metricsMain, selfTestMetrics } from './metrics.mjs';
 import {
   ListError, addItem, checkList, fieldsText, listFileFor, makeCountCache, makeItemsCache, openListItems, publicLists, linkLabel, listItems as listListItems, refProblem, parseItemLists, selfTestIssueLists, showItem, spawnGate,
 } from './issuelist.mjs';
@@ -869,10 +871,14 @@ export function checkNewCode(changed, cosPath = realpathSync(fileURLToPath(impor
 // ───── 定期の見回り（cos.json の periodic） ─────
 // 例 { "name": "slack-check", "everyMin": 30, "hours": "09:00-20:00", "days": "mon-fri" }。
 // hours・days は省略でき、省略したら常に対象。時刻はローカル時刻で判定する（hours の終わりは含まない）。
+// 決まった時刻に1日1回なら everyMin・hours の代わりに at: "19:30"（その日の at から 24:00 までに1回。寝ていて逃したら起きたときに出す）。
+// skipIfToday: "evening"（か "brief"）を書くと、この CoS のその日のまとめが受け箱にもうあれば走らせず、実施したことにする（ボタンで先に出した日）。
 const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const PERIODIC_SKIP_KINDS = ['evening', 'brief'];
 
 // cos.json の periodic を読む。形が違えば Error（repoCtx が die にする）。
-// 返すのは [{ name, everyMin, hours: { from, to }（0:00 からの分）| null, days: Set<0..6> | null, hoursText, daysText }]。
+// 返すのは [{ name, everyMin, hours: { from, to }（0:00 からの分）| null, days: Set<0..6> | null, hoursText, daysText, at（分）| null, skipIfToday, run }]。
+// at のあるものは everyMin を 1440、hours を at〜24:00 として持つ（判定は periodicDue・periodicNextAt が at で分ける）。
 export function parsePeriodic(list) {
   if (list == null) return [];
   if (!Array.isArray(list)) throw new Error(`periodic が配列ではありません: ${JSON.stringify(list)}`);
@@ -882,10 +888,18 @@ export function parsePeriodic(list) {
     if (!p || typeof p !== 'object') throw new Error(`${where} がオブジェクトではありません`);
     if (typeof p.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(p.name)) throw new Error(`${where}: name が不正です（英数字・. _ - の 1〜41 文字）`);
     if (out.some((x) => x.name === p.name)) throw new Error(`periodic の name「${p.name}」が重なっています`);
-    const everyMin = Number(p.everyMin);
-    if (!(everyMin > 0)) throw new Error(`${where}: everyMin が正の数ではありません`);
-    let hours = null;
-    if (p.hours != null && p.hours !== '') {
+    let at = null;
+    if (p.at != null && p.at !== '') {
+      const m = String(p.at).match(/^(\d{1,2}):(\d{2})$/);
+      at = m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
+      if (!m || Number(m[2]) > 59 || !(at >= 0 && at < 1440)) throw new Error(`${where}: at は "19:30" の形（00:00〜23:59）`);
+      if (p.everyMin != null || (p.hours != null && p.hours !== '')) throw new Error(`${where}: at（決まった時刻に1日1回）と everyMin・hours は一緒に書けません`);
+    }
+    const everyMin = at !== null ? 1440 : Number(p.everyMin);
+    if (!(everyMin > 0)) throw new Error(`${where}: everyMin が正の数ではありません（決まった時刻に1日1回なら at: "19:30"）`);
+    if (p.skipIfToday != null && !PERIODIC_SKIP_KINDS.includes(p.skipIfToday)) throw new Error(`${where}: skipIfToday は ${PERIODIC_SKIP_KINDS.join('・')} のどれか（その日のまとめが受け箱にあれば走らせない）`);
+    let hours = at !== null ? { from: at, to: 1440 } : null;
+    if (at === null && p.hours != null && p.hours !== '') {
       const m = String(p.hours).match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
       const from = m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
       const to = m ? Number(m[3]) * 60 + Number(m[4]) : NaN;
@@ -907,7 +921,7 @@ export function parsePeriodic(list) {
         }
       }
     }
-    out.push({ name: p.name, everyMin, hours, days, hoursText: hours ? String(p.hours) : null, daysText: days ? String(p.days) : null, run: parsePeriodicRun(p.run, where) });
+    out.push({ name: p.name, everyMin, hours, days, hoursText: at !== null ? null : hours ? String(p.hours) : null, daysText: days ? String(p.days) : null, at, atText: at !== null ? String(p.at).padStart(5, '0') : null, skipIfToday: p.skipIfToday ?? null, run: parsePeriodicRun(p.run, where) });
   }
   return out;
 }
@@ -964,12 +978,18 @@ function periodicTodayStart(p, ms) {
 // periodic の1件が、いま出す時か。st は periodic.json の1件（{ lastDone, lastEmitted }・無ければ {}）。
 // 前回の実施（done）からも、前回出した時刻からも everyMin を過ぎ、いまが時間帯の中なら due。
 // dueSince は出すべきになった時刻（前回の実施 + everyMin と今日の時間帯の始まりの遅い方。実施の記録が無ければ時間帯の始まり）。
+// at のあるもの: いまが今日の at〜24:00 の中で、前回の実施・出した時刻が今日の at より前なら due（dueSince は今日の at）。
 export function periodicDue(p, st = {}, nowMs) {
   const every = p.everyMin * 60_000;
   const done = st.lastDone ? Date.parse(st.lastDone) : null;
   const emitted = st.lastEmitted ? Date.parse(st.lastEmitted) : null;
   const base = Math.max(done ?? -Infinity, emitted ?? -Infinity);
   const inWindow = inPeriodicWindow(p, nowMs);
+  if (p.at != null) {
+    const todayAt = periodicTodayStart(p, nowMs);
+    const due = inWindow && base < todayAt;
+    return { due, inWindow, dueSince: due ? todayAt : null };
+  }
   const due = inWindow && (base === -Infinity || nowMs - base >= every);
   let dueSince = null;
   if (due) {
@@ -986,6 +1006,14 @@ export function periodicNextAt(p, st = {}, nowMs) {
   const done = st.lastDone ? Date.parse(st.lastDone) : null;
   const emitted = st.lastEmitted ? Date.parse(st.lastEmitted) : null;
   const base = Math.max(done ?? -Infinity, emitted ?? -Infinity);
+  if (p.at != null) {
+    // 今日の分を済ませていれば明日の 0:00 から探す（at〜24:00 の時間帯の始まり＝次の at）
+    if (base < periodicTodayStart(p, nowMs)) return periodicWindowFrom(p, nowMs);
+    const next = new Date(nowMs);
+    next.setHours(0, 0, 0, 0);
+    next.setDate(next.getDate() + 1);
+    return periodicWindowFrom(p, next.getTime());
+  }
   const t0 = base === -Infinity ? nowMs : Math.max(base + p.everyMin * 60_000, nowMs);
   return periodicWindowFrom(p, t0);
 }
@@ -1003,7 +1031,7 @@ export function periodicTimeoutSec(autoSec, periodic, nowMs, items = {}) {
 }
 
 export function periodicRule(p) {
-  return [`${p.everyMin} 分ごと`, p.hoursText, p.daysText, p.run ? '裏で実行' : null].filter(Boolean).join('・');
+  return [p.at != null ? `毎日 ${p.atText} に1回` : `${p.everyMin} 分ごと`, p.hoursText, p.daysText, p.skipIfToday ? `その日の${KIND_LABEL[p.skipIfToday] ?? p.skipIfToday}があれば走らない` : null, p.run ? '裏で実行' : null].filter(Boolean).join('・');
 }
 
 // ───── 裏の見回り（periodic の run） ─────
@@ -1039,7 +1067,8 @@ export function periodicRunPrompt(template, { sinceMs, untilMs, apply }) {
   const body = template
     .replaceAll('{{SINCE}}', fmtLocalStamp(sinceMs))
     .replaceAll('{{UNTIL}}', fmtLocalStamp(untilMs))
-    .replaceAll('{{DATES}}', periodicRunDates(sinceMs, untilMs));
+    .replaceAll('{{DATES}}', periodicRunDates(sinceMs, untilMs))
+    .replaceAll('{{DAY}}', fmtLocalStamp(untilMs).slice(0, 10));
   return `${body.trimEnd()}
 
 ---
@@ -1837,6 +1866,13 @@ function claimPeriodic(ctx, nowMs = Date.now()) {
       if (!d.due) continue;
       // 裏の見回りが走っているあいだは重ねて起こさない（出した印も付けない＝終わったあとの周で拾う）
       if (p.run && periodicRunning(ctx, p.name)) continue;
+      // その日のまとめがもうある（ボタンで先に出した日）: 出さずに実施したことにする
+      const skip = periodicSkipItem(ctx, p, nowMs);
+      if (skip) {
+        st.items[p.name] = { ...cur, lastDone: new Date(nowMs).toISOString() };
+        logEvent(ctx, { kind: 'periodic-done', name: p.name, at: new Date(nowMs).toISOString(), by: 'skip', item: skip.id });
+        continue;
+      }
       evs.push({ event: 'periodic', name: p.name, last: cur.lastDone ?? null, dueSince: new Date(d.dueSince).toISOString(), ...(p.run ? { run: true } : {}) });
       st.items[p.name] = { ...cur, lastEmitted: new Date(nowMs).toISOString() };
     }
@@ -1971,32 +2007,62 @@ function cmdPeriodic(argv) {
     return;
   }
   if (sub === 'run') {
-    const { pos, opt } = parseArgs(rest, ['dry']);
+    const { pos, opt } = parseArgs(rest, ['dry', 'force']);
     const name = pos[0];
-    if (!name) throw new UsageError('cos periodic run <name> [--dry]');
+    if (!name) throw new UsageError('cos periodic run <name> [--dry] [--force]');
     const p = ctx.cfg.periodic.find((x) => x.name === name);
     if (!p) die(`periodic に「${name}」がありません（${ctx.cfgFile}）`);
     if (!p.run) die(`periodic の「${name}」に run がありません（裏では走らせない。CoS が見回る）`);
-    runPeriodic(ctx, p, { dry: Boolean(opt.dry) });
+    runPeriodic(ctx, p, { dry: Boolean(opt.dry), force: Boolean(opt.force) });
     return;
   }
-  throw new UsageError('cos periodic status | done <name> [--at ISO] | run <name> [--dry]');
+  throw new UsageError('cos periodic status | done <name> [--at ISO] | run <name> [--dry] [--force]');
 }
 
 function runStatusText(s) {
   return { ok: '成功', partial: '一部未確認', fail: '失敗' }[s] ?? s;
 }
 
+// 裏の見回りの範囲の始まり。at のあるもの（1日1回）はその日の 0:00（夜のまとめはその日のぶん）。ほかは前回の実施（無ければ everyMin 前）。
+export function periodicRunSince(p, lastDoneMs, startedAtMs) {
+  if (p.at != null) {
+    const d = new Date(startedAtMs);
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  return lastDoneMs ?? startedAtMs - p.everyMin * 60_000;
+}
+
+// skipIfToday の periodic: この CoS のその日のまとめ（kind）が受け箱にもうあれば、その項目（無ければ null）。受け箱が読めなければ null（走らせる）。
+function periodicSkipItem(ctx, p, nowMs = Date.now()) {
+  if (!p.skipIfToday) return null;
+  try {
+    return todaysItemOf(listItems(inboxDir()).items, chiefOf(ctx).dir, p.skipIfToday, nowMs);
+  } catch {
+    return null;
+  }
+}
+
 // 裏の見回りを1回走らせる（見張りが切り離して起こす。手でも打てる）。
 // 環境変数 COS_PERIODIC_CLAUDE で claude の代わりのコマンドを使える（試験用）。
-function runPeriodic(ctx, p, { dry = false } = {}) {
+function runPeriodic(ctx, p, { dry = false, force = false } = {}) {
   const files = periodicRunFiles(ctx, p.name);
   const startedAtMs = Date.now();
+  const skip = dry || force ? null : periodicSkipItem(ctx, p, startedAtMs);
+  if (skip) {
+    const at = new Date(startedAtMs).toISOString();
+    updatePeriodic(ctx, (st) => {
+      st.items[p.name] = { ...(st.items[p.name] ?? {}), lastDone: at };
+    });
+    logEvent(ctx, { kind: 'periodic-done', name: p.name, at, by: 'skip', item: skip.id });
+    console.log(`${p.name}: この CoS の${KIND_LABEL[p.skipIfToday] ?? p.skipIfToday}（${skip.id}）が今日もうあるので走らせません（実施したことにしました）。出し直すなら --force`);
+    return;
+  }
   const promptFile = resolve(ctx.root, p.run.prompt.replace(/^~(?=\/|$)/, homedir()));
   if (!existsSync(promptFile)) die(`run.prompt のファイルがありません: ${promptFile}`);
   const st0 = readPeriodic(ctx).items[p.name] ?? {};
   const lastDoneMs = st0.lastDone ? Date.parse(st0.lastDone) : null;
-  const sinceMs = lastDoneMs ?? startedAtMs - p.everyMin * 60_000;
+  const sinceMs = periodicRunSince(p, lastDoneMs, startedAtMs);
   const prompt = periodicRunPrompt(readFileSync(promptFile, 'utf8'), { sinceMs, untilMs: startedAtMs, apply: p.run.apply });
   const bin = process.env.COS_PERIODIC_CLAUDE || 'claude';
   const args = periodicRunArgs(p.run);
@@ -2030,7 +2096,8 @@ function runPeriodic(ctx, p, { dry = false } = {}) {
     const text = out?.result ?? '';
     const run = { code: r.status ?? -1, timedOut, isError: out ? out.is_error === true : r.status === 0, text, error: r.error?.message || (out ? null : (r.stderr || '').trim().split('\n').slice(-2).join(' ／ ') || 'claude の返しが JSON でない') };
     const st1 = readPeriodic(ctx).items[p.name] ?? {};
-    const oc = periodicRunOutcome(run, { startedAtMs, lastDoneMs, failStreak: st1.failStreak ?? 0, wakeAfterFailures: p.run.wakeAfterFailures });
+    // at のもの（1日1回）は、失敗するとその日はもう走らないので、1回目の失敗で CoS を起こす
+    const oc = periodicRunOutcome(run, { startedAtMs, lastDoneMs, failStreak: st1.failStreak ?? 0, wakeAfterFailures: p.at != null ? 1 : p.run.wakeAfterFailures });
     const u = out?.usage ?? {};
     const tokens = out?.usage ? ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].reduce((a, k) => a + (Number(u[k]) || 0), 0) : null;
     const stamp = new Date(startedAtMs).toISOString().replace(/[:.]/g, '-');
@@ -3041,7 +3108,7 @@ async function cmdWatch(argv) {
       }
       for (const ev of deployEvents) say(deployLine(ev));
       for (const ev of pendingEvents) say(reportPendingLine(ev));
-      for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev) : messageLine(ev)) : answeredLine(ev));
+      for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev, ctx.cfg.periodic) : messageLine(ev, ctx.cfg.periodic)) : answeredLine(ev));
       for (const ev of autoClosedEvents) say(autoClosedLine(ev));
       for (const ev of unclosedEvents) say(unclosedLine(ev));
       for (const ev of runEvents) say(periodicRunEventLine(ev));
@@ -4847,7 +4914,7 @@ export function turnStartMs(recs) {
   return Number.isFinite(t) ? t : null;
 }
 
-const CONTINUE_KINDS = ['ask', 'review', 'todo', 'tell', 'brief'];
+const CONTINUE_KINDS = ['ask', 'review', 'todo', 'tell', 'brief', 'evening'];
 // 判定だけの純関数。ids は知らせの出た指示、items は受け箱の全項目、workers は台帳の作業セッション（配列）、
 // sinceMs はターンの始まり（null なら 0＝スレッドに CoS の項目が1つでもあれば通す）、blocked はこのフックで止め済みの指示（id → 時刻）。
 // 止めるなら { reason, ids }、通すなら null。
@@ -5382,6 +5449,181 @@ function cmdBrief(argv) {
   });
 }
 
+// 今日のまとめの題（「今日のまとめ 12/18(金)」）。曜日は Intl で出す（推測しない）。
+export function eveningTitle(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const wd = new Intl.DateTimeFormat('ja-JP', { weekday: 'short' }).format(d);
+  return `今日のまとめ ${d.getMonth() + 1}/${d.getDate()}(${wd})`;
+}
+
+// 今日のこの CoS 宛ての「おつかれ」の指示（intent: evening）のうち、まだ今日のまとめを返していない新しいもの（無ければ null）。
+export function pendingEvening(items, chiefDir, nowMs = Date.now()) {
+  const today = localDay(nowMs);
+  return items
+    .filter((m) => m.kind === 'message' && m.intent === 'evening' && m.status !== 'withdrawn' && sameDir(m.chief?.dir, chiefDir) && localDay(Date.parse(m.createdAt)) === today)
+    .filter((m) => !items.some((x) => x.kind === 'evening' && x.replyTo === m.id && x.status !== 'withdrawn'))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0] ?? null;
+}
+
+// この CoS の今日の「今日のまとめ」（取り下げを除く・新しいもの。無ければ null）。periodic の skipIfToday と画面の「おつかれ」が見る。
+export function todaysItemOf(items, chiefDir, kind, nowMs = Date.now()) {
+  const today = localDay(nowMs);
+  const dayOfItem = (x) => x[kind]?.day ?? localDay(Date.parse(x.createdAt));
+  return items.filter((x) => x.kind === kind && x.status !== 'withdrawn' && sameDir(x.chief?.dir, chiefDir) && dayOfItem(x) === today)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0] ?? null;
+}
+
+// cos evening --file F …
+function cmdEvening(argv) {
+  const usage = 'cos evening --file <JSON> [--reply-to ID] [--title T] [--supersedes ID] [--no-supersede]';
+  if (process.env.COS_WORKER_ID) die(`受け箱に出せるのは CoS だけです（ここは作業セッション ${process.env.COS_WORKER_ID}。CoS への連絡は報告書で）`);
+  const dir = inboxDir();
+  const { pos, opt } = parseArgs(argv, ['no-supersede']);
+  if (pos.length || !opt.file) throw new UsageError(usage);
+  let json;
+  try {
+    json = JSON.parse(readFileSync(opt.file, 'utf8'));
+  } catch (e) {
+    die(`--file が読めません（JSON）: ${e.message}`);
+  }
+  const ctx = repoCtx();
+  inboxGuard(() => {
+    const chief = chiefOf(ctx);
+    const nowMs = Date.now();
+    const before = listItems(dir).items;
+    const input = eveningInput(json, { files: todoFilesOf(ctx.root, homedir()), today: localDay(nowMs) });
+    let replyTo = opt['reply-to'] ?? null;
+    let auto = false;
+    if (!replyTo) {
+      replyTo = pendingEvening(before, chief.dir, nowMs)?.id ?? null;
+      auto = Boolean(replyTo);
+    }
+    const title = opt.title ?? eveningTitle(nowMs);
+    let supersedes = opt.supersedes ?? null;
+    if (!supersedes && !opt['no-supersede']) supersedes = duplicateOpen(before, { chiefDir: chief.dir, kind: 'evening', title, worker: null })?.id ?? null;
+    const item = createItem(dir, { kind: 'evening', chief, title, body: '', evening: input, replyTo, supersedes });
+    noteChiefSession(ctx, chiefSessionFromEnv(), 'evening');
+    registerChief(ctx, 'evening');
+    logEvent(ctx, { kind: 'inbox', item: item.id, itemKind: 'evening', replyTo: item.replyTo ?? undefined, supersedes: item.supersedes ?? undefined });
+    const via = notifyNew(item);
+    console.log(item.id);
+    const st = item.evening.stats;
+    const n = Object.fromEntries(item.evening.sections.map((x) => [x.key, x.lines.length]));
+    console.error(`受け箱に出しました（今日のまとめ）: ${item.title}・やったこと ${n.done}（突発 ${st.adhoc}${st.hours !== null ? `・工数の目安 ${st.hours}h` : ''}）・明日に持ち越す ${n.tomorrow}${item.evening.praise ? '' : '・一言（praise）なし'}${item.replyTo ? `・指示 ${item.replyTo} への返事${auto ? '（今日の「おつかれ」に自動でつないだ）' : ''}` : '・つなぐ「おつかれ」の指示はなし'}${item.supersedes ? `・${item.supersedes} を置き換え` : ''}${via.length ? `・知らせ ${via.join('＋')}` : ''}`);
+    console.error(`画面の「おつかれ」のカードが今日のまとめに入れ替わります。${inboxUrlHint(dir)}`);
+  });
+}
+
+// ───── cos day: その日の材料（夜のまとめ・工数の目安のため） ─────
+// 受け箱（この CoS の分）・TODO ファイル（その日に済にした行）・作業セッション（台帳）・Claude Code の会話ログ（人が打った時刻だけ。中身は読まない）。
+// 純関数: 受け箱の項目・TODO・台帳の作業セッション・発言の時刻から、その日の材料を作る。
+const DAY_GAP_MIN = 15; // 発言の間がこれ以内なら、続けて手を動かしていたとみなす（工数の目安）
+export function dayMaterial({ items = [], chiefDir, todos = [], workers = [], prompts = [], sinceMs, untilMs, day, gapMin = DAY_GAP_MIN }) {
+  const inRange = (iso) => {
+    const t = Date.parse(iso ?? '');
+    return Number.isFinite(t) && t >= sinceMs && t < untilMs;
+  };
+  const mine = items.filter((x) => sameDir(x.chief?.dir, chiefDir) && x.status !== 'withdrawn');
+  const posted = {};
+  for (const x of mine) if (x.kind !== 'message' && inRange(x.createdAt)) posted[x.kind] = (posted[x.kind] ?? 0) + 1;
+  const answered = mine.filter((x) => x.answer?.at && inRange(x.answer.at))
+    .map((x) => ({ id: x.id, kind: x.kind, title: x.title, choice: x.answer.choice ?? null, at: x.answer.at, ...(x.worker ? { worker: x.worker } : {}) }));
+  const messages = mine.filter((x) => x.kind === 'message' && inRange(x.createdAt))
+    .map((x) => ({ id: x.id, title: x.title, at: x.createdAt, ...(x.intent ? { intent: x.intent } : {}), ...(x.replyTo ? { replyTo: x.replyTo } : {}), ...(x.source ? { source: x.source } : {}) }));
+  const briefLines = [];
+  for (const b of mine.filter((x) => x.kind === 'brief' && x.brief)) {
+    for (const s of b.brief.sections) for (const l of s.lines) {
+      if (l.result?.at && inRange(l.result.at)) briefLines.push({ item: b.id, line: l.id, section: s.key, text: l.text, choice: l.result.choice, at: l.result.at, ...(l.todo ? { todo: l.todo.id } : {}) });
+    }
+  }
+  const todoDone = todos.filter((t) => t.done && t.doneOn === day).map((t) => ({ file: t.file, id: t.id, title: t.title, ...(t.note ? { note: t.note } : {}), ...(t.doneNote ? { doneNote: t.doneNote } : {}) }));
+  const ws = workers.filter((w) => inRange(w.createdAt) || inRange(w.closedAt) || (Date.parse(w.createdAt ?? '') < untilMs && (!w.closedAt || Date.parse(w.closedAt) >= sinceMs)))
+    .map((w) => {
+      const a = Date.parse(w.createdAt ?? '');
+      const z = w.closedAt ? Date.parse(w.closedAt) : null;
+      return { id: w.id, title: w.title ?? w.id, state: w.state, createdAt: w.createdAt ?? null, closedAt: w.closedAt ?? null, ...(Number.isFinite(a) && z ? { minutes: Math.round((z - a) / 60000) } : {}) };
+    });
+  // 人が打った時刻（CoS の画面・作業セッションに直接打った文・受け箱の操作）。作業用 worktree のセッションは cos send がほとんどなので別に数える
+  const human = prompts.filter((x) => !x.worker && x.t >= sinceMs && x.t < untilMs);
+  const inboxTimes = [...answered.map((x) => Date.parse(x.at)), ...messages.filter((m) => m.source !== 'cli').map((m) => Date.parse(m.at)), ...briefLines.map((l) => Date.parse(l.at))];
+  const all = activeSpans([...human.map((x) => x.t), ...inboxTimes], gapMin * 60000);
+  const byProject = new Map();
+  for (const x of human) {
+    const cur = byProject.get(x.project) ?? { project: x.project, times: [] };
+    cur.times.push(x.t);
+    byProject.set(x.project, cur);
+  }
+  const iso = (t) => new Date(t).toISOString();
+  const hrs = (ms) => Math.round((ms / 3600000) * 100) / 100;
+  return {
+    day,
+    since: iso(sinceMs),
+    until: iso(untilMs),
+    todo: { done: todoDone },
+    inbox: { posted, answered, messages, briefLines },
+    workers: ws,
+    activity: {
+      gapMin,
+      prompts: human.length,
+      inboxActs: inboxTimes.length,
+      first: all.spans.length ? iso(all.spans[0].from) : null,
+      last: all.spans.length ? iso(all.spans[all.spans.length - 1].to) : null,
+      activeHours: hrs(all.activeMs),
+      spans: all.spans.map((x) => ({ from: iso(x.from), to: iso(x.to), count: x.count })),
+      byProject: [...byProject.values()].map((p) => ({ project: p.project, prompts: p.times.length, first: iso(p.times[0]), last: iso(p.times[p.times.length - 1]), activeHours: hrs(activeSpans(p.times, gapMin * 60000).activeMs) }))
+        .sort((a, b) => b.prompts - a.prompts),
+      workerPrompts: prompts.filter((x) => x.worker && x.t >= sinceMs && x.t < untilMs).length,
+    },
+    // 前の日の今日のまとめ（比べる相手。新しい順に7つまで）
+    previous: mine.filter((x) => x.kind === 'evening' && x.evening && x.evening.day < day)
+      .sort((a, b) => String(b.evening.day).localeCompare(String(a.evening.day))).slice(0, 7)
+      .map((x) => ({ day: x.evening.day, count: x.evening.stats.count, adhoc: x.evening.stats.adhoc, hours: x.evening.stats.hours, ...(x.evening.stats.activeHours != null ? { activeHours: x.evening.stats.activeHours } : {}) })),
+  };
+}
+
+// cos day [--date YYYY-MM-DD] [--json] [--no-logs]
+function cmdDay(argv) {
+  const { pos, opt } = parseArgs(argv, ['json', 'no-logs']);
+  if (pos.length) throw new UsageError('cos day [--date YYYY-MM-DD] [--json] [--no-logs]');
+  const ctx = repoCtx();
+  const nowMs = Date.now();
+  const day = opt.date ?? localDay(nowMs);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) die(`--date は YYYY-MM-DD: ${day}`);
+  const d0 = new Date(`${day}T00:00:00`);
+  const sinceMs = d0.getTime();
+  const untilMs = Math.min(nowMs, new Date(d0.getFullYear(), d0.getMonth(), d0.getDate() + 1).getTime());
+  if (!(sinceMs < untilMs)) die(`${day} はまだ来ていません`);
+  const chief = chiefOf(ctx);
+  const todos = [];
+  for (const f of todoFilesOf(ctx.root, homedir())) {
+    try {
+      for (const t of readTodoFile(f, day)) todos.push({ ...t, file: f });
+    } catch {
+      // 読めない TODO ファイルは飛ばす
+    }
+  }
+  const m = dayMaterial({
+    items: listItems(inboxDir()).items, chiefDir: chief.dir, todos, workers: Object.values(readLedger(ctx).workers ?? {}),
+    prompts: opt['no-logs'] ? [] : humanPrompts({ sinceMs, untilMs }), sinceMs, untilMs, day,
+  });
+  m.chief = { name: chief.name, dir: chief.dir };
+  if (opt.json) {
+    console.log(JSON.stringify(m, null, 2));
+    return;
+  }
+  const hm = (iso) => (iso ? fmtLocalStamp(Date.parse(iso)).slice(11, 16) : '-');
+  const a = m.activity;
+  console.log(`${day} の材料（${chief.name}）`);
+  console.log(`手を動かしていた目安: ${a.activeHours}h（発言 ${a.prompts}・受け箱の操作 ${a.inboxActs}・${hm(a.first)}〜${hm(a.last)}・間 ${a.gapMin} 分以内を続けて数える）`);
+  for (const sp of a.spans.filter((x) => x.count > 1)) console.log(`  ${hm(sp.from)}〜${hm(sp.to)}  ${sp.count} 回`);
+  for (const p of a.byProject.slice(0, 8)) console.log(`  ${p.project}: 発言 ${p.prompts}・${hm(p.first)}〜${hm(p.last)}・${p.activeHours}h`);
+  console.log(`TODO を済にした: ${m.todo.done.length}${m.todo.done.length ? `（${m.todo.done.map((t) => t.title).join('、')}）` : ''}`);
+  console.log(`受け箱: 答えた ${m.inbox.answered.length}・指示 ${m.inbox.messages.length}・朝のまとめの行を片付けた ${m.inbox.briefLines.length}・CoS が出した ${Object.entries(m.inbox.posted).map(([k, n]) => `${KIND_LABEL[k] ?? k} ${n}`).join('・') || '0'}`);
+  console.log(`作業セッション: ${m.workers.length}${m.workers.length ? `（${m.workers.map((w) => `${w.id}${w.minutes != null ? ` ${w.minutes} 分` : ''}`).join('、')}）` : ''}`);
+  if (m.previous.length) console.log(`前の今日のまとめ: ${m.previous.map((x) => `${x.day} ${x.count} 件${x.hours != null ? `・${x.hours}h` : ''}`).join(' ／ ')}`);
+  console.log('全部は --json');
+}
+
 function answerText(x) {
   if (!x.answer) return '';
   const label = answerLabel(x);
@@ -5429,28 +5671,38 @@ export function morningHint(ev) {
   return `\n朝のまとめの依頼（受け箱の「おはよう」ボタン）: CoS の CLAUDE.md の「朝の「おはよう」」の手順で見回り、cos brief --reply-to ${ev.id} --file <JSON> で返す（3つの段 todo・read・reply。形は inbox-schema.md の「今朝のまとめ」。前回の「あとで」は cos brief carry --json）${monday ? '。今日は月曜なので、範囲は金曜の夜から（週末のぶん）' : ''}`;
 }
 
+// 今日のまとめの依頼（intent: evening＝画面の「おつかれ」ボタン）の案内。cos.json の periodic に run のある evening があれば、それを裏で走らせる。
+export function eveningHint(ev, periodic = []) {
+  if (ev.intent !== 'evening') return '';
+  const p = periodic.find((x) => x.run && x.skipIfToday === 'evening') ?? periodic.find((x) => x.run && x.name === 'evening');
+  const how = p
+    ? `cos inbox ack ${ev.id} のあと、cos periodic run ${p.name} を裏で走らせる（Bash の run_in_background。CoS の文脈を使わずに、決まった指示で材料を集めて cos evening で返す。今日の「おつかれ」には自動でつながる）。終わったら cos periodic status ${p.name} で成否を見て、失敗なら結果のファイルを読んで直す`
+    : `CoS の CLAUDE.md の「夜のまとめ」の手順で材料を集め（cos day --json）、cos evening --reply-to ${ev.id} --file <JSON> で返す（段 done・tomorrow と stats・praise。形は inbox-schema.md の「今日のまとめ」）。裏で走らせるなら cos.json の periodic に at と run のある evening を書く`;
+  return `\n今日のまとめの依頼（受け箱の「おつかれ」ボタン）: ${how}`;
+}
+
 // 今朝のまとめの行への FB（画面のまとめの行の吹き出し）の案内
 export function briefLineHint(ev) {
   const b = ev.briefLine;
   if (!b) return '';
-  const sec = BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section;
-  const where = `今朝のまとめ ${b.item} の行 ${b.line}（${sec}「${b.text}」${b.link || b.slack ? `・${b.link || b.slack}` : ''}）`;
+  const sec = (b.of === 'evening' ? EVENING_SECTIONS : BRIEF_SECTIONS).find((x) => x.key === b.section)?.title ?? b.section;
+  const where = `${b.of === 'evening' ? '今日' : '今朝'}のまとめ ${b.item} の行 ${b.line}（${sec}「${b.text}」${b.link || b.slack ? `・${b.link || b.slack}` : ''}）`;
   if (ev.intent === 'act') return `\n${where}への対応の依頼（FB ではない。ユーザーが「この件に対応したい」と押した）: ack して、TODO に足す（cos todo-file add）・作業セッションを立てる（cos spawn）・やることにする（cos todo）のどれかで受け、cos tell --reply-to ${ev.id} で何で受けたかを返す`;
   return `\n${where}への FB。朝のまとめの選び方（何を拾う・拾わない・段・書き方）への FB なら、CoS の CLAUDE.md の「朝の「おはよう」」の節に反映する`;
 }
 
 // 出し続ける型（mod が CoS を起こす文）の指示: 本文と画像のパスまで入れる（cos inbox show を打たなくてよい）。ack は今までどおり CoS が打つ。
-function messageStreamLines(ev) {
+function messageStreamLines(ev, periodic = []) {
   const imgs = ev.images?.length ? `\n画像 ${ev.images.length} 枚（Read ツールで読む）:\n${ev.images.map((p) => `  ${p}`).join('\n')}` : '';
   const tl = ev.todoLine ? `\nTODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
   const body = String(ev.text ?? '').split('\n').map((l) => `> ${l}`).join('\n');
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)}。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${briefLineHint(ev)}\n${body}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)}。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${eveningHint(ev, periodic)}${briefLineHint(ev)}\n${body}`;
 }
 
-function messageLine(ev) {
+function messageLine(ev, periodic = []) {
   const imgs = ev.images?.length ? `。画像 ${ev.images.length} 枚が付いている（Read ツールで読む: ${ev.images.join(' ')}）` : '';
   const tl = ev.todoLine ? `。TODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)} → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${briefLineHint(ev)}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)} → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${eveningHint(ev, periodic)}${briefLineHint(ev)}`;
 }
 
 // git の外でも動く（一覧・返事・画面）。自分の CoS が分かれば印を付ける。
@@ -6884,6 +7136,100 @@ function selfTestPeriodic(assert) {
   selfTestPeriodicRun(assert, at, iso);
 }
 
+// 決まった時刻に1回（at）・その日のまとめがあれば走らない（skipIfToday）・今日のまとめ（cos evening）・その日の材料（cos day）
+function selfTestEveningCos(assert) {
+  const at = (d, h, m = 0) => new Date(2026, 11, d, h, m).getTime(); // 12/18 は金曜
+  const iso = (ms) => new Date(ms).toISOString();
+  const [p] = parsePeriodic([{ name: 'evening', at: '19:30', days: 'mon-fri', skipIfToday: 'evening', run: { prompt: 'evening.md' } }]);
+  assert(p.at === 19 * 60 + 30 && p.everyMin === 1440 && p.skipIfToday === 'evening' && periodicRule(p).includes('毎日 19:30 に1回') && periodicRule(p).includes('今日のまとめがあれば走らない'), `at: 形 ${periodicRule(p)}`);
+  for (const [bad, why] of [[{ name: 'x', at: '25:00' }, '時刻'], [{ name: 'x', at: '19:30', everyMin: 30 }, 'everyMin と一緒'], [{ name: 'x', at: '19:30', hours: '09:00-10:00' }, 'hours と一緒'], [{ name: 'x', everyMin: 5, skipIfToday: 'tell' }, 'skipIfToday']]) {
+    let e = null;
+    try { parsePeriodic([bad]); } catch (x) { e = x; }
+    assert(e instanceof Error, `at: 形の違いは止める（${why}）`);
+  }
+  assert(!periodicDue(p, {}, at(18, 19, 29)).due && periodicDue(p, {}, at(18, 19, 30)).due && periodicDue(p, {}, at(18, 23, 50)).dueSince === at(18, 19, 30), 'at: その日の at から出す（寝ていて逃したら起きたときに）');
+  assert(!periodicDue(p, { lastDone: iso(at(18, 19, 31)) }, at(18, 22)).due && !periodicDue(p, { lastEmitted: iso(at(18, 19, 30)) }, at(18, 21)).due, 'at: 1日1回（done か出した後はその日はもう出さない）');
+  assert(periodicDue(p, { lastDone: iso(at(18, 18)) }, at(18, 19, 30)).due, 'at: at より前に済ませても（ボタンで先に出した）、at で一度は見る（skipIfToday が止める）');
+  assert(!periodicDue(p, { lastDone: iso(at(18, 19, 31)) }, at(19, 19, 40)).due && periodicDue(p, { lastDone: iso(at(18, 19, 31)) }, at(21, 19, 30)).due, 'at: 週末は出さず、月曜の at に出す');
+  assert(periodicNextAt(p, { lastDone: iso(at(17, 19, 31)) }, at(18, 10)) === at(18, 19, 30) && periodicNextAt(p, { lastDone: iso(at(18, 19, 31)) }, at(18, 20)) === at(21, 19, 30), 'at: 次回（今日の分を済ませたら次の平日の at）');
+  assert(periodicTimeoutSec(10800, [p], at(18, 20), { evening: { lastDone: iso(at(18, 19, 31)) } }) > 10800, 'at: 見張りの時間切れを次の at の後まで延ばす');
+  assert(periodicRunSince(p, at(17, 19, 31), at(18, 19, 30)) === at(18, 0) && periodicRunSince(parsePeriodic([{ name: 'e', everyMin: 30 }])[0], null, at(18, 10)) === at(18, 9, 30), 'at: 裏の実行の範囲はその日の 0:00 から');
+  assert(periodicRunPrompt('{{DAY}} {{SINCE}}', { sinceMs: at(18, 0), untilMs: at(18, 19, 30), apply: true }).startsWith('2026-12-18 2026-12-18 00:00'), 'at: 指示に {{DAY}}');
+  // 案内: おつかれ（intent: evening）。run のある evening があれば cos periodic run を勧める
+  const ev = { id: 'm1', intent: 'evening', at: iso(at(18, 17)) };
+  assert(eveningHint(ev, [p]).includes('cos periodic run evening') && eveningHint(ev, []).includes('cos evening --reply-to m1') && eveningHint({ id: 'x' }, [p]) === '' && messageLine({ ...ev, title: 'おつかれ' }, [p]).includes('今日のまとめの依頼'), 'evening: おつかれの案内');
+  // pendingEvening・todaysItemOf
+  const d = '/r/hub';
+  const items = [
+    { id: 'a', kind: 'message', intent: 'evening', createdAt: iso(at(18, 17)), status: 'open', chief: { dir: d } },
+    { id: 'b', kind: 'message', intent: 'evening', createdAt: iso(at(18, 18)), status: 'open', chief: { dir: d } },
+    { id: 'e', kind: 'evening', replyTo: 'b', createdAt: iso(at(18, 18, 30)), status: 'open', chief: { dir: d }, evening: { day: '2026-12-18', stats: { count: 2, adhoc: 1, hours: 1 } } },
+  ];
+  assert(pendingEvening(items, d, at(18, 19))?.id === 'a' && pendingEvening(items, '/r/other', at(18, 19)) === null && pendingEvening(items, d, at(19, 9)) === null, 'evening: まだ返していない今日のおつかれ');
+  assert(todaysItemOf(items, d, 'evening', at(18, 20))?.id === 'e' && todaysItemOf(items, d, 'evening', at(21, 20)) === null && todaysItemOf(items, d, 'brief', at(18, 20)) === null, 'evening: 今日のまとめ');
+  // dayMaterial（純関数）
+  const prompts = [10, 12, 14, 40, 41].map((m) => ({ t: at(18, 10, m), project: 'p1', worker: false })).concat([{ t: at(18, 11), project: 'w', worker: true }, { t: at(17, 23), project: 'p1', worker: false }]);
+  const mat = dayMaterial({
+    items: [...items, { id: 'q', kind: 'ask', createdAt: iso(at(18, 9)), status: 'answered', answer: { choice: 'a', at: iso(at(18, 10, 20)) }, chief: { dir: d }, title: 'どちら？' },
+      { id: 'old', kind: 'evening', createdAt: iso(at(17, 19)), status: 'read', chief: { dir: d }, evening: { day: '2026-12-17', stats: { count: 4, adhoc: 2, hours: 3 } } }],
+    chiefDir: d, day: '2026-12-18', sinceMs: at(18, 0), untilMs: at(18, 23),
+    todos: [{ file: '/t', id: 't1', title: '請求書', done: true, doneOn: '2026-12-18' }, { file: '/t', id: 't2', title: '昨日の', done: true, doneOn: '2026-12-17' }],
+    workers: [{ id: 'w1', title: '直す', state: 'closed', createdAt: iso(at(18, 9)), closedAt: iso(at(18, 10, 30)) }, { id: 'w0', title: '古い', state: 'closed', createdAt: iso(at(10, 9)), closedAt: iso(at(11, 9)) }],
+    prompts,
+  });
+  assert(mat.todo.done.length === 1 && mat.todo.done[0].id === 't1' && mat.workers.length === 1 && mat.workers[0].minutes === 90 && mat.inbox.answered.length === 1 && mat.inbox.messages.length === 2 && mat.inbox.posted.evening === 1, `day: 材料 ${JSON.stringify(mat)}`);
+  assert(mat.activity.prompts === 5 && mat.activity.workerPrompts === 1 && mat.activity.inboxActs === 3 && mat.activity.activeHours === 0.18 && mat.activity.spans.length === 4 && mat.activity.spans[0].count === 4 && mat.previous.length === 1 && mat.previous[0].hours === 3, `day: 稼働の目安（間 15 分以内を続ける） ${JSON.stringify(mat.activity)}`);
+  assert(activeSpans([0, 60000, 3600000], 600000).activeMs === 60000, 'day: activeSpans');
+
+  // 通し: claimPeriodic が skipIfToday で走らせない・cos evening がおつかれにつなぐ・cos periodic run が skip・cos day
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'cos-evening-selftest-')));
+  const saved = process.env.COS_INBOX_DIR;
+  try {
+    const inbox = join(tmp, 'inbox');
+    mkdirSync(inbox, { recursive: true });
+    const repo = join(tmp, 'repo');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    spawnSync('git', ['init', '-q'], { cwd: repo });
+    writeFileSync(join(repo, 'evening.md'), '{{DAY}} のまとめ\n');
+    const TD = localDay(Date.now());
+    writeFileSync(join(repo, 'TODO.md'), `- [x] **いつでも: 請求書を出す**（済 ${TD}）\n`);
+    writeFileSync(join(repo, '.claude', 'cos.json'), JSON.stringify({ chiefName: 'hub', todoFiles: ['TODO.md'], periodic: [{ name: 'evening', at: '00:00', skipIfToday: 'evening', run: { prompt: 'evening.md', timeoutSec: 20 } }] }));
+    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_INBOX_NOTIFY: '0', COS_CHIEFS_DIR: join(tmp, 'chiefs'), COS_PERIODIC_CLAUDE: '/bin/false' };
+    delete env.COS_WORKER_ID;
+    delete env.COS_ROOT;
+    const cos = (...a) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...a], { cwd: repo, env, encoding: 'utf8', timeout: 30_000 });
+    const m = createMessage(inbox, { chief: { name: 'hub', dir: repo }, text: 'おつかれ', intent: 'evening' });
+    const jf = join(tmp, 'e.json');
+    writeFileSync(jf, JSON.stringify({ done: [{ text: '障害の一次対応', kind: '突発', hours: 1 }, { text: '請求書を出す', kind: '予定', todo: parseTodos(readFileSync(join(repo, 'TODO.md'), 'utf8'), TD).todos[0].id }], praise: 'よく止めた' }));
+    let x = cos('evening', '--file', jf);
+    const eid = x.stdout.trim();
+    const e = getItem(inbox, eid);
+    assert(x.status === 0 && e.kind === 'evening' && e.replyTo === m.id && x.stderr.includes('自動でつないだ') && getItem(inbox, m.id).status === 'read' && e.evening.sections[0].lines[1].todo.title === '請求書を出す' && /^今日のまとめ \d+\/\d+\(.\)$/.test(e.title), `cos evening: おつかれにつなぐ ${JSON.stringify([x.status, x.stderr, e])}`);
+    x = cos('evening', '--file', jf);
+    assert(x.status === 0 && getItem(inbox, e.id).status === 'withdrawn', 'cos evening: 同じ日に出し直すと置き換える');
+    x = cos('periodic', 'run', 'evening');
+    const pj = JSON.parse(readFileSync(join(tmp, 'state', 'periodic.json'), 'utf8')).items.evening;
+    assert(x.status === 0 && x.stdout.includes('走らせません') && pj.lastDone && !pj.lastRun, `cos periodic run: 今日のまとめがあれば走らせない ${x.stdout}${x.stderr}`);
+    x = cos('periodic', 'run', 'evening', '--force');
+    assert(x.status === 0 && x.stdout.includes('失敗'), `cos periodic run --force: 走らせる ${x.stdout}${x.stderr}`);
+    // 見張り: skipIfToday で出さずに済ませる
+    process.env.COS_INBOX_DIR = inbox;
+    const ctx = { dir: join(tmp, 'st2'), periodicFile: join(tmp, 'st2', 'periodic.json'), periodicRunsDir: join(tmp, 'st2', 'runs'), eventsFile: join(tmp, 'st2', 'events.jsonl'), root: repo, main: repo, sub: '', cfg: { chiefName: 'hub', periodic: [parsePeriodic([{ name: 'evening', at: '00:00', skipIfToday: 'evening', run: { prompt: 'evening.md' } }])[0]] } };
+    assert(claimPeriodic(ctx).length === 0 && readPeriodic(ctx).items.evening.lastDone, 'claimPeriodic: 今日のまとめがあれば出さずに実施にする');
+    const ctx2 = { ...ctx, dir: join(tmp, 'st3'), periodicFile: join(tmp, 'st3', 'periodic.json'), eventsFile: join(tmp, 'st3', 'events.jsonl'), cfg: { ...ctx.cfg, periodic: [parsePeriodic([{ name: 'm', at: '00:00', skipIfToday: 'brief', run: { prompt: 'x.md' } }])[0]] } };
+    const c2 = claimPeriodic(ctx2);
+    assert(c2.length === 1 && c2[0].run === true, `claimPeriodic: まとめが無ければ出す ${JSON.stringify(c2)}`);
+    x = cos('day', '--json', '--no-logs');
+    const dj = JSON.parse(x.stdout);
+    assert(x.status === 0 && dj.todo.done.length === 1 && dj.inbox.messages.length === 1 && dj.inbox.posted.evening === 1 && dj.chief.name === 'hub', `cos day --json ${x.stdout}${x.stderr}`);
+    assert(cos('day', '--no-logs').stdout.includes('手を動かしていた目安'), 'cos day: 人向けの出力');
+  } finally {
+    if (saved === undefined) delete process.env.COS_INBOX_DIR;
+    else process.env.COS_INBOX_DIR = saved;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // 裏の見回り（periodic の run）: 設定・指示の埋め込み・結果の判定・見張りの取り合い・cos periodic run（偽の claude で通し）。
 function selfTestPeriodicRun(assert, at, iso) {
   const [r] = parsePeriodic([{ name: 'r', everyMin: 30, run: { prompt: 'patrol.md', model: 'sonnet', apply: true, allowedTools: ['Read'], disallowedTools: ['X'] } }]);
@@ -7158,6 +7504,8 @@ async function selfTest() {
   selfTestTodoFile(assert);
   selfTestTodoApi(assert);
   selfTestBrief(assert);
+  selfTestEvening(assert);
+  selfTestEveningCos(assert);
   await selfTestApproval(assert, { mkdtempSync, tmpdir });
   await selfTestIssueLists(assert);
   await selfTestRemote(assert, { mkdtempSync, rmSync, writeFileSync, tmpdir });
@@ -7917,6 +8265,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
                                             週ごとの仕事量の目安（成果・ユーザーの手間・並列度・トークン）。cos retro collect も下書きに入れる
   cos periodic status                       定期の見回り（cos.json の periodic）の前回と次回
   cos periodic done <name> [--at ISO]       定期の見回りを実施した時刻を記録する（見張りの periodic に対応したら打つ）
+  cos periodic run <name> [--dry] [--force]  run のある periodic を1回裏で走らせる。skipIfToday のまとめが今日もうあれば走らせない（--force で走らせる）
   cos reorient [--hook]                     （フック用）起動時・要約や /clear のあとに文脈を戻す
   cos reorient --hook --known-only          （ユーザー全体の設定のフック用）記録済みの CoS を cos chief 無しで再開したときだけ戻す
   cos chief [claude への引数]                CoS のセッションをいまのペインで起動する（60% で自動要約）
@@ -7940,6 +8289,11 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
                                             行の todo に TODO の行の id を書くと、画面の「済」「要らない」でその行も済になる
                                             --reply-to を書かなければ、今日のこの CoS 宛ての「おはよう」の指示（intent: morning）でまだまとめを返していないものに返す
   cos brief carry [--json]                  この CoS のまとめで「あとで」にして、まだ次のまとめに持ち越していない行。--json の配列を、次のまとめの JSON の "carry" にそのまま入れる
+  cos evening --file F [--reply-to ID] [--title T] [--supersedes ID] [--no-supersede]
+                                            今日のまとめ（kind: evening）を出す。JSON は { done: [...], tomorrow: [...], stats?, praise?, summary? }（inbox-schema.md）。
+                                            --reply-to が無ければ、今日のこの CoS 宛ての「おつかれ」でまだ返していないものにつなぐ。同じ日に出し直すと置き換える
+  cos day [--date YYYY-MM-DD] [--json] [--no-logs]   その日の材料: 受け箱（答えた・指示・朝のまとめの片付け）・済にした TODO・作業セッション・
+                                            人が打った時刻（Claude Code の会話ログ。中身は読まない）から出す稼働の目安・前の今日のまとめ
   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--force]
                                             受け箱に「読むだけ」を出す（開いたら既読・見張りは起こさない）
                                             題や本文にユーザーへの作業・返事の求めがあれば、出さずに終了コード 1（todo / ask / review で出し直す。本当に読むだけなら --force）
@@ -7986,7 +8340,7 @@ if (isMain) {
     spawn: cmdSpawn, send: cmdSend, watch: cmdWatch, 'deploy-watch': cmdDeployWatch, status: cmdStatus, ls: cmdStatus,
     report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, 'is-chief': cmdIsChief, answer: cmdAnswer,
     'self-test': selfTest, alert: cmdAlert, 'approval-hook': cmdApprovalHook,
-    ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a), brief: cmdBrief,
+    ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a), brief: cmdBrief, evening: cmdEvening, day: cmdDay,
     inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic, metrics: (a) => metricsMain(a, { pushback: looksLikePushback, extraRepos: metricsReposHere() }),
     issue: (a) => cmdIssue('issue', a), task: (a) => cmdIssue('task', a),
   };

@@ -1072,6 +1072,36 @@ main > .morning { flex: 1 1 100%; min-width: 0; margin-top: 14px; }
 .morning .mc-done > summary .state { color: var(--sub); font-size: 12.5px; }
 .morning .mc-done[data-fade="away"] > summary .state::after { content: "まもなく消えます"; } /* 薄くなってから消える（fade.js。消えたら「済んだもの」へ） */
 .brief-row { margin-top: 6px; } /* 「済んだもの」の中の今朝のまとめ（app.js の row） */
+/* 夜の「おつかれ」と今日のまとめ（evening.js・#sec-evening）。.morning の見た目を借り、色だけ夜にする */
+.evening { --morning: #5b5bd6; --morning-bg: #f1f1ff; }
+@media (prefers-color-scheme: dark) { .evening { --morning: #9b9bff; --morning-bg: #1d1d33; } }
+.evening .mc-go { color: #fff; }
+@media (prefers-color-scheme: dark) { .evening .mc-go { color: #111133; } }
+.evening .mc-moon { background: radial-gradient(circle at 62% 40%, var(--morning-bg) 0 34%, transparent 36%), radial-gradient(circle at 50% 50%, var(--morning) 0 45%, transparent 47%); }
+.evening .mc-read { margin-left: auto; }
+.evening .ec-praise { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: var(--morning-bg); border-left: 4px solid var(--morning); font-weight: 550; display: flex; gap: 8px; align-items: baseline; }
+.evening .ec-star { color: var(--morning); }
+.evening .es { margin: 0 0 12px; }
+.evening .es-tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+.evening .es-tile { display: grid; gap: 0; min-width: 96px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; font-variant-numeric: tabular-nums; }
+.evening .es-label { font-size: 12px; color: var(--sub); }
+.evening .es-value { font-size: 20px; line-height: 1.3; }
+.evening .es-tile small { color: var(--sub); font-size: 12px; }
+.evening .es-cats { margin-top: 10px; }
+.evening .es-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; gap: 2px; max-width: 560px; }
+.evening .es-bar i, .evening .es-legend i { display: block; background: var(--c); }
+.evening .es-legend { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12.5px; }
+.evening .es-legend li { display: inline-flex; align-items: center; gap: 5px; }
+.evening .es-legend i { width: 10px; height: 10px; border-radius: 3px; }
+.evening .es-legend small { color: var(--sub); font-variant-numeric: tabular-nums; }
+.evening .c0 { --c: var(--morning); } .evening .c1 { --c: #0e9f6e; } .evening .c2 { --c: #d97706; }
+.evening .c3 { --c: #db2777; } .evening .c4 { --c: #0284c7; } .evening .c5 { --c: #8a8a8a; }
+.evening .es-note { margin: 8px 0 0; font-size: 13px; color: var(--sub); }
+.evening .es-foot { margin: 4px 0 0; font-size: 12px; color: var(--sub); }
+.evening .el-kind, .evening .el-cat { font-size: 11.5px; font-weight: 600; border-radius: 999px; padding: 0 7px; margin-right: 6px; border: 1px solid var(--line); color: var(--sub); white-space: nowrap; }
+.evening .el-kind.k-adhoc { color: var(--morning); border-color: currentColor; }
+.evening .el-via { color: var(--sub); }
+.evening .el-hours { font-size: 12.5px; color: var(--sub); white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* 今朝のまとめの行への FB（吹き出し。TODO の行の「話した指示」と同じ .bubble）。控えめに、送ったものがあれば色を付けて件数 */
 .morning .bl-go { display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); background: none; border-radius: 6px; padding: 0 8px; color: var(--accent); cursor: pointer; font: inherit; font-size: 12px; font-weight: 600; position: relative; }
 .morning .bl-go:hover { border-color: var(--accent); }

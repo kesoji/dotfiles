@@ -23,10 +23,10 @@ export const INBOX_V = 1;
 export const INBOX_DEFAULT_PORT = 7788;
 // 答えていない要返事・終わっていないやることを赤く出すまでの日数（画面と cos inbox の一覧）。
 export const STALE_ASK_DAYS = 3;
-export const KIND_LABEL = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ', message: '指示' };
-// CoS がユーザーに出す種類（cos ask / review / todo / tell）。message はユーザーが CoS に出す（画面の API だけが作る）。
-const KIND_ORDER = { ask: 0, review: 1, todo: 2, tell: 3, brief: 4 };
-const SORT_ORDER = { ...KIND_ORDER, message: 5 };
+export const KIND_LABEL = { ask: '要返事', review: '確認依頼', todo: 'やること', tell: '読むだけ', brief: '今朝のまとめ', evening: '今日のまとめ', message: '指示' };
+// CoS がユーザーに出す種類（cos ask / review / todo / tell / brief / evening）。message はユーザーが CoS に出す（画面の API だけが作る）。
+const KIND_ORDER = { ask: 0, review: 1, todo: 2, tell: 3, brief: 4, evening: 5 };
+const SORT_ORDER = { ...KIND_ORDER, message: 6 };
 // ユーザーの返事を待つ種類（返事待ちの件数・通知・answered の出来事の対象）。tell は入らない（開いたら既読で終わる）。
 export const WAITING_KINDS = ['ask', 'review', 'todo'];
 // 指示の長さの上限（画面は短い指示向け。長いやり取りは herdr のペインで）。
@@ -232,7 +232,7 @@ export function makeId(nowMs, chiefName, rand = Math.random) {
 // 入力を確かめて項目にする（書き込まない）。
 export function buildItem(input, { nowMs = stampMs(), rand = Math.random } = {}) {
   const kind = input.kind;
-  if (!Object.hasOwn(KIND_ORDER, kind)) throw new InboxError(400, `kind は ask・review・todo・tell・brief のどれかです: ${kind}`);
+  if (!Object.hasOwn(KIND_ORDER, kind)) throw new InboxError(400, `kind は ask・review・todo・tell・brief のどれかです（今日のまとめは evening）: ${kind}`);
   const title = String(input.title ?? '').trim();
   if (!title) throw new InboxError(400, '題（--title）がありません');
   const chief = input.chief ?? {};
@@ -303,7 +303,156 @@ export function buildItem(input, { nowMs = stampMs(), rand = Math.random } = {})
   } else if (input.brief) {
     throw new InboxError(400, `まとめ（brief）を持てるのは kind: brief だけです（${kind}）`);
   }
+  // 今日のまとめ（cos evening）: 今日やったこと・数字（目安）・一言・明日に持ち越すもの。行は読むだけ（片付けは無い）。
+  // 画面の一番上のカードで読み、「読んだ」で read になる（読むだけと同じ）。
+  if (kind === 'evening') {
+    item.evening = buildEvening(input.evening, { nowMs });
+    if (!item.body.trim()) item.body = eveningBody(item.evening);
+  } else if (input.evening) {
+    throw new InboxError(400, `今日のまとめ（evening）を持てるのは kind: evening だけです（${kind}）`);
+  }
   return item;
+}
+
+// ───── 今日のまとめ（kind: "evening"） ─────
+// 段は2つ（今日やったこと・明日に持ち越す）。行は今朝のまとめの行の形（text・note・channel・link・todo …）に、
+// やったことの行だけの欄（kind: 突発／予定・category・hours（目安）・via・task）を足したもの。
+export const EVENING_SECTIONS = [
+  { key: 'done', title: '今日やったこと' },
+  { key: 'tomorrow', title: '明日に持ち越す' },
+];
+const EVENING_META = new Set(['since', 'summary', 'stats', 'praise', 'sections']);
+// 行の kind: adhoc＝突発（その日に入ってきた）・planned＝予定（朝のまとめや TODO にあった）
+export const EVENING_LINE_KINDS = { adhoc: '突発', planned: '予定' };
+const EVENING_KIND_ALIAS = { 突発: 'adhoc', 予定: 'planned', adhoc: 'adhoc', planned: 'planned' };
+const roundH = (n) => Math.round(n * 100) / 100;
+
+function hoursOf(v, what) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > 24) throw new InboxError(400, `${what} は 0〜24 の数（時間）です: ${v}`);
+  return roundH(n);
+}
+
+function eveningLine(l, id, section) {
+  const base = briefLine(l, id);
+  if (typeof l === 'string' || section !== 'done') return base;
+  if (l.kind !== undefined && l.kind !== null && l.kind !== '') {
+    const k = EVENING_KIND_ALIAS[String(l.kind)];
+    if (!k) throw new InboxError(400, `やったことの行の kind は 突発（adhoc）か 予定（planned）です: ${l.kind}`);
+    base.kind = k;
+  }
+  if (l.category) base.category = String(l.category).trim();
+  const h = hoursOf(l.hours, `「${base.text}」の hours`);
+  if (h !== null) base.hours = h;
+  if (l.via) base.via = String(l.via);
+  // task: タスク DB に載せた行（cos task add が返した ref か URL）
+  if (l.task) base.task = String(l.task);
+  return base;
+}
+
+// 数字（目安）。件数・突発・工数・分類ごとは行から数える。CoS が書けるのは、比べる相手（prevDay・weekAvg）・
+// 推定した稼働（activeHours）・合計の上書き（hours）・一言（note）。
+function eveningStats(lines, s = {}) {
+  if (s === null || typeof s !== 'object' || Array.isArray(s)) throw new InboxError(400, 'stats はオブジェクトです');
+  const known = new Set(['hours', 'activeHours', 'prevDay', 'weekAvg', 'note', 'count', 'adhoc', 'adhocRatio', 'byCategory']);
+  const bad = Object.keys(s).filter((k) => !known.has(k));
+  if (bad.length) throw new InboxError(400, `stats に知らない欄があります: ${bad.join(', ')}（書けるのは hours・activeHours・prevDay・weekAvg・note）`);
+  const byCategory = {};
+  let sum = 0;
+  let withHours = 0;
+  for (const l of lines) {
+    const c = l.category || 'その他';
+    byCategory[c] ??= { count: 0, hours: 0 };
+    byCategory[c].count++;
+    if (typeof l.hours === 'number') {
+      byCategory[c].hours = roundH(byCategory[c].hours + l.hours);
+      sum += l.hours;
+      withHours++;
+    }
+  }
+  const adhoc = lines.filter((l) => l.kind === 'adhoc').length;
+  const cmp = (v, what) => {
+    if (v === undefined || v === null) return null;
+    if (typeof v !== 'object' || Array.isArray(v)) throw new InboxError(400, `stats.${what} は { count?, hours?, adhoc? } です`);
+    const o = {};
+    for (const k of ['count', 'hours', 'adhoc']) {
+      if (v[k] === undefined || v[k] === null) continue;
+      const n = Number(v[k]);
+      if (!Number.isFinite(n) || n < 0) throw new InboxError(400, `stats.${what}.${k} は 0 以上の数です: ${v[k]}`);
+      o[k] = roundH(n);
+    }
+    return Object.keys(o).length ? o : null;
+  };
+  const out = {
+    count: lines.length,
+    adhoc,
+    adhocRatio: lines.length ? roundH(adhoc / lines.length) : null,
+    hours: hoursOf(s.hours, 'stats.hours') ?? (withHours ? roundH(sum) : null),
+    byCategory,
+  };
+  const active = hoursOf(s.activeHours, 'stats.activeHours');
+  if (active !== null) out.activeHours = active;
+  for (const k of ['prevDay', 'weekAvg']) {
+    const c = cmp(s[k], k);
+    if (c) out[k] = c;
+  }
+  if (s.note) out.note = String(s.note);
+  return out;
+}
+
+// CoS が書いた JSON（{ done: [...], tomorrow?: [...], stats?, praise?, summary?, since? }）→ 項目の evening。
+export function buildEvening(input, { nowMs = stampMs() } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new InboxError(400, '今日のまとめ（evening）は JSON のオブジェクトです（{ "done": [...], "tomorrow": [...], "praise": "…" }）');
+  const nested = input.sections && typeof input.sections === 'object' && !Array.isArray(input.sections);
+  const src = nested ? input.sections : input;
+  const keys = new Set(EVENING_SECTIONS.map((x) => x.key));
+  const bad = [...Object.keys(src).filter((k) => !keys.has(k) && (nested || !EVENING_META.has(k))), ...(nested ? Object.keys(input).filter((k) => !EVENING_META.has(k)) : [])];
+  if (bad.length) throw new InboxError(400, `今日のまとめに知らない欄があります: ${bad.join(', ')}（段は done・tomorrow、ほかは stats・praise・summary・since）`);
+  const sections = EVENING_SECTIONS.map(({ key, title }) => {
+    const list = src[key] ?? [];
+    if (!Array.isArray(list)) throw new InboxError(400, `今日のまとめの段 ${key} は配列です`);
+    return { key, title, lines: list.map((l, i) => eveningLine(l, `${key}-${i + 1}`, key)) };
+  });
+  if (input.since && Number.isNaN(Date.parse(input.since))) throw new InboxError(400, `since は時刻（ISO）です: ${input.since}`);
+  return {
+    day: localDay(nowMs),
+    since: input.since ? String(input.since) : null,
+    summary: input.summary ? String(input.summary) : null,
+    praise: input.praise ? String(input.praise).trim() : null,
+    stats: eveningStats(sections[0].lines, input.stats ?? {}),
+    sections,
+  };
+}
+
+const fmtH = (n) => `${Number.isInteger(n) ? n : n.toFixed(n * 10 === Math.round(n * 10) ? 1 : 2)}h`;
+
+// 古い画面・cos inbox show のための本文（Markdown）。工数は「目安」と分かるように書く
+export function eveningBody(e) {
+  const out = [];
+  if (e.summary) out.push(e.summary, '');
+  const s = e.stats;
+  const nums = [`${s.count} 件`, s.count ? `突発 ${s.adhoc}` : null, s.hours !== null ? `工数の目安 ${fmtH(s.hours)}` : null, s.activeHours != null ? `稼働の目安 ${fmtH(s.activeHours)}` : null].filter(Boolean);
+  out.push(nums.join('・'), '');
+  for (const sec of e.sections) {
+    if (!sec.lines.length) continue;
+    out.push(`### ${sec.title}`);
+    for (const l of sec.lines) {
+      const tag = [l.kind ? EVENING_LINE_KINDS[l.kind] : null, l.category, typeof l.hours === 'number' ? `目安 ${fmtH(l.hours)}` : null].filter(Boolean).join('・');
+      const links = [l.link ? `[${l.channel === 'mail' ? 'メール' : 'Slack'}](${l.link})` : null, l.task && /^https?:/.test(l.task) ? `[タスク](${l.task})` : null].filter(Boolean).join(' ');
+      out.push(`- ${l.text}${tag ? `（${tag}）` : ''}${l.note ? ` ${l.note}` : ''}${links ? ` ${links}` : ''}`);
+    }
+    out.push('');
+  }
+  if (e.praise) out.push(`> ${e.praise}`);
+  return out.join('\n').trim();
+}
+
+// 今日のまとめと今朝のまとめの、段のある中身（行への FB・「対応する」が使う）
+export function summaryOf(item) {
+  if (item?.kind === 'brief') return item.brief ?? null;
+  if (item?.kind === 'evening') return item.evening ?? null;
+  return null;
 }
 
 // ───── 今朝のまとめ（kind: "brief"） ─────
@@ -499,6 +648,23 @@ export function briefCarry(items, chiefDir) {
 // cos brief の JSON の行の todo（TODO の行の id か { file, id }）を、その CoS の TODO ファイルの行（{ file, id, title }）にする。
 // carry の行（section 付き）も段に振り分ける。resolve は (files, key) → { file, id, title }（todoLineRef）。
 // 済の TODO の carry 行は外し、input.carryDropped（[{ from, text, todo, reason: 'done' | 'dup' }]）に残す。同じ todo.id の行（新しい行どうし・持ち越しとの重なり）も後のほうを外して残す（createItem が元の行に carriedTo を付ける。brief には入らない）。
+// cos evening の JSON の行の todo（TODO の行の id か { file, id }）を、その CoS の TODO ファイルの行（{ file, id, title }）にする。
+// 今日のまとめは片付けも持ち越しも無いので、行の id を探すだけ（済の行も指せる）。
+export function eveningInput(json, { files = [], today, resolve = (fs, key) => todoLineRef(fs, key, today) } = {}) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new InboxError(400, '今日のまとめの JSON はオブジェクトです（{ "done": [...], "tomorrow": [...], "praise": "…" }）');
+  const nested = json.sections && typeof json.sections === 'object' && !Array.isArray(json.sections);
+  const src = { ...(nested ? json.sections : json) };
+  const mapLine = (l) => {
+    if (!l || typeof l !== 'object' || !l.todo) return l;
+    const key = typeof l.todo === 'object' ? String(l.todo.id ?? '') : String(l.todo);
+    const fs = typeof l.todo === 'object' && l.todo.file ? files.filter((f) => f === l.todo.file) : files;
+    if (!fs.length) throw new InboxError(400, `この CoS の TODO ファイルではありません: ${l.todo.file ?? '(TODO ファイルが無い)'}`);
+    return { ...l, todo: resolve(fs, key) };
+  };
+  for (const { key } of EVENING_SECTIONS) if (Array.isArray(src[key])) src[key] = src[key].map(mapLine);
+  return nested ? { ...json, sections: src } : src;
+}
+
 export function briefInput(json, { files = [], today, resolve = (fs, key) => todoLineRef(fs, key, today), isDone = (fs, key) => todoLineDone(fs, key, today) } = {}) {
   const resolveState = isDone;
   const dropped = [];
@@ -595,10 +761,12 @@ export function messageTitle(text, max = 60) {
 export const workerAnswerPrefix = (worker) => `作業セッション ${worker} の質問への答え: `;
 // imageCount は貼った画像の枚数。画像があれば文が空でも送れる（本文は「（画像 N 枚）」）。
 // todoLine は、TODO の行から「話す」で書いた指示のときの、その行（{ file, id, title }。todoLineRef の形）。
-// intent は指示の種類の印（'morning'＝朝のまとめの依頼＝画面の「おはよう」ボタン・'act'＝今朝のまとめの行への「対応する」。briefLine が要り、一言は任意）。
-export const MESSAGE_INTENTS = ['morning', 'act'];
+// intent は指示の種類の印（'morning'＝朝のまとめの依頼＝画面の「おはよう」ボタン・'evening'＝今日のまとめの依頼＝画面の「おつかれ」ボタン・
+// 'act'＝今朝（今日）のまとめの行への「対応する」。briefLine が要り、一言は任意）。
+export const MESSAGE_INTENTS = ['morning', 'evening', 'act'];
 // briefLine は、今朝のまとめの行から FB を送ったときの、その行（{ item, line, section, text, slack? }。briefLineRef の形）。本文の頭に briefLinePrefix が付く。
-export const briefLinePrefix = (b, intent = null) => `今朝のまとめ「${b.text}」（${BRIEF_SECTIONS.find((x) => x.key === b.section)?.title ?? b.section}）${intent === 'act' ? 'に対応したい' : 'について'}: `;
+// of: 'evening' なら今日のまとめの行（無ければ今朝のまとめ）。
+export const briefLinePrefix = (b, intent = null) => `${b.of === 'evening' ? '今日' : '今朝'}のまとめ「${b.text}」（${(b.of === 'evening' ? EVENING_SECTIONS : BRIEF_SECTIONS).find((x) => x.key === b.section)?.title ?? b.section}）${intent === 'act' ? 'に対応したい' : 'について'}: `;
 // derivedFrom は、ある指示の途中から派生させた指示のときの、派生元の指示（スレッドの頭）の id。derivedBy は誰が決めたか（'user'＝画面の「派生させる」・'chief'＝cos inbox link）。
 // 派生した指示はそれ自体が新しいスレッドの頭（replyTo は持たない）。
 export const DERIVED_BY = ['user', 'chief'];
@@ -610,7 +778,7 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
   if (worker != null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/.test(String(worker))) throw new InboxError(400, `作業セッションの ID が不正です: ${worker}`);
   if (!String(text ?? '').trim() && imageCount > 0) text = `（画像 ${imageCount} 枚）`;
   if (worker != null && String(text ?? '').trim()) text = `${workerAnswerPrefix(worker)}${String(text).trim()}`;
-  if (intent === 'act' && !briefLine) throw new InboxError(400, '「対応する」（intent: act）は今朝のまとめの行（briefLine）から送ります');
+  if (intent === 'act' && !briefLine) throw new InboxError(400, '「対応する」（intent: act）は今朝（今日）のまとめの行（briefLine）から送ります');
   if (briefLine && (String(text ?? '').trim() || intent === 'act')) text = `${briefLinePrefix(briefLine, intent)}${String(text ?? '').trim()}`;
   const body = String(text ?? '').trim();
   if (!body) throw new InboxError(400, '指示が空です');
@@ -638,7 +806,7 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
     ...(inReplyTo && inReplyTo !== replyTo ? { inReplyTo: String(inReplyTo) } : {}),
     ...(derivedFrom ? { derivedFrom: String(derivedFrom), derivedBy } : {}),
     ...(intent ? { intent } : {}),
-    ...(briefLine ? { briefLine: { item: String(briefLine.item), line: String(briefLine.line), section: String(briefLine.section), text: String(briefLine.text), ...(briefLine.slack ? { slack: String(briefLine.slack) } : {}), ...(briefLine.channel ? { channel: String(briefLine.channel) } : {}), ...(briefLine.link ? { link: String(briefLine.link) } : {}) } } : {}),
+    ...(briefLine ? { briefLine: { item: String(briefLine.item), line: String(briefLine.line), section: String(briefLine.section), text: String(briefLine.text), ...(briefLine.of === 'evening' ? { of: 'evening' } : {}), ...(briefLine.slack ? { slack: String(briefLine.slack) } : {}), ...(briefLine.channel ? { channel: String(briefLine.channel) } : {}), ...(briefLine.link ? { link: String(briefLine.link) } : {}) } } : {}),
   };
 }
 
@@ -647,12 +815,13 @@ export function buildMessage({ chief, text, worker = null, id = null, imageCount
 export function briefLineRef(dir, ref, chiefDir = null) {
   if (!ref || typeof ref !== 'object' || Array.isArray(ref) || !ref.item || !ref.line) throw new InboxError(400, `briefLine は { item: まとめの id, line: 行の id } です: ${JSON.stringify(ref)}`);
   const b = getItem(dir, String(ref.item));
-  if (b.kind !== 'brief' || !b.brief) throw new InboxError(400, `${b.id} は今朝のまとめではありません`);
+  const data = summaryOf(b);
+  if (!data) throw new InboxError(400, `${b.id} は今朝（今日）のまとめではありません`);
   if (chiefDir && !sameDir(b.chief?.dir, chiefDir)) throw new InboxError(400, `${b.id} は別の CoS（${b.chief?.name}）のまとめです（FB はまとめを出した CoS に送る）`);
-  const sec = b.brief.sections.find((x) => x.lines.some((l) => l.id === String(ref.line)));
+  const sec = data.sections.find((x) => x.lines.some((l) => l.id === String(ref.line)));
   if (!sec) throw new InboxError(400, `${b.id} に行 ${ref.line} はありません`);
   const l = sec.lines.find((x) => x.id === String(ref.line));
-  return { item: b.id, line: l.id, section: sec.key, text: l.text, ...(l.slack ? { slack: l.slack } : {}), ...(l.channel ? { channel: l.channel } : {}), ...(l.link ? { link: l.link } : {}) };
+  return { item: b.id, line: l.id, section: sec.key, text: l.text, ...(b.kind === 'evening' ? { of: 'evening' } : {}), ...(l.slack ? { slack: l.slack } : {}), ...(l.channel ? { channel: l.channel } : {}), ...(l.link ? { link: l.link } : {}) };
 }
 
 // CoS が指示を読んだ印（message）。もう読んでいれば何も変えない。
@@ -688,9 +857,9 @@ export function applyAnswer(item, { choice = null, text = null, via = 'cli', ima
   return { ...item, status: 'answered', answer: { choice: c, text: t, at: nowIso, via } };
 }
 
-// 既読にする（tell）。もう既読なら何も変えない。
+// 既読にする（tell・今日のまとめ＝evening）。もう既読なら何も変えない。
 export function applyRead(item, nowIso = new Date().toISOString()) {
-  if (item.kind !== 'tell') throw new InboxError(400, `${item.id} は${KIND_LABEL[item.kind]}の項目です（既読にできるのは読むだけの項目${item.kind === 'message' ? '。指示は cos inbox ack' : ''}）`);
+  if (item.kind !== 'tell' && item.kind !== 'evening') throw new InboxError(400, `${item.id} は${KIND_LABEL[item.kind]}の項目です（既読にできるのは読むだけの項目${item.kind === 'message' ? '。指示は cos inbox ack' : ''}）`);
   if (item.status === 'read') return item;
   if (item.status !== 'open') throw new InboxError(409, `${item.id} はもう「${STATUS_LABEL[item.status] ?? item.status}」です`);
   return { ...item, status: 'read', readAt: nowIso };
@@ -1461,7 +1630,7 @@ export function inboxStamp(dir) {
 // 新しい要返事・確認依頼・やることを知らせる。失敗しても投げない。COS_INBOX_NOTIFY=0 で出さない（試験用）。
 // 受け箱の画面が通知を出せるあいだは、macOS の通知は画面に任せる（返す via に web）。画面は項目が増えたのを SSE で知って自分で出す。
 export function notifyNew(item, env = process.env, { dir = inboxDir(env), platform = process.platform } = {}) {
-  if (env.COS_INBOX_NOTIFY === '0' || !(WAITING_KINDS.includes(item.kind) || item.kind === 'brief')) return [];
+  if (env.COS_INBOX_NOTIFY === '0' || !(WAITING_KINDS.includes(item.kind) || item.kind === 'brief' || item.kind === 'evening')) return [];
   const web = platform === 'darwin' && webNotifyActive(dir);
   const tnBin = platform === 'darwin' && !web ? binOnPath('terminal-notifier', env.PATH) : null;
   const tn = tnBin ? { bin: tnBin, url: `${serverInfo(dir)?.url ?? `http://127.0.0.1:${INBOX_DEFAULT_PORT}/`}?item=${encodeURIComponent(item.id)}` } : null;
@@ -1595,7 +1764,7 @@ function closedAt(x) {
 //                                         issuelist.mjs の openListItems。fresh=1 で覚えを使わず取り直す
 //   GET  /api/items/:id/images/:n         指示に貼った画像（<受け箱>/files/ の中のものだけ）
 //   GET  /api/items/:id/answer-images/:n  答えに添えた画像（同じく <受け箱>/files/ の中のものだけ）
-//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine?, derivedFrom? }   derivedFrom＝派生元の指示の id（「派生させる」。replyTo とは一緒に使えない）   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）・'act'＝まとめの行への「対応する」（briefLine が要る。一言は任意）。briefLine: { item, line }＝今朝のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
+//   POST /api/messages  { to, text, worker?, images?, replyTo?, intent?, briefLine?, derivedFrom? }   derivedFrom＝派生元の指示の id（「派生させる」。replyTo とは一緒に使えない）   intent: 'morning'＝朝のまとめの依頼（「おはよう」ボタン）・'evening'＝今日のまとめの依頼（「おつかれ」ボタン）・'act'＝まとめの行への「対応する」（briefLine が要る。一言は任意）。briefLine: { item, line }＝今朝（今日）のまとめの行への FB   CoS 宛ての指示を作る（replyTo＝スレッドの中の項目の id なら、その元の指示への続きの指示。スレッドに属さない CoS の項目の id なら、その項目への返事（inReplyTo だけを持つ新しいスレッドの頭）。to は元の指示・項目と同じ CoS）（to は GET /api/chiefs の dir。worker は作業セッションの質問への答えのとき。
 //                                         images は [{ name, data }]（data は base64）。png・jpg・gif・webp、1枚 10MB・5枚まで。
 //                                         todoLine は { file, id }＝TODO の行から話し始めたとき。その CoS の todoFiles の行だけ。項目には { file, id, title } で持たせる）
 //   GET  /api/todos                       TODO ファイル（cos.json の todoFiles）を持つ CoS と、その行（未完了は期日の近い順・済は最後）。
@@ -3337,6 +3506,81 @@ export function selfTestTodoApi(assert) {
     assert(yes.status === 200 && readFileSync(file, 'utf8').includes('- [x] **11/20: 請求書**（封筒）（済 2026-11-25: 郵送した）\n'), `todo api: 「やった」で、もとの TODO の行も済にする ${readFileSync(file, 'utf8')}`);
     assert(get().json.chiefs[0].files[0].todos.find((t) => t.id === id).items.length === 0, 'todo api: 済んだ項目はつながない');
     assert(closeTodoLine({ kind: 'todo', answer: { choice: 'done' }, todoLine: { file: join(root, 'gone.md'), id: 'x' } }) === null && closeTodoLine(it2) === null, 'todo api: もとの行が無くても投げない');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// 今日のまとめ（kind: evening）と「おつかれ」の指示（intent: evening）の試験
+export function selfTestEvening(assert) {
+  const D = '2026-12-18';
+  const root = mkdtempSync(join(tmpdir(), 'cos-evening-'));
+  try {
+    const dir = join(root, 'inbox');
+    const hub = join(root, 'hub');
+    mkdirSync(join(hub, '.claude'), { recursive: true });
+    const file = join(hub, 'TODO.md');
+    writeFileSync(join(hub, '.claude', 'cos.json'), JSON.stringify({ todoFiles: ['TODO.md'] }));
+    writeFileSync(file, '- [x] **12/18: 請求書を出す**（済 2026-12-18）\n- [ ] **12/19: 見積もりを返す**\n');
+    const files = todoFilesOf(hub, homedir());
+    const [t1, t2] = parseTodos(readFileSync(file, 'utf8'), D).todos;
+    const H = { name: 'hub', dir: hub };
+    const cH = { name: 'hub', dir: hub };
+    const api = (m, p, body = null) => handleApi(dir, m, p, { body, chiefs: () => [H], today: D, commit: false });
+    const fri = new Date(2026, 11, 18, 19, 30).getTime();
+
+    // 「おつかれ」の指示: intent: evening を持ち、見張りの出来事にも付く
+    const mr = api('POST', '/api/messages', { to: hub, text: 'おつかれ', intent: 'evening' });
+    const m = mr.json;
+    assert(mr.status === 200 && m.intent === 'evening' && messageEvent(m).intent === 'evening', `evening: おつかれの指示は intent: evening ${JSON.stringify(m)}`);
+
+    // JSON: 行の todo（行の id）を TODO の行にする（済の行も指せる）
+    const json = {
+      summary: '突発の多い日',
+      done: [
+        { text: '障害の一次対応', kind: '突発', category: '運用', hours: 1.5, via: 'Slack', link: 'https://x.slack.com/archives/C1/p1', channel: 'slack', task: 'https://www.notion.so/abc' },
+        { text: '請求書を出す', kind: 'planned', category: '事務', hours: 0.25, todo: t1.id },
+        { text: '相談に乗った', kind: 'adhoc', category: '運用' },
+      ],
+      tomorrow: [{ text: '見積もりを返す', todo: t2.id }],
+      stats: { activeHours: 6.5, prevDay: { count: 3, hours: 2 }, weekAvg: { count: 4.2, hours: 3.1 } },
+      praise: '障害に30分で気づいて止めた',
+    };
+    const input = eveningInput(json, { files, today: D });
+    assert(input.done[1].todo.id === t1.id && input.done[1].todo.title === '請求書を出す' && input.tomorrow[0].todo.id === t2.id, `evening: todo の行の id を TODO の行にする ${JSON.stringify(input)}`);
+    const ev = buildEvening(input, { nowMs: fri });
+    const st = ev.stats;
+    assert(ev.day === D && ev.praise === '障害に30分で気づいて止めた' && ev.sections.map((x) => `${x.key}:${x.lines.length}`).join() === 'done:3,tomorrow:1', `evening: 段と一言 ${JSON.stringify(ev)}`);
+    assert(st.count === 3 && st.adhoc === 2 && st.adhocRatio === 0.67 && st.hours === 1.75 && st.activeHours === 6.5 && st.byCategory['運用'].count === 2 && st.byCategory['運用'].hours === 1.5 && st.prevDay.hours === 2 && st.weekAvg.count === 4.2, `evening: 数字は行から数える ${JSON.stringify(st)}`);
+    const l0 = ev.sections[0].lines[0];
+    assert(l0.kind === 'adhoc' && l0.category === '運用' && l0.hours === 1.5 && l0.via === 'Slack' && l0.task === 'https://www.notion.so/abc' && l0.link && l0.id === 'done-1', `evening: やったことの行の欄 ${JSON.stringify(l0)}`);
+    assert(eveningBody(ev).includes('工数の目安 1.75h') && eveningBody(ev).includes('（突発・運用・目安 1.5h）') && eveningBody(ev).includes('> 障害に30分で気づいて止めた'), `evening: 本文は工数を目安と書く ${eveningBody(ev)}`);
+    assert(buildEvening({ stats: { hours: 3 } }, { nowMs: fri }).stats.hours === 3 && buildEvening({}, { nowMs: fri }).stats.hours === null, 'evening: 合計は上書きでき、行に hours が無ければ null');
+    for (const [bad, why] of [[{ done: [{ text: 'x', kind: 'たまたま' }] }, 'kind'], [{ done: [{ text: 'x', hours: 30 }] }, 'hours'], [{ todo: [] }, '知らない段'], [{ stats: { foo: 1 } }, '知らない stats'], [{ stats: { prevDay: { hours: -1 } } }, '負の数'], [[], '配列']]) {
+      let e = null;
+      try { buildEvening(bad, { nowMs: fri }); } catch (x) { e = x; }
+      assert(e instanceof InboxError && e.status === 400, `evening: 形の違う今日のまとめは 400（${why}）`);
+    }
+
+    // 項目にする: おつかれの指示を既読にし、スレッドは「完了」。未対応の件数・見張りの answered には入れない
+    const itemsNow = () => listItems(dir).items;
+    const e1 = createItem(dir, { kind: 'evening', chief: cH, title: '今日のまとめ 12/18(金)', body: '', evening: input, replyTo: m.id }, { nowMs: fri });
+    assert(e1.kind === 'evening' && e1.status === 'open' && e1.evening.day === D && getItem(dir, m.id).status === 'read' && e1.body.includes('今日やったこと'), 'evening: open で出て、おつかれの指示を既読にする');
+    const { threadState: tState, threadLog: tLog } = threadFns();
+    assert(tState(getItem(dir, m.id), tLog(itemsNow(), m.id), Date.now()).turn === 'done' && answeredFor(itemsNow(), hub).length === 0 && !Object.hasOwn(openCounts(itemsNow()), 'evening'), 'evening: 返したスレッドは「完了」・件数と answered には入れない');
+    let e5 = null;
+    try { createItem(dir, { kind: 'tell', chief: cH, title: 'x', body: 'y', evening: {} }); } catch (e) { e5 = e; }
+    assert(e5 instanceof InboxError && e5.status === 400, 'evening: evening を持てるのは kind: evening だけ');
+
+    // 行への FB・「対応する」: 今日のまとめの行でも送れる（briefLine に of: evening）。本文の頭は「今日のまとめ「…」」
+    const fb = api('POST', '/api/messages', { to: hub, text: 'これは 2h くらい', briefLine: { item: e1.id, line: 'done-1' } });
+    assert(fb.status === 200 && fb.json.briefLine.of === 'evening' && fb.json.briefLine.section === 'done' && fb.json.body.startsWith('今日のまとめ「障害の一次対応」（今日やったこと）について: '), `evening fb: 行への FB ${JSON.stringify(fb.json)}`);
+    const act = api('POST', '/api/messages', { to: hub, text: '', intent: 'act', briefLine: { item: e1.id, line: 'tomorrow-1' } });
+    assert(act.status === 200 && act.json.body.startsWith('今日のまとめ「見積もりを返す」（明日に持ち越す）に対応したい') && api('POST', '/api/messages', { to: hub, text: 'x', briefLine: { item: e1.id, line: 'done-9' } }).status === 400, `evening act: 対応する ${JSON.stringify(act.json)}`);
+
+    // 読んだ: POST /api/items/:id/read で read（読むだけと同じ）。二度目も通る
+    const r1 = api('POST', `/api/items/${e1.id}/read`);
+    assert(r1.status === 200 && r1.json.status === 'read' && api('POST', `/api/items/${e1.id}/read`).status === 200, 'evening: 読んだら read');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -29,6 +29,8 @@
 
   <!-- 朝の「おはよう」と今朝のまとめ（morning.js）。今日のまとめが無いあいだは「おはよう」のボタン、届いたら3つの段のまとめに入れ替わる -->
   <section id="sec-morning" class="morning" aria-label="今朝のまとめ" hidden></section>
+  <!-- 夜の「おつかれ」と今日のまとめ（evening.js）。平日 17:00 から、今日のまとめが無いあいだは「おつかれ」のボタン、届いたら今日のまとめに入れ替わる -->
+  <section id="sec-evening" class="morning evening" aria-label="今日のまとめ" hidden></section>
 
   <section id="sec-chiefs" class="chiefs" hidden>
     <!-- 見出しの行。右に、CoS を1つに絞ったときだけその CoS の課題リスト・タスクリストを小さなチップで並べる（lists.js）。「全部」とリストの無い CoS では隠れる -->
@@ -123,6 +125,7 @@
 <script src="side.js"></script>
 <script src="lists.js"></script>
 <script src="morning.js"></script>
+<script src="evening.js"></script>
 <script src="notify.js"></script>
 <script src="approvals.js"></script>
 <script src="app.js"></script>

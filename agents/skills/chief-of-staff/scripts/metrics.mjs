@@ -86,6 +86,46 @@ export function isHumanEntry(d) {
 }
 
 
+// 人が打った発言の時刻（cos day が工数の目安に使う）。会話の中身は返さない。
+// 返すのは [{ t, project（~/.claude/projects のフォルダ名）, session, worker（作業用 worktree のセッション＝ほぼ cos send）}]（時刻順）。
+export function humanPrompts({ home = homedir(), sinceMs, untilMs }) {
+  const root = join(home, '.claude', 'projects');
+  const out = [];
+  if (!existsSync(root)) return out;
+  for (const proj of readdirSync(root)) {
+    const pdir = join(root, proj);
+    let st;
+    try { st = statSync(pdir); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    for (const f of readdirSync(pdir)) {
+      if (!f.endsWith('.jsonl')) continue;
+      const p = join(pdir, f);
+      try { if (statSync(p).mtimeMs < sinceMs) continue; } catch { continue; }
+      eachLine(p, ['"type":"user"'], (line) => {
+        let d;
+        try { d = JSON.parse(line); } catch { return; }
+        const t = Date.parse(d.timestamp);
+        if (!(t >= sinceMs && t < untilMs) || !isHumanEntry(d)) return;
+        out.push({ t, project: proj, session: d.sessionId ?? f.replace(/\.jsonl$/, ''), worker: proj.includes('worktrees-cos-') });
+      });
+    }
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+
+// 時刻の並びを、gapMs 以内の間を続けた「手を動かしていたまとまり」にする。
+// 返すのは { spans: [{ from, to, count }], activeMs（まとまりの長さの合計。1つだけの発言は 0）}。
+export function activeSpans(times, gapMs = ACTIVE_GAP) {
+  const ts = [...times].sort((a, b) => a - b);
+  const spans = [];
+  for (const t of ts) {
+    const last = spans[spans.length - 1];
+    if (last && t - last.to <= gapMs) { last.to = t; last.count++; }
+    else spans.push({ from: t, to: t, count: 1 });
+  }
+  return { spans, activeMs: spans.reduce((a, x) => a + (x.to - x.from), 0) };
+}
+
 function emptyWeek(start) {
   return {
     start,
