@@ -5044,6 +5044,8 @@ function cmdBrief(argv) {
     const n = Object.fromEntries(item.brief.sections.map((x) => [x.key, x.lines.length]));
     const carried = briefLines(item).filter((l) => l.from).length;
     console.error(`受け箱に出しました（今朝のまとめ）: ${item.title}・今日やること ${n.todo}・読んでおくとよいこと ${n.read}・返事 ${n.reply}${carried ? `・前回のあとで ${carried} 件を持ち越し` : ''}${item.brief.weekend ? '・週末のぶん' : ''}${item.replyTo ? `・指示 ${item.replyTo} への返事${auto ? '（今日の「おはよう」に自動でつないだ）' : ''}` : '・つなぐ「おはよう」の指示はなし'}${item.supersedes ? `・${item.supersedes} を置き換え` : ''}${via.length ? `・知らせ ${via.join('＋')}` : ''}`);
+    const dropped = input.carryDropped ?? [];
+    if (dropped.length) console.error(`持ち越し ${dropped.length} 件は TODO が済なので外しました: ${dropped.map((d) => d.text).join('、')}`);
     console.error(`画面の「おはよう」のカードが今朝のまとめに入れ替わります。${inboxUrlHint(dir)}`);
   });
 }
