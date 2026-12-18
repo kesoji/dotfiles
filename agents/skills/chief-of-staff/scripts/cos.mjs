@@ -6962,6 +6962,7 @@ function selfTestPeriodicRun(assert, at, iso) {
     const state = join(tmp, 'state');
     const runEnv = { ...process.env, COS_DIR: state, COS_PERIODIC_CLAUDE: fake, HERDR_ENV: '1', HERDR_PANE_ID: 'selftest' };
     delete runEnv.COS_WORKER_ID;
+    delete runEnv.COS_ROOT; // CoS の中で打つと COS_ROOT が試験のリポジトリより先に効くため
     const run = () => spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'periodic', 'run', 'chk'], { cwd: repo, env: runEnv, encoding: 'utf8', timeout: 30_000 });
     const pj = () => JSON.parse(readFileSync(join(state, 'periodic.json'), 'utf8')).items.chk;
     const wakes = () => (existsSync(join(state, 'periodic-runs', 'wake')) ? readdirSync(join(state, 'periodic-runs', 'wake')) : []);
