@@ -5751,18 +5751,30 @@ export function briefLineHint(ev) {
   return `\n${where}への FB。朝のまとめの選び方（何を拾う・拾わない・段・書き方）への FB なら、CoS の CLAUDE.md の「朝の「おはよう」」の節に反映する`;
 }
 
+// 極端に短い指示（1語・動詞なし）への注意。命令よりも「送り間違い・途中で送られた」ほうが確率が高い
+// （`node.js` の5文字を依頼として扱い、51 秒後に本文が続いた）。本当に1語の指示もあるので止めず、案内に1行足すだけ。
+// 出どころがはっきりしているもの（朝のまとめ・TODO の行・項目への返事・スレッドの続き・派生・画像つき）には出さない。
+const SHORT_MESSAGE_CHARS = 15;
+export function shortMessageHint(ev) {
+  if (ev.intent || ev.todoLine || ev.briefLine || ev.inReplyTo || ev.replyTo || ev.derivedFrom || ev.images?.length) return '';
+  const body = String(ev.text ?? '').trim();
+  // ひらがなが1文字でもあれば日本語の文（「番頭を見て」のような短い依頼）なので出さない。当てるのは `node.js` のような語だけの本文
+  if (!body || body.length >= SHORT_MESSAGE_CHARS || /[\n。]/.test(body) || /[ぁ-ゟ]/.test(body)) return '';
+  return `\n注意: 本文が短すぎます（送り間違い・続きが来る途中かもしれない）。動く前に cos inbox ack ${ev.id} だけ打って次の指示を少し待つか、受け取りを cos tell --reply-to ${ev.id} で返す。本当にこれだけの指示なら、そのまま進めてよい。`;
+}
+
 // 出し続ける型（mod が CoS を起こす文）の指示: 本文と画像のパスまで入れる（cos inbox show を打たなくてよい）。ack は今までどおり CoS が打つ。
 function messageStreamLines(ev, periodic = []) {
   const imgs = ev.images?.length ? `\n画像 ${ev.images.length} 枚（Read ツールで読む）:\n${ev.images.map((p) => `  ${p}`).join('\n')}` : '';
   const tl = ev.todoLine ? `\nTODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
   const body = String(ev.text ?? '').split('\n').map((l) => `> ${l}`).join('\n');
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)}。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${eveningHint(ev, periodic)}${briefLineHint(ev)}\n${body}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)}。本文は下のとおり（cos inbox show は要らない）。読んだら cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${eveningHint(ev, periodic)}${briefLineHint(ev)}${shortMessageHint(ev)}\n${body}`;
 }
 
 function messageLine(ev, periodic = []) {
   const imgs = ev.images?.length ? `。画像 ${ev.images.length} 枚が付いている（Read ツールで読む: ${ev.images.join(' ')}）` : '';
   const tl = ev.todoLine ? `。TODO の行「${ev.todoLine.title}」（id ${ev.todoLine.id}・${ev.todoLine.file}）について話したいという指示（cos todo-file で行を見る）` : '';
-  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)} → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${eveningHint(ev, periodic)}${briefLineHint(ev)}`;
+  return `受け箱 ${ev.id}: ユーザーからの指示「${ev.title}」が届いた${followupHead(ev)} → cos inbox show ${ev.id} で読み、cos inbox ack ${ev.id} で既読にして、普通の依頼として扱う（返事は cos ask / review / todo / tell --reply-to ${ev.id}）${tl}${imgs}${followupQuote(ev)}${morningHint(ev)}${eveningHint(ev, periodic)}${briefLineHint(ev)}${shortMessageHint(ev)}`;
 }
 
 // git の外でも動く（一覧・返事・画面）。自分の CoS が分かれば印を付ける。
@@ -5931,6 +5943,9 @@ function cmdInbox(argv) {
   if (rows.length === 0) console.log(opt.all ? '（項目はありません）' : '（未対応の項目はありません）');
   if (skipped.length) console.log(`読めないファイル ${skipped.length} 件: ${skipped.map((s) => `${s.file}（${s.reason}）`).join('・')}`);
   if (me) console.log('★＝この CoS の項目');
+  // 別の Mac の受け箱（remotes.json）を混ぜているのは画面のサーバーだけ。CLI の一覧を「全部」と読み違えないように1行出す
+  const rmt = readRemotes(remotesFile()).remotes;
+  if (rmt.length) console.log(`（別の Mac の受け箱 ${rmt.map((r) => r.name).join('・')} の項目はここに出ません。混ぜているのは画面だけ＝${inboxUrlHint(dir)}）`);
   return undefined;
 }
 
@@ -7618,6 +7633,12 @@ async function selfTest() {
     const actev = messageEvent({ id: 'ac1', kind: 'message', title: 't', body: 't', createdAt: at, intent: 'act', briefLine: { item: 'b1', line: 'read-2', section: 'read', text: '障害の告知' } });
     assert(messageLine(actev).includes('への対応の依頼（FB ではない') && messageLine(actev).includes('TODO に足す') && messageStreamLines(actev).includes('cos tell --reply-to ac1') && !messageLine(actev).includes('への FB。') && !messageLine(actev).includes('選び方'), `brief act: 対応の依頼の案内 ${messageLine(actev)}`);
     assert(/^今朝のまとめ 12\/14\(月\)$/.test(briefTitle(nowMs)), `brief: 題に日付と曜日 ${briefTitle(nowMs)}`);
+    // 極端に短い指示には注意を足す（送り間違い・続きの可能性）。出どころのはっきりしたものには足さない
+    const shortEv = messageEvent({ id: 's1', kind: 'message', title: 'node.js', body: 'node.js', createdAt: at });
+    const longEv = messageEvent({ id: 's2', kind: 'message', title: 'ログイン画面の文言を直して', body: 'ログイン画面の文言を直して', createdAt: at });
+    assert(messageLine(shortEv).includes('本文が短すぎます') && messageStreamLines(shortEv).includes('cos inbox ack s1'), `short: 短い指示の注意 ${messageLine(shortEv)}`);
+    assert(!messageLine(longEv).includes('本文が短すぎます') && !messageLine(mev).includes('本文が短すぎます') && !messageLine(fbev).includes('本文が短すぎます'), '短い指示の注意: 長い指示・おはよう・行への FB には出さない');
+    assert(shortMessageHint({ id: 'x', text: '番頭を見て' }) === '' && shortMessageHint({ id: 'x', text: 'ok', replyTo: 'm1' }) === '' && shortMessageHint({ id: 'x', text: 'Tailscale' }) !== '', '短い指示の注意: 日本語の短い依頼・スレッドの続きには出さず、語だけの本文に出す');
   }
   {
     // 締め忘れ（終わった件に cos tell --closes を出し忘れる）を機械で拾う: 片付けの知らせ・Stop フック・見張りの unclosed
