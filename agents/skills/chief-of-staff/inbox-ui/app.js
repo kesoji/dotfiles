@@ -696,9 +696,10 @@ function nowText(root) {
   if (s.turn === 'done') return `完了: ${s.item.title}`;
   if (s.why === 'cli') return '';
   if (s.turn === 'quiet') return `最後の知らせ ${when(s.at)}`;
+  if (homesOf(root.id).some(({ w }) => workerKind(w) === 'work')) return `作業中${s.at ? `（最後の動き ${when(s.at)}）` : ''}`;
   if (s.why === 'followup') return s.item.status === 'open' ? 'CoS の番（続きの指示が未読）' : `CoS の番（続きの指示を読んだ・${when(s.at)}・まだ返事なし）`;
   if (s.why === 'answer') return `CoS の番（最後の答え ${when(s.at)}・まだ報告なし）`;
-  if (s.why === 'tell') return `CoS の番（最後の知らせ ${when(s.at)}・締めの報告なし）`;
+  if (s.why === 'tell') return `続きあり（最後の知らせ ${when(s.at)}・締めの報告なし）`;
   return root.status === 'open' ? '' : 'CoS の番（まだ返事なし）';
 }
 function nowLine(root) {

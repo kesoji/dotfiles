@@ -16,7 +16,7 @@
 const KIND_STATUS_JA = { work: '作業中', wait: '質問・承認待ち', done: '完了（CoS の取り込み待ち）', stale: '完了のまま放置（取り込み待ち）', idle: '待機（ターン終了）' };
 const KIND_SHORT = { work: '作業中', wait: '質問', done: '完了', stale: '放置', idle: '待機' };
 const W_KINDS = ['work', 'wait', 'done', 'stale', 'idle'];
-const MSG_TURN_JA = { you: 'あなたの番', '': '未読', cos: 'CoS の番', done: '完了', quiet: '静か', withdrawn: '取り下げ' };
+const MSG_TURN_JA = { you: 'あなたの番', '': '未読', cos: 'CoS の番', work: '作業中', told: '続きあり', done: '完了', quiet: '静か', withdrawn: '取り下げ' };
 const MSG_FOLD_KEY = 'cos-inbox-msg-fold'; // 「完了・静か」の畳みの開閉
 const MSG_FOLD_MAX = 30; // 畳みの中に出す木の数（新しいものから）
 
@@ -116,8 +116,16 @@ function workerHomes(chiefs) {
   return { homes, loose };
 }
 const homesOf = (id) => (state.homes ? state.homes.homes.get(id) || [] : []);
-// 行の番（目立ち方・札の文字）: you・''（CoS が未読）・cos・done・quiet・withdrawn
-const nodeTurn = (m) => (m.status === 'withdrawn' ? 'withdrawn' : msgTurn(m));
+// 行の番（目立ち方・札の文字）: you・''（CoS が未読）・cos・work・told・done・quiet・withdrawn。
+// threadState の cos は「まだ締まっていない」全部なので、札では分ける: 作業セッションが動いている＝work、CoS が知らせたあとで締めていない＝told（順番待ち・公開待ちなど）。
+// cos が残るのは、CoS がまだ返事をしていないもの（答え・続きの指示・新しい指示のあと）だけ
+function nodeTurn(m) {
+  if (m.status === 'withdrawn') return 'withdrawn';
+  const turn = msgTurn(m);
+  if (turn !== 'cos') return turn;
+  if (homesOf(m.id).some(({ w }) => workerKind(w) === 'work')) return 'work';
+  return stateOf(m).why === 'tell' ? 'told' : 'cos';
+}
 // 未読の読むだけ（まだ読んでいないもの。既読になって薄くなっている途中のものは数えない）
 const unreadOf = (m) => { const t = state.threads.get(m.id); return t ? t.unread.filter((x) => x.status === 'open') : []; };
 // 完了・静かな指示（畳んでよい）。あなたの番・CoS が未読・作業中・未読の読むだけが残るものは畳まない（畳むと残っていると分からない）。
@@ -514,14 +522,14 @@ function msgStage(item) {
   const now = st ? st.turn : '';
   const followup = Boolean(st && st.why === 'followup');
   const turn = now === 'you' ? 'you' : stage === 3 || followup ? now : '';
-  return { stage, turn, workers, replies, followup };
+  return { stage, turn, workers, replies, followup, told: Boolean(st && st.why === 'tell') };
 }
 function stepsLabel(s) {
   if (s.stage < 0) return '取り下げ';
   if (s.turn === 'you') return '返事あり・あなたの番';
   if (s.turn === 'done') return '返事あり・完了';
   if (s.followup && s.turn === 'cos') return 'CoS の番・続きの指示';
-  if (s.turn === 'cos') return '返事あり・CoS の番';
+  if (s.turn === 'cos') return s.told ? '返事あり・続きあり' : '返事あり・CoS の番';
   if (s.turn === 'quiet') return '返事あり';
   return STEP_JA[s.stage] + (s.stage === 2 && s.workers.length ? `（${s.workers.map((w) => w.label || w.id).join('・')}）` : '');
 }
