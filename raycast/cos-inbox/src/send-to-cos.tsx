@@ -5,16 +5,16 @@ import {
   Icon,
   Keyboard,
   LocalStorage,
+  PopToRootType,
   Toast,
   getPreferenceValues,
-  open,
+  showHUD,
   showToast,
 } from "@raycast/api";
 import { useEffect, useState } from "react";
 import {
   Chief,
   InboxDownError,
-  itemUrl,
   listChiefs,
   pickChief,
   sendMessage,
@@ -83,14 +83,11 @@ export default function Command() {
       const item = await sendMessage(base, to, body);
       await LocalStorage.setItem(LAST_KEY, to);
       setText("");
-      toast.style = Toast.Style.Success;
-      toast.title = `${item.chief?.name ?? "CoS"} に送りました`;
-      toast.message = item.title;
-      toast.primaryAction = {
-        title: "受け箱で開く",
-        shortcut: { modifiers: ["cmd"], key: "o" },
-        onAction: () => open(itemUrl(base, item.id)),
-      };
+      // 届いたのを確かめてから閉じる（送れなかったときは、書いた文を残したまま開いておく）
+      await showHUD(`${item.chief?.name ?? "CoS"} に送りました`, {
+        clearRootSearch: true,
+        popToRootType: PopToRootType.Immediate,
+      });
     } catch (e) {
       toast.style = Toast.Style.Failure;
       toast.title =

@@ -6,7 +6,7 @@ Raycast から、cos の受け箱（`cos inbox serve`・既定 `http://127.0.0.1
 
 - **Send to Cos**: 宛先（`GET /api/chiefs` の CoS）を選び、指示を書いて ⌘↵ で送る（`POST /api/messages`）。
   - 宛先の既定は、最後に送った CoS。まだ送っていなければ設定の Default Chief（既定 `cos-hub`）。
-  - 送ると「〜に送りました」の知らせが出る。知らせの「受け箱で開く」（⌘O）で、受け箱の画面のその指示（`?item=<id>`）を開く。
+  - 送ると Raycast がすぐ閉じ、「〜に送りました」の知らせが画面の下に少し出る。送れなかったときは、書いた文を残したまま閉じない。
   - ⌘R で宛先を読み直す。「Open Inbox」で受け箱の画面を開く。
   - サーバーにつながらないときは「受け箱が動いていません」と出る。`cos inbox service status` で確かめる。
 
