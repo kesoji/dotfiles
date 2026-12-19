@@ -199,12 +199,15 @@ h2 small { font-weight: normal; color: var(--sub); }
 .reply input[type="text"], .reply textarea {
   flex: 1; min-width: 12em; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px;
 }
-.reply textarea { min-height: 4.2em; resize: vertical; }
-/* 複数行の入力欄（app.js の autoText）: 1行から始めて行が増えたら伸ばし、8行ほどで止めてスクロール */
+/* 欄は1段を全幅で使い、画像・答えるボタン・キーの案内はその下の段に並べる（同じ段に並べると長い文が細い欄に詰まる） */
+.reply textarea { flex: 1 1 100%; min-height: 4.2em; resize: vertical; }
+/* 複数行の入力欄（app.js の autoText）: 1行から始めて行が増えたら伸ばし、上限（答える欄は 17 行ほど）で止めてスクロール */
 textarea.auto, .reply textarea.auto { min-height: 0; max-height: 14em; resize: none; overflow-y: auto; line-height: 1.6; display: block; }
+.reply textarea.auto { max-height: min(28em, 55vh); }
 .btn {
   border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 6px 16px; cursor: pointer; min-height: 34px; white-space: nowrap;
 }
+.reply .btn:not(.img-btn) { padding-inline: 12px; } /* 列の幅でも「質問する」まで1段に収める */
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .btn.danger { color: var(--danger); border-color: var(--danger); }
 .btn:disabled { opacity: .45; cursor: default; }
@@ -326,6 +329,7 @@ main > .chiefs[hidden] { display: none; }
 .th-now.turn-quiet { color: var(--sub); font-weight: 400; } /* 古い読むだけで止まっているスレッド（番は出さない） */
 .reply-to { color: var(--sub); }
 .key-hint { flex: 1 1 100%; color: var(--sub); font-size: 12px; margin-top: -2px; }
+.reply .key-hint { flex: 1 1 16em; align-self: center; margin-top: 0; }
 
 /* 1行の項目（読むだけ・済んだもの・送った指示）: 1段目に CoS のタグ／作業セッションと時刻、2段目に題を全幅で（カードと同じ並び） */
 .row > summary .who { flex: 1 1 auto; min-width: 0; white-space: normal; }
