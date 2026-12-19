@@ -3213,7 +3213,7 @@ export function selfTestInbox(assert) {
       assert(mdOf('> 引用\n> 二行目\n\n本文') === '<blockquote><p>引用<br>二行目</p></blockquote><p>本文</p>', 'md: > は引用');
 
       // 既読の読むだけを薄くしてから消す（inbox-ui/fade.js の fadeTrack。画面と同じ関数を読んで試す）
-      const { FADE, fadeTrack } = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/fade.js', import.meta.url)), 'utf8')}\nreturn { FADE, fadeTrack };`)();
+      const { FADE, fadeTrack, fadeFrames } = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/fade.js', import.meta.url)), 'utf8')}\nreturn { FADE, fadeTrack, fadeFrames };`)();
       const near = (a, b) => Math.abs(a - b) < 1e-9;
       const r0 = fadeTrack({ phase: 'reading', at: 0 }, 0);
       const rHalf = fadeTrack({ phase: 'reading', at: 0 }, FADE.readMs / 2);
@@ -3226,6 +3226,9 @@ export function selfTestInbox(assert) {
       const rr0 = fadeTrack({ phase: 'reading', at: 0 }, 0, true);
       const ra = fadeTrack({ phase: 'away', at: 0, from: 1 }, FADE.awayMs / 2, true);
       assert(rr0.opacity === FADE.readMin && rr0.ms === 0 && ra.opacity === FADE.awayDim && !ra.done && fadeTrack({ phase: 'away', at: 0 }, FADE.awayMs, true).done, 'fade: 動かさない設定では、薄い濃さのまま置いてから消す');
+      // コマの offset が 0〜1 を外れると el.animate が投げて画面が描けなくなる（読み終わりの残り 0ms・1ms 未満で 200 になっていた）
+      const offs = [0, 0.4, 1, FADE.readMs].flatMap((ms) => [0.6, 1].map((cur) => fadeFrames({ opacity: 0.6, to: 0.6, ms }, cur)));
+      assert(offs.every((x) => x.total >= 1 && x.frames.every((f) => f.offset === undefined || (f.offset >= 0 && f.offset <= 1))), `fade: コマの offset は 0〜1 ${JSON.stringify(offs)}`);
       assert(FADE.readMin >= 0.5 && FADE.awayMs >= 20000 && FADE.awayMs <= 30000, 'fade: 読んでいるあいだは読めないほど薄くしない・外れてから 20〜30 秒で消える');
     }
 

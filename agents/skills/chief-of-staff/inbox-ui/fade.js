@@ -35,6 +35,15 @@ function fadeTrack(entry, now, reduced = false) {
   return { opacity: from * (1 - k), to: 0, ms: FADE.awayMs * (1 - k), done: k >= 1 };
 }
 
+// いまの濃さ cur から t（fadeTrack の返り値）へ向かうアニメーションのコマと長さ。濃さが離れていれば、先に backMs で t.opacity へ戻す。
+// offset は 0〜1 に収める（外れると el.animate が投げ、一覧の描画ごと止まる）。残り 0ms（3分より長く開いていた行の描き直し）では戻しのコマを入れない。
+function fadeFrames(t, cur) {
+  const back = Math.abs(cur - t.opacity) > 0.02 ? FADE.backMs : 0;
+  const total = Math.max(1, t.ms + back);
+  const frames = back ? [{ opacity: cur }, { opacity: t.opacity, offset: Math.min(1, back / total) }, { opacity: t.to }] : [{ opacity: t.opacity }, { opacity: t.to }];
+  return { frames, total };
+}
+
 // 画面の側。kept（Set）に、薄くなっている途中の id を持つ（app.js の state.kept。列・スレッドはこれを見て行を残す）。
 //   elOf(id)  → その項目の1行（details.row）か null
 //   onDrop(id) → 消えたあと（描き直す）
@@ -67,8 +76,7 @@ function makeFader({ kept, elOf, onDrop }) {
     const cur = el._fade ? Number(getComputedStyle(el).opacity) : t.opacity;
     if (el._fade) el._fade.cancel();
     if (reduced()) { el._fade = el.animate([{ opacity: t.opacity }, { opacity: t.opacity }], { duration: 1, fill: 'forwards' }); return; }
-    const total = Math.max(1, t.ms + (Math.abs(cur - t.opacity) > 0.02 ? FADE.backMs : 0));
-    const frames = total > t.ms ? [{ opacity: cur }, { opacity: t.opacity, offset: FADE.backMs / total }, { opacity: t.to }] : [{ opacity: t.opacity }, { opacity: t.to }];
+    const { frames, total } = fadeFrames(t, cur);
     el._fade = el.animate(frames, { duration: total, easing: 'linear', fill: 'forwards' });
   }
 
