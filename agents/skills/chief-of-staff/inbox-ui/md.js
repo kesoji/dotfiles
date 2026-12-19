@@ -37,6 +37,59 @@ function table(rows) {
   return h('div', { class: 'table-wrap' }, t);
 }
 
+// ───── コードの枠（``` の塊）: 色分けと「コピー」 ─────
+// 色分けは字句だけを見る小さなもの。言語の指定が無ければ、JSON・差分・シェルと分かるものだけ色を付け、ほかは地の色のまま。
+const CODE_LANG = { bash: 'sh', sh: 'sh', zsh: 'sh', shell: 'sh', console: 'sh', json: 'json', jsonc: 'js', diff: 'diff', patch: 'diff', sql: 'sql',
+  js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', javascript: 'js', ts: 'js', tsx: 'js', typescript: 'js', go: 'go', py: 'py', python: 'py', rb: 'py', ruby: 'py',
+  yaml: 'conf', yml: 'conf', toml: 'conf', hcl: 'conf', tf: 'conf', terraform: 'conf' };
+const SH_HEAD = /^(?:[!$]\s+)?(?:[A-Z_][A-Z0-9_]*=\S*\s+)*(?:cd|git|gh|ls|cat|cp|mv|rm|mkdir|echo|export|curl|ssh|scp|rsync|sudo|brew|open|node|npm|npx|pnpm|yarn|bun|go|make|docker|kubectl|terraform|aws|gcloud|firebase|wrangler|cf|claude|cos|ghq|herdr|devbox|launchctl|defaults|python3?|uv|pip|ruby|bundle|jq|rg|grep|sed|awk|find|chmod|source|op|rclone|tailscale|ffmpeg)(?=\s|$)/;
+const words = (s) => `\\b(?:${s.replace(/ /g, '|')})\\b`;
+const C_STR = '"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'';
+const C_NUM = '(?<![\\w.])-?\\d+(?:\\.\\d+)?(?![\\w.])';
+// 名前付きのグループがそのまま色の名前（com＝コメント・str＝文字列・key＝予約語・fn＝コマンドや項目の名前・num＝数・opt＝オプション）
+const CODE_RE = {
+  sh: `(?<com>(?<=^|\\s)#.*)|(?<str>"(?:\\\\[\\s\\S]|[^"\\\\])*"|'[^']*')|(?<num>\\$(?:\\w+|\\{[^}\\n]*\\}))|(?<key>(?<=^|[\\s;])(?:if|then|else|elif|fi|for|while|do|done|case|esac|in|function|return)(?=[\\s;]|$))|(?<fn>(?<=^[ \\t]*(?:[!$][ \\t]+)?(?:\\w+=\\S*[ \\t]+)*|[|&;(][ \\t]*)[\\w./~-]+(?![\\w./~=-]))|(?<opt>(?<=\\s)--?[A-Za-z][\\w-]*)`,
+  json: `(?<fn>"(?:\\\\.|[^"\\\\\\n])*"(?=\\s*:))|(?<str>"(?:\\\\.|[^"\\\\\\n])*")|(?<key>${words('true false null')})|(?<num>-?\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b)`,
+  js: `(?<com>\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\/)|(?<str>${C_STR}|\`(?:\\\\[\\s\\S]|[^\`\\\\])*\`)|(?<key>${words('const let var function return if else for while do switch case break continue new class extends import export from default async await try catch finally throw typeof instanceof in of null undefined true false this type interface enum as')})|(?<num>${C_NUM})|(?<fn>\\b[A-Za-z_$][\\w$]*(?=\\())`,
+  go: `(?<com>\\/\\/.*|\\/\\*[\\s\\S]*?\\*\\/)|(?<str>${C_STR}|\`[^\`]*\`)|(?<key>${words('package import func return if else for range switch case default break continue go defer select chan map struct interface type var const nil true false')})|(?<num>${C_NUM})|(?<fn>\\b[A-Za-z_]\\w*(?=\\())`,
+  py: `(?<com>#.*)|(?<str>"""[\\s\\S]*?"""|${C_STR})|(?<key>${words('def class module return if elsif elif else unless end for while in do import from require as with try except begin rescue ensure finally raise lambda yield and or not is None nil True False true false self pass')})|(?<num>${C_NUM})|(?<fn>\\b[A-Za-z_]\\w*(?=\\())`,
+  sql: `(?<com>--.*|\\/\\*[\\s\\S]*?\\*\\/)|(?<str>'(?:''|[^'])*')|(?<key>${words('select from where and or not in is null as join left right inner outer on group by order having limit offset insert into values update set delete create table index alter drop with union all distinct case when then else end like between exists asc desc SELECT FROM WHERE AND OR NOT IN IS NULL AS JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER HAVING LIMIT OFFSET INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE INDEX ALTER DROP WITH UNION ALL DISTINCT CASE WHEN THEN ELSE END LIKE BETWEEN EXISTS ASC DESC')})|(?<num>${C_NUM})|(?<fn>\\b[A-Za-z_]\\w*(?=\\())`,
+  conf: `(?<com>(?<=^|\\s)#.*)|(?<fn>(?<=^[ \\t]*(?:-[ \\t]+)?)[\\w.-]+(?=[ \\t]*[:=]))|(?<str>${C_STR})|(?<key>${words('true false null')})|(?<num>${C_NUM})`,
+  diff: '(?<com>^(?:diff |index |--- |\\+\\+\\+ ).*)|(?<fn>^@@.*)|(?<add>^\\+.*)|(?<del>^-.*)',
+};
+function codeLang(code, lang) {
+  if (lang) return CODE_LANG[lang.toLowerCase()] || null;
+  const s = code.trim();
+  if (/^(?:diff --git |@@ )/m.test(s)) return 'diff';
+  if (/^[{[]/.test(s)) { try { JSON.parse(s); return 'json'; } catch { return null; } }
+  return SH_HEAD.test(s.split('\n').find((l) => l.trim() && !/^\s*#/.test(l))?.trim() || '') ? 'sh' : null;
+}
+// 色の付いた span と地の文字の並び。つなげると必ず元の文字に戻る。
+function highlight(code, lang) {
+  const kind = codeLang(code, lang);
+  if (!kind) return [code];
+  const out = [];
+  let last = 0;
+  for (const m of code.matchAll(new RegExp(CODE_RE[kind], 'gm'))) {
+    if (!m[0]) continue;
+    if (m.index > last) out.push(code.slice(last, m.index));
+    out.push(h('span', { class: `tk-${Object.keys(m.groups).find((k) => m.groups[k] !== undefined)}`, text: m[0] }));
+    last = m.index + m[0].length;
+  }
+  if (last < code.length) out.push(code.slice(last));
+  return out;
+}
+function codeBlock(code, lang) {
+  const btn = h('button', { class: 'code-copy', type: 'button', text: 'コピー', onclick: async (e) => {
+    e.stopPropagation(); // 畳んだ本文の中で押しても、本文を開かない
+    let ok = true;
+    try { await navigator.clipboard.writeText(code); } catch { ok = false; }
+    btn.textContent = ok ? 'コピーしました' : 'コピーできませんでした';
+    setTimeout(() => { btn.textContent = 'コピー'; }, 1500);
+  } });
+  return h('div', { class: 'code-block' }, h('pre', {}, h('code', {}, highlight(code, lang))), btn);
+}
+
 // ───── Markdown（小さな部分集合。HTML は組み立てず、DOM の節だけを作る） ─────
 // GitHub へのリンク: repo（項目の GitHub のリポジトリ owner/name）が分かるときだけ、PR #123・#123・Issue #123 とコミットの SHA をリンクにする。
 // owner/name#123 は repo が無くてもリンクにする。コード（`…`・```）と、すでにリンクの中の文字はリンクにしない。
@@ -103,12 +156,12 @@ function markdownBody(src) {
   const nextNonBlank = (i) => { for (let j = i + 1; j < lines.length; j++) if (lines[j].trim()) return lines[j]; return null; };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fence = line.match(/^\s*(```|~~~)/);
+    const fence = line.match(/^\s*(```|~~~)\s*([\w+-]*)/);
     if (fence) {
       flush();
       const buf = [];
       for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) buf.push(lines[i]);
-      root.append(h('pre', {}, h('code', { text: buf.join('\n') })));
+      root.append(codeBlock(buf.join('\n'), fence[2]));
       continue;
     }
     if (/^\s*\|/.test(line)) { // 表

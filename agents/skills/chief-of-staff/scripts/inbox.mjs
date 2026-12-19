@@ -3211,6 +3211,10 @@ export function selfTestInbox(assert) {
       assert(['---', '***', '___', '- - -', '  ----'].every((x) => mdOf(`a\n\n${x}\n\nb`) === '<p>a</p><hr><p>b</p>'), 'md: ---・***・___ だけの行は横線');
       assert(!mdOf('| a | b |\n|---|---|\n| 1 | 2 |').includes('<hr>') && mdOf('| a | b |\n|---|---|\n| 1 | 2 |').includes('<th>'), 'md: 表の区切りの行は横線にしない');
       assert(mdOf('> 引用\n> 二行目\n\n本文') === '<blockquote><p>引用<br>二行目</p></blockquote><p>本文</p>', 'md: > は引用');
+      const bare = (s) => s.replace(/<button[\s\S]*?<\/button>/g, '').replace(/<[^>]+>/g, '');
+      const codes = [['', 'cd terraform\ngit log -1 --oneline\nA=1 terraform plan > "$HOME/a b" # 見る'], ['json', '{"a": [1, true, "x"]}'], ['diff', '--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y'], ['sql', "select count(*) from t where a = 'b' -- c"], ['ts', 'const a = f(1); // x'], ['yaml', 'a: 1\nb: "c"'], ['', '山田様\nお世話になっております'], ['nolang', 'if x']];
+      assert(codes.every(([l, c]) => bare(mdOf(`\`\`\`${l}\n${c}\n\`\`\``)) === c), 'md: コードの色分けは文字を変えない');
+      assert(/<span>cd<\/span> terraform\n<span>git<\/span>/.test(mdOf(`\`\`\`\n${codes[0][1]}\n\`\`\``)) && !mdOf(`\`\`\`\n${codes[6][1]}\n\`\`\``).includes('<span'), 'md: 言語の指定が無くても、シェルと分かれば色を付け、文章には付けない');
 
       // 既読の読むだけを薄くしてから消す（inbox-ui/fade.js の fadeTrack。画面と同じ関数を読んで試す）
       const { FADE, fadeTrack, fadeFrames } = new Function(`${readFileSync(fileURLToPath(new URL('../inbox-ui/fade.js', import.meta.url)), 'utf8')}\nreturn { FADE, fadeTrack, fadeFrames };`)();

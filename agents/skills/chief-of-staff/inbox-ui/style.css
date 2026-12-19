@@ -18,6 +18,11 @@
   --danger-bg: #fdf0ee;
   --ok: #18794e;
   --code: #efeee9;
+  --tk-str: #146b43;
+  --tk-key: #7b3fc4;
+  --tk-fn: #2049ad;
+  --tk-num: #9a3d08;
+  --tk-opt: #0f6674;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -36,6 +41,11 @@
     --danger-bg: #331a17;
     --ok: #5fcf9a;
     --code: #2c2c29;
+    --tk-str: #7fd3a6;
+    --tk-key: #c7adf5;
+    --tk-fn: #94b2ff;
+    --tk-num: #f0a067;
+    --tk-opt: #7ccbd8;
   }
 }
 * { box-sizing: border-box; }
@@ -146,7 +156,7 @@ h2 small { font-weight: normal; color: var(--sub); }
 .body { overflow-wrap: anywhere; }
 .body > :first-child { margin-top: 0; }
 .body > :last-child { margin-bottom: 0; }
-.body p, .body ul, .body ol, .body pre { margin: .5em 0; }
+.body p, .body ul, .body ol, .body .code-block { margin: .5em 0; }
 .body ul, .body ol { padding-left: 1.4em; }
 .body li > ul, .body li > ol { margin: .2em 0; }
 .body hr { border: 0; border-top: 1px solid var(--line); margin: .9em 0; }
@@ -154,7 +164,21 @@ h2 small { font-weight: normal; color: var(--sub); }
 .body h3, .body h4, .body h5 { font-size: 14px; margin: .9em 0 .3em; }
 .body code { background: var(--code); border-radius: 4px; padding: .05em .35em; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .body pre { background: var(--code); border-radius: 6px; padding: 8px 10px; overflow-x: auto; }
-.body pre code { background: none; padding: 0; }
+.body pre { margin: 0; }
+.body pre code { display: inline-block; background: none; padding: 0 5.5em 0 0; } /* 右の余白は、横に送りきったときに行の終わりが「コピー」に隠れないぶん */
+.code-block { position: relative; }
+.code-copy {
+  position: absolute; top: 4px; right: 4px; padding: 2px 8px; font-size: 12px; line-height: 1.5; cursor: pointer;
+  color: var(--sub); background: var(--card); border: 1px solid var(--line); border-radius: 6px;
+}
+.code-copy:hover { color: var(--ink); border-color: var(--sub); }
+.tk-com { color: var(--sub); }
+.tk-str, .tk-add { color: var(--tk-str); }
+.tk-key { color: var(--tk-key); }
+.tk-fn { color: var(--tk-fn); }
+.tk-num { color: var(--tk-num); }
+.tk-opt { color: var(--tk-opt); }
+.tk-del { color: var(--danger); }
 .body a, .links a { color: var(--accent); }
 /* 長い本文（app.js の bodyBlock）: 畳んでいるあいだは最初の約2行だけを出し、2行目の途中から下へ透明にする。
    mask で本文そのものを透かすので、カードの背景色（ライト・ダーク）がそのまま出る。 */
