@@ -340,9 +340,15 @@ function linkHref(l, repo) {
 // 手元のファイルのリンク（サーバーが file に様子を付ける）。大きすぎる・フォルダは画面で出せないので案内に替え、
 // サーバーが対応していれば（state.reveal）「Finder で開く」を添える。別の Mac の項目（id が @ で始まる）には出さない（Finder はその Mac で開く）。
 const LINK_NOTE = { big: (f) => `大きすぎて画面では出せません（${(f.size / 1048576).toFixed(1)}MB）`, dir: () => 'フォルダです', missing: () => 'ファイルがありません', other: () => '画面では出せません' };
+// 長い名前は、入りきらないときだけまん中を「…」にする（頭の側を CSS で縮め、終わりの12文字は必ず見せる）。URL は https:// を省く。全文は title
+function midText(label) {
+  const cs = [...label.replace(/^https?:\/\//, '')];
+  const cut = Math.max(0, cs.length - 12);
+  return [cut ? h('span', { class: 'mid-head', text: cs.slice(0, cut).join('') }) : null, h('span', { class: 'mid-end', text: cs.slice(cut).join('') })];
+}
 function linkItem(item, l, i) {
   const f = l.file;
-  const open = !f || f.view === 'ok' ? h('a', { href: linkHref(l, item.repo), target: '_blank', rel: 'noopener noreferrer', text: `${l.label} を開く` }) : null;
+  const open = !f || f.view === 'ok' ? h('a', { href: linkHref(l, item.repo), target: '_blank', rel: 'noopener noreferrer', title: l.label }, ...midText(l.label), h('span', { class: 'mid-end', text: ' を開く' })) : null;
   const note = open ? null : h('span', { class: 'link-note', text: `${l.label}: ${(LINK_NOTE[f.view] || LINK_NOTE.other)(f)}` });
   const canReveal = f && f.view !== 'missing' && state.reveal && !String(item.id).startsWith('@');
   const reveal = canReveal ? h('button', { type: 'button', class: 'reveal', title: 'この Mac の Finder で場所を開きます（ファイルは選んだ状態）', text: 'Finder で開く', onclick: (e) => revealLink(item, i, e.currentTarget) }) : null;

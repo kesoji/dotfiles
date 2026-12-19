@@ -174,10 +174,13 @@ h2 small { font-weight: normal; color: var(--sub); }
 .links { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 0; }
 .links a {
   border: 1px solid var(--line); border-radius: 6px; padding: 2px 10px; text-decoration: none; font-size: 13px;
+  display: inline-flex; max-width: 100%; min-width: 0; box-sizing: border-box; white-space: pre;
 }
+.mid-head { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mid-end { flex: none; }
 .links a:hover { border-color: var(--accent); }
-.link-file { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.link-note { font-size: 13px; color: var(--sub); }
+.link-file { max-width: 100%; min-width: 0; display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.link-note { min-width: 0; overflow-wrap: anywhere; font-size: 13px; color: var(--sub); }
 .links .reveal {
   border: 1px solid var(--line); border-radius: 6px; padding: 2px 10px; font-size: 13px; background: none; color: inherit; cursor: pointer;
 }
@@ -207,7 +210,7 @@ textarea.auto, .reply textarea.auto { min-height: 0; max-height: 14em; resize: n
 .btn {
   border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 6px 16px; cursor: pointer; min-height: 34px; white-space: nowrap;
 }
-.reply .btn:not(.img-btn) { padding-inline: 12px; } /* 列の幅でも「質問する」まで1段に収める */
+.reply .btn:not(.img-btn) { padding-inline: 10px; } /* 列の幅でも「質問する」まで1段に収める */
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .btn.danger { color: var(--danger); border-color: var(--danger); }
 .btn:disabled { opacity: .45; cursor: default; }
