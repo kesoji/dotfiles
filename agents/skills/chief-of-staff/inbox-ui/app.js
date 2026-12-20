@@ -1055,7 +1055,8 @@ function jumpToItem(id) {
   if (fold && !fold.open) fold.open = true; // TODO の行・構成図の吹き出しから飛んだら、そのカードを開く（toggle で覚える）
   openAncestors(el); // 吹き出しの時系列・畳んだ中にあれば、それも開く
   if (el.matches('details.row, details.tl-item')) el.open = true; // 1行の項目（読むだけ・時系列の1件）は開く
-  el.scrollIntoView({ block: el.closest('.wpop') ? 'nearest' : 'center', behavior: glide() });
+  const tall = el.getBoundingClientRect().height > innerHeight * 0.8; // 長い項目を中央に置くと題が画面の上に隠れるので、頭をそろえる
+  el.scrollIntoView({ block: el.closest('.wpop') ? 'nearest' : tall ? 'start' : 'center', behavior: glide() });
   flash(el);
   return undefined;
 }

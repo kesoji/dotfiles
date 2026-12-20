@@ -179,6 +179,7 @@ const webNotify = (() => {
     scan,
     alert,
     openFromUrl,
+    open: openTarget, // 今朝のまとめの行から項目へ移る（morning.js）
     connected() { since = Date.now(); },
     set onChange(f) { onChange = f; },
   };

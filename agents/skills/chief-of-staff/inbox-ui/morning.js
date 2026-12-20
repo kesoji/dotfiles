@@ -123,7 +123,33 @@ function lineWaitDays(l) {
   return typeof l.waitDays === 'number' ? l.waitDays : null;
 }
 
+// 行の文に書いてある受け箱の項目の id を、その項目へ移るボタンにする（文からは id を消す）。
+// 別の Mac の項目は手元では「@<name>:<id>」なので、印を外した形でも探す。いまの受け箱に無い id は文のまま残す
+const BRIEF_REF = /\b\d{8}-\d{4}-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{3}\b/g;
+function briefRefs(text) {
+  const items = [];
+  const kept = String(text || '').replace(BRIEF_REF, (id) => {
+    const x = state.items.find((i) => i.id === id) || state.items.find((i) => i.id.startsWith('@') && i.id.endsWith(`:${id}`));
+    if (!x) return id;
+    if (!items.includes(x)) items.push(x);
+    return '\u0000';
+  });
+  if (!items.length) return { text: String(text || ''), items };
+  const clean = kept
+    .replace(/(?:受け箱の?\s*)?\u0000(?:\s*[・、,]\s*\u0000)*/g, '\u0000') // 「受け箱 <id>・<id>」をまとめて1つに
+    .replace(/[（(]\s*\u0000\s*[）)]/g, '')
+    .replace(/(^|。)\s*\u0000\s*(?:。|$)/g, '$1')
+    .replace(/\s*\u0000\s*/g, '受け箱') // 文の途中（「電力は <id>」）
+    .trim();
+  return { text: clean, items };
+}
+function briefJump(x, many) {
+  const label = many ? (x.title.length > 24 ? `${x.title.slice(0, 23)}…` : x.title) : '受け箱で開く';
+  return h('button', { class: 'bl-link bl-jump', type: 'button', title: `受け箱の「${x.title}」へ移る`, 'aria-label': `受け箱の「${x.title}」へ移る`, text: `${label}${['withdrawn', 'answered'].includes(x.status) ? '（済み）' : ''} ↓`, onclick: () => webNotify.open({ id: x.id }) });
+}
+
 function briefLineEl(item, l) {
+  const ref = briefRefs(l.note);
   const r = l.result;
   const busy = state.busy.has(`${item.id}/${l.id}`);
   const days = lineWaitDays(l);
@@ -131,6 +157,7 @@ function briefLineEl(item, l) {
   const person = l.person ? h('span', { class: 'bl-person' + (late ? ' late' : ''), title: late ? `${BRIEF_LATE_DAYS}日を過ぎて返事を待っている` : '' },
     late ? h('i', { class: 'late-dot', 'aria-label': `${BRIEF_LATE_DAYS}日を過ぎている` }) : null, l.person, days !== null ? h('small', { text: days ? ` ${days}日` : ' 今日' }) : null) : null;
   const links = [
+    ...ref.items.map((x) => briefJump(x, ref.items.length > 1)),
     l.link || l.slack ? h('a', { class: 'bl-link', href: l.link || l.slack, target: '_blank', rel: 'noopener', text: l.channel === 'mail' ? 'メールで開く' : 'Slack で開く' }) : null, // link・channel の無い古いまとめは slack
     l.draft ? h('a', { class: 'bl-link draft', href: l.draft, target: '_blank', rel: 'noopener', text: '下書きを開く' }) : null,
     l.from ? h('span', { class: 'bl-carried', title: `前のまとめ（${l.from.split('/')[0]}）で「あとで」にした行`, text: '前回のあとで' }) : null,
@@ -162,7 +189,7 @@ function briefLineEl(item, l) {
   return h('li', { class: 'bl', 'data-result': r ? r.choice : '', 'data-acting': lineActs(item, l).length ? '1' : null, 'aria-busy': busy ? 'true' : null },
     h('div', { class: 'bl-main' },
       h('p', { class: 'bl-text' }, person, h('span', {}, inline(l.text, null))),
-      l.note ? h('p', { class: 'bl-note' }, inline(l.note, null)) : null,
+      ref.text ? h('p', { class: 'bl-note' }, inline(ref.text, null)) : null,
       links.length ? h('p', { class: 'bl-links' }, links) : null,
       draft),
     acts);
