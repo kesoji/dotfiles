@@ -2,6 +2,7 @@
 # chief of staff（CoS）のセッションを、いまの herdr のペインで起動する（入口は `cos chief`）。
 #
 #   cos chief [claude への追加の引数...]
+#   cos resume [claude への追加の引数...]   … この場所の CoS の、最後に動いていた会話を開き直す（cos chief --last と同じ。ID は要らない）
 #
 # - リポジトリの本体の作業ツリーで動かす（worktree の中なら注意を出す）。
 # - cwd から上へ .claude/cos.json を探し、見つかったディレクトリで起動する（サブディレクトリで見つかれば
@@ -26,6 +27,35 @@ fi
 root="$(COS_ROOT= node "$here/scripts/cos.mjs" root)"
 sub="$(COS_ROOT= node "$here/scripts/cos.mjs" root --sub)"
 cd "$root"
+
+# --last: chief.json の記録から、最後に動いていて会話ログの残っているセッションを選び、--resume <ID> に置き換える。
+# もう開いている会話は二重に開かない。
+if [ "${1:-}" = --last ]; then
+  shift
+  state="${COS_DIR:-$(cd "$main" && cd "$(git rev-parse --git-common-dir)" && pwd)/cos}"
+  sid="$(node -e '
+    const { readFileSync, readdirSync, existsSync } = require("node:fs");
+    const { join } = require("node:path");
+    const [state, sub, home] = process.argv.slice(1);
+    const die = (m) => { console.error("cos resume: " + m); process.exit(1); };
+    const file = join(!process.env.COS_DIR && sub ? join(state, "sub", encodeURIComponent(sub)) : state, "chief.json");
+    if (!existsSync(file)) die("ここには CoS の記録がありません（" + file + "）。新しく始めるなら cos chief");
+    const at = (x) => Date.parse(x.lastSeen || x.firstSeen || 0) || 0;
+    const [last] = Object.entries(JSON.parse(readFileSync(file, "utf8")).sessions || {})
+      .filter(([, x]) => x.transcript && existsSync(x.transcript))
+      .sort((a, b) => at(b[1]) - at(a[1]));
+    if (!last) die("会話ログの残っている CoS のセッションがありません。新しく始めるなら cos chief");
+    const dir = join(home, ".claude", "sessions");
+    for (const f of existsSync(dir) ? readdirSync(dir).filter((x) => x.endsWith(".json")) : []) {
+      let s;
+      try { s = JSON.parse(readFileSync(join(dir, f), "utf8")); process.kill(s.pid, 0); } catch { continue; }
+      if (s.sessionId === last[0]) die("この会話はもう開いています（pid " + s.pid + "）。そちらを終わらせてから打ってください");
+    }
+    console.error("cos resume: " + last[0] + "（最後に動いた時刻 " + new Date(at(last[1])).toLocaleString("ja-JP") + "）を開き直します");
+    console.log(last[0]);
+  ' "$state" "$sub" "$HOME")" || exit 1
+  set -- --resume "$sid" "$@"
+fi
 
 export COS_CHIEF=1
 export COS_ROOT="$root"

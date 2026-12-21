@@ -39,6 +39,7 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
 - `claude` に渡したい引数はそのまま続けて書ける（例 `cos chief --model opus`）。
 - 見張りの mod（`mod/cos-watch`。下の「見張りを mod で動かす」）を `--plugin-dir` で読み込む。読み込まないなら `COS_WATCH_MOD=0 cos chief`（今までどおり Bash の `cos watch` で見張る）。
 - herdr から `claude --resume` などで `cos chief` を通らずに CoS のセッションを開き直したときは、ユーザー全体の設定のフック（`cos reorient --hook --known-only`、matcher `resume|compact|clear`）が、chief.json に記録済みのセッションに限って要約後と同じ文脈と「`cos chief --resume <セッションID>` で開き直すと自動要約と起動のフックが入る」注意を戻す。記録に無いセッション・作業セッション・`cos chief` で起動したセッション（`COS_CHIEF=1`。chief-settings.json のフックが出すので二重にしない）では何も出さない。
+- Mac や herdr が落ちたあと: herdr は各ペインのシェルに `claude --resume <ID>` を打ち込んで会話を戻す。zshrc の `claude` 関数が、それが CoS の会話なら `cos chief --resume <ID>` に置き換える。素の claude で開いてしまったら、終わらせて `cos resume`（ID は要らない。その場所の CoS の最後の会話を開く）。
 - すでに走っている claude を CoS にするなら、`/chief-of-staff` と打つか「CoS として動いて」と言う（この場合は自動要約のしきい値と起動・要約後のフックは付かない）。
 
 ## 始めるとき・再開するとき（/clear やコンパクト化のあとも同じ）

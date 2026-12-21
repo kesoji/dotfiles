@@ -502,6 +502,19 @@ if [[ -f $HOME/.claude/local/claude ]] ; then
   alias cla="claude"
 fi
 
+# herdr は再起動のあと、各ペインのシェルに `claude --resume <ID>` を打ち込んで会話を戻す。
+# その会話が CoS（chief of staff）なら `cos chief --resume <ID>` で開く（フック・見張り・自動要約の設定が入る）。
+# それ以外の呼び方・ふつうの会話は、そのまま claude に渡す。
+function claude() {
+    if [[ $HERDR_ENV == 1 && -z $COS_CHIEF && -z $COS_WORKER_ID && $# -eq 2 && $1 == --resume && $2 != -* ]] \
+        && command -v cos >/dev/null && cos is-chief --session "$2" >/dev/null 2>&1; then
+        echo "CoS の会話なので cos chief で開きます"
+        cos chief --resume "$2"
+    else
+        command claude "$@"
+    fi
+}
+
 ## Terraform
 command -v terraform 2>/dev/null 1>&2
 if [[ $? -ne 0 ]] ; then
