@@ -782,7 +782,9 @@ main > .chiefs[hidden] { display: none; }
 @supports (anchor-name: --a) {
   /* 高さは「押した行の下（か上）の空き」に収める（max-height の % は position-area の枠が基準）。収まらない長い本文は吹き出しの中の1本のスクロールで読む。
      下と上の空きの広いほうに出す（most-block-size）。空きに収めるので、はみ出して届かないことは無い */
-  .wpop { position-anchor: --wpop; inset: auto; margin: 6px 0; position-area: block-end span-inline-end; max-height: min(var(--wp-max-h), calc(100% - 12px)); position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; position-try-order: most-block-size; }
+  .wpop { position-anchor: --wpop; inset: auto; margin: 6px 0; position-area: block-end span-inline-end; max-height: min(var(--wp-max-h), calc(100% - 12px));
+    min-height: calc-size(fit-content, min(size, 200px)); /* 空きがこれより狭い側では入らない扱いになり、反対側へ移る（前に開いた向きが残って潰れるのを防ぐ） */
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; position-try-order: most-block-size; }
 }
 /* 窓が低いとき（行の上下どちらも空きが小さい）は、行に付けず窓の中いっぱいに出す。頭（固定）で半分が埋まって本文が読めなくなるのを避ける */
 @media (min-width: 641px) and (max-height: 600px) {
