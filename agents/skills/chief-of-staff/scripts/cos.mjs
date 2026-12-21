@@ -3737,19 +3737,33 @@ function cmdCheck(argv) {
 // 作業セッションの git の状態（cos close と、見張りの自動の片付けで共有）。
 // dirty: 自分の worktree の git status --porcelain（作業ツリーが無く確かめられなければ null）。
 // hasBranch・merged・pushed は where が worktree のときだけ意味がある（ほかは hasBranch false・merged true・pushed null）。
-// merged: ブランチが HEAD にマージ済み（ブランチが無ければ true）。pushed: マージされていないが中身を含むリモートのブランチ名。
+// merged: ブランチが HEAD にマージ済み（ブランチが無ければ true）。cherry: ハッシュは違うが中身（パッチ）が全部 HEAD に入っている
+// （取り込んだあと main を載せ直してハッシュが変わったとき。git cherry の行が全部「-」。merged も true にする）。pushed: マージされていないが中身を含むリモートのブランチ名。
 // GitHub でマージする PR（cos land で取り込まないもの）は、中身がリモートにあればマージ済みと同じに片付けてよい。
 // fetched: 渡すと、同じ git ディレクトリでは fetch を1回だけにする（見張りが一度に何件も試すとき）。
 function workerGitState(ctx, w, { log = console.log, fetched = null } = {}) {
   let hasBranch = false;
   let merged = true;
   let pushed = null;
+  let cherry = false;
   let dirty = null;
   if (hasOwnWorktree(w) && existsSync(w.cwd)) dirty = git(['status', '--porcelain'], w.cwd);
   if (w.where === 'worktree') {
     const gdir = gitDirOf(ctx, w);
     hasBranch = gitOk(['show-ref', '--verify', '--quiet', `refs/heads/${w.branch}`], gdir);
     merged = !hasBranch || gitOk(['merge-base', '--is-ancestor', w.branch, 'HEAD'], gdir);
+    if (!merged) {
+      // 取り込んだあとに HEAD を載せ直す（push の前に origin の上へ rebase する）と、ハッシュが変わって ancestor では見つからない。
+      // パッチが全部 HEAD にあれば（git cherry が「-」だけ）マージ済みと同じ。
+      // 空のコミットどうしは git cherry で同じとみなされるので、分かれ目からの差分が空のブランチはここでは片付けない。
+      const c = gitTry(['cherry', 'HEAD', w.branch], gdir);
+      const lines = c.ok ? c.out.split('\n').filter(Boolean) : [];
+      const hasDiff = !gitOk(['diff', '--quiet', `HEAD...${w.branch}`], gdir);
+      if (hasDiff && lines.length && lines.every((l) => l.startsWith('-'))) {
+        merged = true;
+        cherry = true;
+      }
+    }
     if (!merged) {
       if (!fetched?.has(gdir)) {
         fetched?.add(gdir);
@@ -3771,7 +3785,7 @@ function workerGitState(ctx, w, { log = console.log, fetched = null } = {}) {
       }
     }
   }
-  return { hasBranch, merged, pushed, dirty };
+  return { hasBranch, merged, pushed, cherry, dirty };
 }
 
 // その依頼の後始末（teardownFor）。--repo の依頼は、ハブの cos.json の repos のうち同じ本体を指す項目と、対象の cos.json を読む
@@ -3879,6 +3893,7 @@ function cmdClose(argv) {
   const { pushed } = st;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'close');
   if (pushed) console.log(`push 済み（${pushed}）なので片付けました`);
+  if (st.cherry) console.log('中身は HEAD に入っている（載せ直しでハッシュが違うだけ）ので片付けました');
   console.log(`片付けました: ${id}（控え ${archive}）`);
   // 後始末の結果は片付けの出力の最後に1行（締め忘れの知らせはその後＝いつも最後）
   if (teardown) console.log(teardown.line);
@@ -6643,6 +6658,17 @@ function selfTestLand(assert) {
       assert(via(p) === 'pushed' && workerGitState(ctx, p, quiet).pushed === 'origin/cos/p', 'auto-close: 一時リポジトリで push 済みを片付ける');
       assert(via(d) === null && workerGitState(ctx, d, quiet).dirty.includes('x.txt'), 'auto-close: 一時リポジトリで未コミットありは確認依頼のまま');
       assert(via(n) === null, 'auto-close: 一時リポジトリでマージも push もされていなければ確認依頼のまま');
+      {
+        const c = join(tmp, 'c');
+        g(top, 'worktree', 'add', '-q', '-b', 'cos/c', c);
+        writeFileSync(join(c, 'c.txt'), 'c');
+        g(c, 'add', 'c.txt');
+        g(c, 'commit', '-q', '-m', 'c');
+        g(top, 'commit', '-q', '--allow-empty', '-m', 'other');
+        g(top, 'cherry-pick', 'cos/c');
+        const st = workerGitState(ctx, { id: 'c', where: 'worktree', branch: 'cos/c', cwd: c }, quiet);
+        assert(st.merged && st.cherry && !st.pushed, 'close: 載せ直しでハッシュが違っても、パッチが HEAD にあればマージ済み');
+      }
       assert(via({ ...m, where: 'detached' }) === null, 'auto-close: 一時リポジトリで detached は確認依頼のまま');
       // 確認依頼を出し済みの作業セッション: push 済みなら片付けの対象で、未対応の確認依頼を取り下げる／未コミットありは残す
       {
