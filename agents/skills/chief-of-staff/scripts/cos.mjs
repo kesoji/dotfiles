@@ -85,6 +85,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -1250,6 +1251,39 @@ function textOf(c) {
   if (typeof c === 'string') return c;
   if (Array.isArray(c)) return c.filter((x) => x?.type === 'text').map((x) => x.text).join('\n');
   return '';
+}
+
+// 作業セッションの会話ログの行（entries）から、sinceMs より後にユーザーがペインに直接打った発言だけを返す（{ t, text }・古い順）。
+// cos send・cos spawn が入れた文も会話ログではユーザーの発言と同じ形になるので、台帳の側と照らして外す:
+// - own: CoS が入れたと文だけで分かるもの（最初の指示・msg-NN.md を読ませる一文。どちらも依頼ごとのパスが入る）
+// - sends: 出来事の記録の kind 'sent'（{ at, text }）。1件につき、同じ文の発言を1つだけ外す（順番待ちに入ると、読まれるまで
+//   時刻がずれるので1時間まで見る）。text の無い古い記録は、送った時刻から2秒以内のいちばん近い発言を1つだけ外す。
+// 貼り付けの印（<pasted_content>）は、複数行の cos send にも付くので、外してから比べる。
+export function directUtterances(entries, { sinceMs, own = [], sends = [] }) {
+  const flat = (t) => t.replace(/<\/?pasted_content[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const ownSet = new Set(own.map(flat));
+  let us = humanUtterances(entries.filter((o) => o && !o.isSidechain), 0, Infinity)
+    .map((u) => ({ t: u.t, text: flat(u.text) }))
+    .filter((u) => u.text && !ownSet.has(u.text));
+  // 本文のある記録を先に照らす（古い記録の時刻だけの照合に、別の記録の文を取らせない）
+  for (const s of [...sends].sort((a, b) => Boolean(b.text) - Boolean(a.text))) {
+    const at = Date.parse(s.at);
+    const hit = us
+      .filter((u) => (s.text ? u.text === flat(s.text) && u.t > at - 60_000 && u.t < at + 3600_000 : Math.abs(u.t - at) < 2000))
+      .sort((a, b) => Math.abs(a.t - at) - Math.abs(b.t - at))[0];
+    if (hit) us = us.filter((u) => u !== hit);
+  }
+  return us.filter((u) => u.t > sinceMs);
+}
+
+// 直接の発言があるときの注意の1行（無ければ null）。最後の1件を先頭 60 字で出す。
+export function directSpeechLine(id, us) {
+  if (!us.length) return null;
+  const u = us.at(-1);
+  const chars = [...u.text];
+  const d = new Date(u.t);
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `${id} にユーザーが直接書いています: 『${chars.slice(0, 60).join('')}${chars.length > 60 ? '…' : ''}』（${hm}${us.length > 1 ? `・ほかに ${us.length - 1} 件` : ''}）。もう答えていないか確かめて`;
 }
 
 // 訂正・問い直しらしい発言（下書きで ★ を付けて目立たせるだけ。判断は CoS がする）。
@@ -2779,7 +2813,8 @@ function cmdSend(argv) {
     if (e.code === 'agent_blocked') die(`${w.agent} は承認や質問の画面で止まっています。cos read ${id} で内容を見て、ユーザーに伝えてください（CoS は答えない）`);
     throw e;
   }
-  logEvent(ctx, { id, kind: 'sent', file: opt.file ? text : undefined });
+  // text は、会話ログの発言から CoS の送った文を外すのに使う（directUtterances）
+  logEvent(ctx, { id, kind: 'sent', ...(opt.file ? { file: text } : { text }) });
   // 「質問」のまま放置された作業セッションの検出（detectStalled）が、答えを送ったかを見る
   setWorker(ctx, id, { lastSendAt: now() });
   noteChiefSession(ctx, chiefSessionFromEnv(), 'send');
@@ -3724,6 +3759,12 @@ function claudeHome() {
   return process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
 }
 
+// cwd で動いた Claude Code の会話ログのファイル（/clear などで複数になりうる）。
+function transcriptsIn(cwd) {
+  const pdir = join(claudeHome(), 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+  return (existsSync(pdir) ? readdirSync(pdir) : []).filter((f) => f.endsWith('.jsonl')).map((f) => join(pdir, f));
+}
+
 // 作業セッション（Claude Code）自身の Claude-Session。動いているあいだは ~/.claude/sessions/*.json の
 // bridgeSessionId（cwd が作業ツリーのもの）、終わっていても作業ツリーの会話ログの帰属の指示から拾う。
 function workerSessions(w) {
@@ -3740,12 +3781,34 @@ function workerSessions(w) {
       // 書きかけ・別の形のファイルは飛ばす
     }
   }
-  const pdir = join(home, 'projects', w.cwd.replace(/[^A-Za-z0-9]/g, '-'));
-  for (const f of existsSync(pdir) ? readdirSync(pdir) : []) {
-    if (!f.endsWith('.jsonl')) continue;
-    for (const s of ownSessionsInTranscript(readFileSync(join(pdir, f), 'utf8'))) own.add(s);
+  for (const f of transcriptsIn(w.cwd)) {
+    for (const s of ownSessionsInTranscript(readFileSync(f, 'utf8'))) own.add(s);
   }
   return own;
+}
+
+// cos ask / review / todo --worker: 報告書の最後の更新より後に、ユーザーが作業セッションのペインに直接書いていれば、注意の1行を返す。
+// 気づくための添え物なので、会話ログが無い・読めないときは黙って null（項目の作成を止めない）。
+function directSpeechNotice(ctx, w) {
+  try {
+    const sinceMs = Date.parse(readReport(w).mtime ?? '');
+    if (w.kind !== 'claude' || !w.cwd || Number.isNaN(sinceMs)) return null;
+    // 報告書より後に書かれていないログは開かない。サブディレクトリで起動した作業セッションのログは、その場所の名前で置かれる。
+    const files = transcriptsIn(w.sub ? join(w.cwd, w.sub) : w.cwd).filter((f) => statSync(f).mtimeMs > sinceMs);
+    const entries = files.flatMap((f) => {
+      try {
+        return readHumanEntries(f).entries;
+      } catch {
+        return [];
+      }
+    });
+    if (!entries.length) return null;
+    const sent = readEventsSoft(ctx).filter((e) => e.id === w.id && e.kind === 'sent');
+    const own = [firstPrompt(w), ...sent.map((e) => e.file).filter(Boolean)];
+    return directSpeechLine(w.id, directUtterances(entries, { sinceMs, own, sends: sent.filter((e) => !e.file) }));
+  } catch {
+    return null;
+  }
 }
 
 // cos check の本体。返すのは { warns, info }。台帳・作業ツリーは変えない（defaultBase の fetch だけする）。
@@ -5396,6 +5459,8 @@ ${show(hits)}
   inboxGuard(() => {
     const chief = chiefOf(ctx);
     const w = opt.worker ? readLedger(ctx).workers[opt.worker] ?? null : null;
+    const direct = w && kind !== 'tell' ? directSpeechNotice(ctx, w) : null;
+    if (direct) console.error(direct);
     const before = listItems(dir).items;
     // 元の指示（スレッド）: 明示（--reply-to）が先。無ければ、作業セッションに記録された指示（cos spawn --reply-to）を継ぐ。
     let replyTo = opt['reply-to'] ?? null;
@@ -7474,6 +7539,61 @@ function selfTestReadLines(assert) {
   }
 }
 
+// cos ask / review / todo --worker の「直接書いています」: 数える発言・数えない文・文面・会話ログの読み取り（文はすべて作り物）。
+function selfTestDirectSpeech(assert) {
+  const T = Date.parse('2026-11-08T12:00:00.000Z');
+  const iso = (sec) => new Date(T + sec * 1000).toISOString();
+  const say = (sec, content, more = {}) => ({ type: 'user', origin: { kind: 'human' }, timestamp: iso(sec), message: { content }, ...more });
+  const queued = (sec, prompt) => ({ type: 'attachment', timestamp: iso(sec), attachment: { type: 'queued_command', origin: { kind: 'human' }, timestamp: iso(sec), prompt } });
+  const got = (entries, o = {}) => directUtterances(entries, { sinceMs: T, ...o }).map((u) => u.text).join('|');
+  assert(got([say(-10, '前の発言'), say(10, '青に\nする'), queued(20, '途中の発言')]) === '青に する|途中の発言', 'direct-speech: 報告書の更新より後の発言だけ');
+  assert(got([
+    say(1, [{ type: 'tool_result', content: '出力' }]),
+    say(2, 'フックの文', { isMeta: true, origin: undefined }),
+    say(3, '<task-notification>x</task-notification>'),
+    say(4, '<command-name>/x</command-name>'),
+    say(5, '要約の続き', { isCompactSummary: true }),
+    say(6, 'サブエージェントの文', { isSidechain: true }),
+    say(7, '別のセッションの文', { origin: { kind: 'peer' } }),
+    null,
+  ]) === '', 'direct-speech: ツールの結果・フック・差し込み・要約・サブエージェントは数えない');
+  const own = ['依頼書 /x/brief.md を読む', '/x/msg-01.md を読む'];
+  assert(got([say(1, own[0]), queued(2, own[1]), say(3, '本物')], { own }) === '本物', 'direct-speech: 最初の指示と msg-NN の一文は外す');
+  const sends = [{ at: iso(10), text: '緑で\n進めて' }];
+  assert(got([say(9.9, '<pasted_content id="a1">\n緑で\n進めて\n</pasted_content id="a1">')], { sends }) === '', 'direct-speech: 貼り付けの印が付いた cos send も外す');
+  assert(got([say(9.9, '緑で 進めて'), say(10.5, 'やっぱり赤')], { sends }) === 'やっぱり赤', 'direct-speech: cos send の直後の本物は残す');
+  assert(got([queued(900, '緑で 進めて')], { sends }) === '', 'direct-speech: 順番待ちで遅れて読まれた cos send も外す');
+  assert(got([say(9.9, '緑で 進めて'), say(600, '緑で 進めて')], { sends }) === '緑で 進めて', 'direct-speech: 送信1件で外すのは1つだけ');
+  const old = [{ at: iso(10) }];
+  assert(got([say(9.95, '古い記録の送信'), say(11, '本物')], { sends: old }) === '本物', 'direct-speech: 本文の無い古い記録は、いちばん近い1つだけ外す');
+  assert(got([say(15, '本物')], { sends: old }) === '本物', 'direct-speech: 古い記録でも、離れた発言は外さない');
+  const hm = `${String(new Date(T).getHours()).padStart(2, '0')}:${String(new Date(T).getMinutes()).padStart(2, '0')}`;
+  assert(directSpeechLine('w1', []) === null, 'direct-speech: 発言が無ければ出さない');
+  assert(directSpeechLine('w1', [{ t: T, text: '𠮷'.repeat(60) }]) === `w1 にユーザーが直接書いています: 『${'𠮷'.repeat(60)}』（${hm}）。もう答えていないか確かめて`, 'direct-speech: 60 字ちょうどは切らない');
+  assert(directSpeechLine('w1', [{ t: T - 1, text: '前' }, { t: T, text: 'あ'.repeat(61) }]) === `w1 にユーザーが直接書いています: 『${'あ'.repeat(60)}…』（${hm}・ほかに 1 件）。もう答えていないか確かめて`, 'direct-speech: 60 字で切り、最後の1件と件数を出す');
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-direct-'));
+  const prev = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.CLAUDE_CONFIG_DIR = tmp;
+    const w = { id: 'w1', kind: 'claude', cwd: '/x/w1', sub: 'a', brief: '/x/brief.md', report: join(tmp, 'report.md') };
+    const ctx = { eventsFile: join(tmp, 'events.jsonl') };
+    assert(directSpeechNotice(ctx, w) === null, 'direct-speech: 報告書が無ければ何も出さない');
+    writeFileSync(w.report, '状態: 質問\n');
+    utimesSync(w.report, new Date(T), new Date(T));
+    assert(directSpeechNotice(ctx, w) === null, 'direct-speech: 会話ログが無ければ何も出さない');
+    const pdir = join(tmp, 'projects', '-x-w1-a');
+    mkdirSync(pdir, { recursive: true });
+    writeFileSync(join(pdir, 's1.jsonl'), '{"origin":{"kind":"human"}\n壊れた "human" の行\n');
+    assert(directSpeechNotice(ctx, w) === null, 'direct-speech: 壊れた行だけなら何も出さない');
+    appendFileSync(join(pdir, 's1.jsonl'), `${JSON.stringify(say(5, '青にする'))}\n{"human"`);
+    assert(directSpeechNotice(ctx, w)?.includes('『青にする』'), 'direct-speech: 壊れた行を飛ばして読む（サブディレクトリで起動した分）');
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prev;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function selfTestRetroInbox(assert) {
   const tmp = mkdtempSync(join(tmpdir(), 'cos-retro-inbox-selftest-'));
   try {
@@ -7604,6 +7724,7 @@ async function selfTest() {
   selfTestPendingHook(assert);
   selfTestPeriodic(assert);
   selfTestReadLines(assert);
+  selfTestDirectSpeech(assert);
   selfTestRetroInbox(assert);
   selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
