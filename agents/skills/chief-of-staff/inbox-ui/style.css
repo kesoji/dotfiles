@@ -424,6 +424,8 @@ main > .chiefs[hidden] { display: none; }
   --st-alive: var(--ok);          /* 見張り中の心臓 */
   --st-sleep: var(--tell);        /* 眠っている */
   --st-work: var(--ok);           /* 作業中のメンバー */
+  --st-turn: var(--ok);           /* ターン終了・報告書は進行中（作業中と同じ色の輪。塗らない＝動いているとは言い切らない） */
+  --st-stall: var(--danger);      /* 止まった疑い（放置と同じ色の輪） */
   --st-wait: var(--ask);          /* 質問・承認待ち */
   --st-done: var(--review);       /* 完了（取り込み待ち） */
   --st-stale: var(--danger);      /* 完了のまま放置 */
@@ -577,7 +579,7 @@ main > .chiefs[hidden] { display: none; }
 .mt-fold[open] > summary::before { content: "▾ "; }
 .mt-fold > summary:hover { color: var(--ink); border-color: var(--sub); }
 .mt-fold > .mt-roots { margin-top: var(--mt-gap); padding-left: var(--mt-indent); }
-.mt-loose { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; width: max-content; max-width: 100%; font-size: 12px; color: var(--sub); background: var(--bg); padding-right: 4px; }
+.mt-loose { position: relative; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; width: fit-content; max-width: 100%; font-size: 12px; color: var(--sub); background: var(--bg); padding-right: 4px; }
 
 /* 指示の行（.mn）: 番の札・本文の1行目・作業セッションの札・段階のバーと経過。押すと吹き出し */
 .mn {
@@ -628,8 +630,8 @@ main > .chiefs[hidden] { display: none; }
 .wchip .wc-state { flex: none; color: var(--k); font-size: 11px; font-weight: 700; }
 .wchip.pending .wc-state { color: var(--st-wait); }
 .wchip.big { font-size: 12px; padding: 1px 8px; }
-.k-work { --k: var(--st-work); } .k-wait { --k: var(--st-wait); } .k-done { --k: var(--st-done); } .k-stale { --k: var(--st-stale); } .k-idle { --k: var(--st-idle); }
-.wchip.k-idle .led, .lb-legend .k-idle .led { background: transparent; border: 1.5px solid var(--k); }
+.k-work { --k: var(--st-work); } .k-turn { --k: var(--st-turn); } .k-stall { --k: var(--st-stall); } .k-wait { --k: var(--st-wait); } .k-done { --k: var(--st-done); } .k-stale { --k: var(--st-stale); } .k-idle { --k: var(--st-idle); }
+.lb-legend :is(.k-idle, .k-turn, .k-stall) .led, .wchip:is(.k-idle, .k-turn, .k-stall) .led { background: transparent; border: 1.5px solid var(--k); }
 .wchip.k-idle { color: var(--sub); }
 .lb-legend { justify-content: flex-end; gap: 4px 14px; margin: 0 2px 2px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 4px 0; font-size: 11.5px; color: var(--sub); }
@@ -797,8 +799,8 @@ main > .chiefs[hidden] { display: none; }
 .wp-title { margin: 2px 0 0; font-size: 14.5px; line-height: 1.4; overflow-wrap: anywhere; }
 .wp-state { --k: var(--st-idle); margin: 3px 0 0; font-size: 12px; color: var(--sub); display: flex; align-items: center; gap: 6px; }
 .wp-state .led { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--k); }
-.wp-state.k-work { --k: var(--st-work); } .wp-state.k-wait { --k: var(--st-wait); } .wp-state.k-done { --k: var(--st-done); } .wp-state.k-stale { --k: var(--st-stale); }
-.wp-state.k-idle .led { background: transparent; border: 1.5px solid var(--k); }
+.wp-state.k-work { --k: var(--st-work); } .wp-state.k-turn { --k: var(--st-turn); } .wp-state.k-stall { --k: var(--st-stall); } .wp-state.k-wait { --k: var(--st-wait); } .wp-state.k-done { --k: var(--st-done); } .wp-state.k-stale { --k: var(--st-stale); }
+.wp-state:is(.k-idle, .k-turn, .k-stall) .led { background: transparent; border: 1.5px solid var(--k); }
 .wp-acts { flex: none; display: flex; align-items: center; gap: 8px; }
 .wp-acts .reply-btn { padding: 3px 12px; font-size: 13px; }
 .wp-x { flex: none; width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 50%; background: var(--card); color: var(--sub); font-size: 16px; line-height: 1; cursor: pointer; }
@@ -808,6 +810,8 @@ main > .chiefs[hidden] { display: none; }
 .wp-sum > .body, .wp-sum > .fold { padding-left: 10px; border-left: 3px solid var(--line); }
 .wp-pending { margin: 0; padding: 6px 10px; border-radius: 6px; font-weight: 600; color: var(--st-wait); background: color-mix(in srgb, var(--st-wait) 12%, transparent); }
 .wp-full { justify-self: start; font-size: 12.5px; }
+.wp-prog { min-width: 0; overflow-wrap: anywhere; }
+.wp-upd { color: var(--sub); font-size: 12.5px; }
 .wpop:has(.wp-list[hidden]):has(.wp-foot:empty) .wp-sum { padding-bottom: 12px; } /* 下に何も無いときに、リンクが枠に付かないように */
 .wp-sent { margin: 10px 12px 0; padding: 6px 10px; border-radius: 6px; font-size: 13px; color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); display: grid; gap: 2px; }
 .wp-sent[hidden] { display: none; }

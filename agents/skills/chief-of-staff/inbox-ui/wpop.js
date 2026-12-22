@@ -74,7 +74,7 @@ const wpop = (() => {
       h('div', { class: 'wp-titles' },
         h('p', { class: 'wp-who' }, chiefTag(c.name), h('b', { text: ` / ${w.id}` }), w.label && w.label !== w.id ? `「${w.label}」` : null),
         h('h3', { id: 'wpop-title', class: 'wp-title', text: w.title || w.label || w.id }),
-        h('p', { class: `wp-state k-${k}` }, h('i', { class: 'led', 'aria-hidden': 'true' }), `${KIND_STATUS_JA[k]}・${workerStateText(w, { pending: false })}`)),
+        h('p', { class: `wp-state k-${k}` }, h('i', { class: 'led', 'aria-hidden': 'true' }), turnOver(k) ? `${KIND_STATUS_JA[k]}${w.direct ? '・ユーザーが直接やり取り中' : ''}` : `${KIND_STATUS_JA[k]}・${workerStateText(w, { pending: false })}`)),
       closeBtn());
     paintSummary(c, w);
     // 前に出していて、いま無くなった項目＝答えた（か取り下げられた）
@@ -94,24 +94,31 @@ const wpop = (() => {
     list.hidden = !entries.length;
     footSig = '';
     foot.replaceChildren(...[
-      // CoS の報告待ちのあいだは「手の要る件はありません」を出さない（放っておいてよいと読めるので）
-      entries.length || w.reportPending != null ? null : h('p', { class: 'wp-none', text: '手の要る件はありません。' }),
+      // CoS の報告待ち・止まった疑いのあいだは「手の要る件はありません」を出さない（放っておいてよいと読めるので）
+      entries.length || w.reportPending != null || k === 'stall' ? null : h('p', { class: 'wp-none', text: '手の要る件はありません。' }),
       tells.length ? h('div', { class: 'wp-tells' }, h('span', { class: 'wp-l', text: '読むだけ:' }),
         tells.map((x) => h('button', { class: 'jump', type: 'button', text: x.title, title: '開いて読む（開くと既読）', onclick: () => jumpFromPop(x.id) }))) : null,
     ].filter(Boolean));
   }
   const closeBtn = () => h('button', { class: 'wp-x', type: 'button', 'aria-label': '閉じる', title: '閉じる（Esc）', text: '×', onclick: () => el.hidePopover() });
 
+  // ターンは終わったが報告書は「進行中」（止まった疑いも）。頭の状態の文を短くし、要約のかわりに進捗の最後の1件と、報告書を最後に書いてからの時間を出す
+  const turnOver = (k) => k === 'turn' || k === 'stall';
+
   // 報告書の要約（完了・中断・質問は「## 要約」、進行中は「## 進捗」の最後の数行）・CoS の報告待ち・報告書の全文へのリンク。
   // 中身が変わったときだけ作り直す（開いた要約が自動更新で閉じないように）
   function paintSummary(c, w) {
     const pend = pendingText(w);
-    const sig = JSON.stringify([cur.key, w.summary || '', pend, Boolean(w.reportPath)]);
+    const over = turnOver(workerKind(w));
+    const upd = over && w.reportUpdated ? `報告書の更新は${ago(w.reportUpdated)}` : '';
+    const text = over && w.progress !== undefined ? w.progress || '' : w.summary || ''; // progress を返さない古い版の Mac の CoS は要約のまま
+    const sig = JSON.stringify([cur.key, text, over, upd, pend, Boolean(w.reportPath)]);
     if (sig === sumSig) return;
     sumSig = sig;
     sum.replaceChildren(...[
       pend ? h('p', { class: 'wp-pending', role: 'status', text: `${pend}。報告書は「完了」ですが、CoS はまだ受け箱にこの結果を出していません。` }) : null,
-      w.summary ? bodyBlock({ id: `wsum:${cur.key}`, body: w.summary, repo: null }) : null,
+      text ? h('div', { class: 'wp-prog' }, bodyBlock({ id: `wsum:${cur.key}`, body: text, repo: null })) : over ? h('p', { class: 'wp-upd', text: '進捗はまだ書かれていません' }) : null,
+      upd ? h('span', { class: 'wp-upd', text: upd }) : null,
       w.reportPath ? h('a', { class: 'wp-full', href: reportHref(c, w), target: '_blank', rel: 'noopener noreferrer', text: '報告書の全文を開く' }) : null,
     ].filter(Boolean));
     sum.hidden = !sum.childElementCount;

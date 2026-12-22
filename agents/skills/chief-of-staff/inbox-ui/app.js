@@ -787,14 +787,7 @@ function msgTurn(item) {
 const WORKER_STATUS = { working: '作業中', idle: 'ターン終了', done: 'ターン終了', blocked: '承認待ち', gone: 'いない' };
 const workerStatusText = (w) => (w.state !== 'running' ? w.state : (WORKER_STATUS[w.status] || w.status || '?'));
 const staleDays = (w) => (w.staleDone != null ? Math.floor(w.staleDone / 86400000) : null);
-// 作業セッションの種別: stale＝完了のまま放置（取り込み待ちが長い）、wait＝質問・承認待ち、done＝報告書が「完了」（CoS の取り込み待ち）、work＝作業中、他は空（待機）
-function workerKind(w) {
-  if (w.staleDone != null) return 'stale';
-  if (w.report === '質問' || w.status === 'blocked') return 'wait';
-  if (w.report === '完了') return 'done';
-  if (w.state === 'running' && w.status === 'working') return 'work';
-  return '';
-}
+// 作業セッションの種別（workerKind）は wkind.js
 // CoS の報告待ち（報告書が「完了」になってから reportPendingMin 分、CoS がこの作業セッションの項目を受け箱に出していない）の文。でなければ ''
 function pendingText(w) {
   if (w.reportPending == null) return '';

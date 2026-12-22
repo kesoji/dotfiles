@@ -296,6 +296,24 @@ export function reportSummary(text, state, { max = 3000, headLines = 12, progres
   return [...out].length > max ? `${[...out].slice(0, max).join('').trimEnd()}…` : out;
 }
 
+// 報告書の「## 進捗」の最後の1件（画面のポップアップ用。GET /api/chiefs の workers[].progress）。
+// 最後の箇条書きの行から終わりまで（折り返した続きの行は1行につなぐ）。箇条書きが無ければ最後の1行。節が無い・空なら null。
+export function reportProgressLast(text, { max = 300 } = {}) {
+  const lines = (recordSection(text ?? '', '進捗') ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  const bullet = /^(?:[-*+]|\d+[.)])\s+/;
+  const at = lines.findLastIndex((l) => bullet.test(l));
+  const out = lines.slice(at < 0 ? -1 : at).join(' ').replace(bullet, '');
+  return [...out].length > max ? `${[...out].slice(0, max).join('').trimEnd()}…` : out;
+}
+
+// 見張りが、いまの止まり（lastSeen.seq）で stalled を出したか（台帳の stallNotified）。detectStalled の判定をやり直さず、出した印だけを見る。
+// ユーザーが直接やり取りしている作業セッション（direct）は、見張りも知らせないので数えない。
+export function stallMarked(w) {
+  const ls = w.lastSeen;
+  return Boolean(ls && !w.direct && (ls.status === 'idle' || ls.status === 'done') && w.stallNotified === String(ls.seq));
+}
+
 // CoS の報告待ち＝報告書が「完了」になってから min 分以上たち、その CoS が受け箱にこの作業セッションの項目（--worker）を
 // 完了の後（1分の余裕を見る）に出していない。たっていれば経過（ms）、でなければ null。取り下げた項目は数えない。
 export function reportPendingMs({ report, doneMs, nowMs, min, items, chiefDir, worker }) {
@@ -5280,6 +5298,10 @@ function chiefStatusFor(c, { items = [] } = {}) {
       // 画面のポップアップが、CoS の報告を待たずに結果を読めるように（全文は GET /api/chiefs/report）
       const summary = reportSummary(rep.text, rep.state);
       if (summary) row.summary = summary;
+      if (rep.state === '進行中') {
+        row.progress = reportProgressLast(rep.text);
+        if (stallMarked(w)) row.stalled = true;
+      }
       if (rep.text != null) row.reportPath = w.report;
       if (rep.state === '完了') {
         const doneMs = doneSinceMs({ id: w.id, createdAt: w.createdAt, events, reportMtimeMs: rep.mtime ? Date.parse(rep.mtime) : null });
@@ -7758,6 +7780,21 @@ async function selfTest() {
     assert(reportSummary('# 報告書\n状態: 完了\n\n## 要約\n\n## 検証\nok\n', '完了') === '## 要約\n\n## 検証\nok', 'reportSummary: 要約が空なら頭の数行');
     assert(reportSummary(rpt('着手前'), '着手前') === null && reportSummary(null, '完了') === null && reportSummary('# x\n状態: 進行中\n', '進行中') === null, 'reportSummary: 着手前・読めない・進捗なしは null');
     assert(reportSummary(`## 要約\n${'あ'.repeat(30)}`, '完了', { max: 10 }) === `${'あ'.repeat(10)}…`, 'reportSummary: 長ければ切る');
+    assert(reportProgressLast(rpt('進行中')) === '5', 'reportProgressLast: 進捗の最後の1件（記号は除く）');
+    assert(reportProgressLast('## 進捗\n- 1\n- 変換を始めた。\n  残り 3 本\n\n## 検証\nok\n') === '変換を始めた。 残り 3 本' && reportProgressLast('## 進捗\n始めた\n変換中\n') === '変換中', 'reportProgressLast: 続きの行はつなぐ・箇条書きでなければ最後の1行');
+    assert(reportProgressLast('# x\n状態: 進行中\n') === null && reportProgressLast('## 進捗\n\n## 検証\nok\n') === null && reportProgressLast(null) === null, 'reportProgressLast: 進捗の節が無い・空・読めないは null');
+    assert(reportProgressLast(`## 進捗\n- ${'あ'.repeat(30)}`, { max: 10 }) === `${'あ'.repeat(10)}…`, 'reportProgressLast: 長ければ切る');
+    // 作業セッションの種別（inbox-ui/wkind.js。画面と同じ関数を読んで試す）
+    const workerKind = new Function(`${readFileSync(join(SKILL_DIR, 'inbox-ui', 'wkind.js'), 'utf8')}\nreturn workerKind;`)();
+    const K = (o) => workerKind({ state: 'running', status: 'done', report: '進行中', ...o });
+    assert(K({ status: 'working' }) === 'work' && K({ status: 'working', stalled: true }) === 'work', 'workerKind: 作業中');
+    assert(K({}) === 'turn' && K({ status: 'idle', progress: null }) === 'turn', 'workerKind: ターン終了で進行中（進捗の節が無くても同じ）');
+    assert(K({ stalled: true }) === 'stall', 'workerKind: 見張りが止まった疑いを出していれば、そちらを優先');
+    assert(K({ report: '質問', stalled: true }) === 'wait' && K({ status: 'blocked' }) === 'wait', 'workerKind: 質問・承認待ち');
+    assert(K({ report: '完了' }) === 'done' && K({ report: '完了', staleDone: 1 }) === 'stale', 'workerKind: 完了・放置');
+    assert(K({ report: '着手前' }) === '' && K({ report: null }) === '' && K({ report: '中断' }) === '' && K({ status: 'gone' }) === '' && K({ state: 'start-failed' }) === '', 'workerKind: 待機');
+    const S = (o) => stallMarked({ lastSeen: { status: 'done', seq: 4 }, stallNotified: '4', ...o });
+    assert(S({}) && !S({ stallNotified: '3' }) && !S({ stallNotified: undefined }) && !S({ direct: true }) && !S({ lastSeen: { status: 'working', seq: 4 } }) && !S({ lastSeen: null }), 'stallMarked: いまの止まりに見張りの印があるときだけ');
     const T = Date.parse('2026-12-12T10:00:00Z');
     const done = T - 20 * 60_000;
     const it = (o) => ({ chief: { dir: '/c/' }, worker: 'w1', status: 'open', createdAt: new Date(done + 60_000).toISOString(), ...o });
