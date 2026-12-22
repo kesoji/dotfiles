@@ -3,7 +3,8 @@
 // 依頼書を渡し、状態の変化を見張り、終わったら片付けるための CLI。依存は node・git・herdr だけ。
 //
 //   cos spawn <ID> --brief <file> --label <短い名前> [--title T] [--model M] [--kind claude] [--base REF]
-//                  [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [-- <エージェントへの引数>]
+//                  [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>]
+//                  [--success "<何がどう変われば成功か>" [--check-on <日付>]] [-- <エージェントへの引数>]
 //   cos rename <ID> <短い名前>
 //   cos direct <ID> [--off]   ユーザーが作業セッションと直接やり取り中の印（見張りがターンの終わりで CoS を起こさない）
 //   cos send <ID> (<text> | --file <file> | --first) [--seen]
@@ -177,6 +178,8 @@ const DEFAULT_CFG = {
   // 受け箱: 報告書が「完了」のままこの日数たっても片付いていない作業セッションに、cos watch が確認依頼（review）を出す（0 で出さない）。
   staleDoneReviewDays: 3,
   landRequiresReview: false,
+  // cos spawn: true なら --success "<何がどう変われば成功か>"（か "none:<理由>"）が要る。false（既定）なら書かなくてもよい。
+  requireSuccess: false,
   // cos send: 同じ作業セッションへの追加の指示がこの回数を超えたら、区切って取り込むよう注意する（止めない・0 で出さない）。
   sendWarnAt: 8,
   // cos spawn: 依頼書に出てくるパスに触る、対象のリポジトリの開いている PR を知らせる（gh を1回呼ぶ・止めない。false で見ない）。
@@ -1462,6 +1465,48 @@ export function askCategoryError(categories, value) {
   戻せる判断は CoS が決めて「決めたこと」で報告する（ユーザーに聞かない）。`;
 }
 
+// ───── 成功の条件（cos spawn --success / --check-on） ─────
+
+// 'none:<理由>'（全角のコロンも可）の理由。none で始まる形でなければ null・理由が無ければ ''。
+export function noneReason(value) {
+  const m = String(value).trim().match(/^none(?:\s*[:：]\s*([\s\S]*))?$/i);
+  return m ? (m[1] ?? '').trim() : null;
+}
+
+// 確かめる日を省いたときの日数
+const CHECK_AFTER_DAYS = 7;
+
+// cos spawn の成功の条件の検査。required は cos.json の requireSuccess。
+// 返すのは { error } か { text, checkOn }（書いていなければ両方 null。none:<理由> は text だけで、確かめる日は持たない）。
+export function successGate(required, success, checkOn, nowMs) {
+  const s = String(success ?? '').trim();
+  if (!s) {
+    if (checkOn != null) return { error: '--check-on（確かめる日）には --success "<何がどう変われば成功か>" が要ります' };
+    if (!required) return { text: null, checkOn: null };
+    return {
+      error: 'この CoS では、依頼ごとに成功の条件が要ります（cos.json の requireSuccess）。立てていません。\n'
+        + '  --success "<何がどう変われば成功か>"（例: --success "スマホでも一覧の下まで読める"）。確かめる日は --check-on <YYYY-MM-DD>（省くと 7 日後）。\n'
+        + '  効果を確かめる必要の無い依頼なら --success "none:<理由>"。',
+    };
+  }
+  const reason = noneReason(s);
+  if (reason !== null) {
+    if (!reason) return { error: '--success none には理由を書く（例: --success "none:調べて報告するだけ"）' };
+    if (checkOn != null) return { error: '--success "none:<理由>" と --check-on は一緒に使えません（確かめない依頼に、確かめる日は要らない）' };
+    return { text: `none:${reason}`, checkOn: null };
+  }
+  const d = new Date(nowMs);
+  if (checkOn == null) {
+    d.setDate(d.getDate() + CHECK_AFTER_DAYS);
+    return { text: s, checkOn: localDay(d.getTime()) };
+  }
+  const m = String(checkOn).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  // 無い日付（2/30 など）は、作り直すと別の日になる
+  if (!m || localDay(new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime()) !== checkOn) return { error: `--check-on は YYYY-MM-DD の日付です: ${checkOn}` };
+  if (checkOn < localDay(nowMs)) return { error: `--check-on ${checkOn} は過ぎた日付です` };
+  return { text: s, checkOn };
+}
+
 // cos spawn の返事待ちの注意。数えるのはこの CoS（chiefDir）の未対応の要返事＋確認依頼＋やることだけ。
 // ほかの CoS の件数で注意を出さない（全 CoS の件数は cos status に参考として出す）。超えていなければ null。
 export function spawnInboxNotice(items, chiefDir, max) {
@@ -2522,6 +2567,9 @@ function cmdSpawn(argv) {
   const gate = spawnGate(ctx.cfg.issueLists, opt, { exists: (l, ref) => refProblem(l, ref, localDay(Date.now())) });
   if (gate.error) die(gate.error);
   if (gate.warning) console.error(`注意: ${gate.warning}`);
+  // 成功の条件: requireSuccess: true の CoS では --success が要る
+  const goal = successGate(ctx.cfg.requireSuccess, opt.success, opt['check-on'], Date.now());
+  if (goal.error) die(goal.error);
   const R = repoFor(ctx, opt.repo);
   // 開いている PR との重なりは裏で調べ始め、最後に知らせる（cos.json の openPrCheck: false で見ない）
   const openPr = ctx.cfg.openPrCheck !== false ? startOpenPrCheck(brief, R.main) : null;
@@ -2639,10 +2687,12 @@ function cmdSpawn(argv) {
   if (replyMsg) entry.replyTo = replyMsg.id; // この依頼の元の指示（受け箱の message の id）
   if (gate.link?.issue) entry.issue = gate.link.issue; // 紐づけた課題（{ list, type, ref }）
   if (gate.link?.reactive) entry.reactive = gate.link.reactive; // 受け身の仕事の理由
+  if (goal.text) entry.success = goal.text; // 何がどう変われば成功か（確かめない依頼は 'none:<理由>'）
+  if (goal.checkOn) entry.checkOn = goal.checkOn; // 確かめる日（YYYY-MM-DD）
   updateLedger(ctx, (l) => {
     l.workers[id] = entry;
   });
-  logEvent(ctx, { id, kind: 'spawned', where, agent, pane, replyTo: replyMsg?.id, issue: entry.issue, reactive: entry.reactive });
+  logEvent(ctx, { id, kind: 'spawned', where, agent, pane, replyTo: replyMsg?.id, issue: entry.issue, reactive: entry.reactive, success: entry.success, checkOn: entry.checkOn });
   if (replyMsg?.status === 'open') {
     try {
       ackItem(inboxDir(), replyMsg.id, { chiefDir: chiefOf(ctx).dir }); // 指示を受けて立てた＝読んだ
@@ -2695,6 +2745,7 @@ function cmdSpawn(argv) {
   console.log(`立てました: ${id} → エージェント ${agent}（ワークスペース「${label}」${fitted.cut ? `＝幅 ${ctx.cfg.labelWidth} に切りました（cos rename で付け直せます）` : ''}・ワークスペース ${workspace}・タブ ${tab}・ペイン ${pane}）`);
   if (R.name) console.log(`  リポジトリ: ${R.name}（${R.main}）`);
   if (gate.link) console.log(`  ${linkLabel(gate.link)}`);
+  if (goal.text) console.log(`  成功の条件: ${goal.text}${goal.checkOn ? `（確かめる日 ${goal.checkOn}）` : ''}`);
   if (replyMsg) console.log(`  元の指示: ${replyMsg.id}「${replyMsg.title}」（この作業セッションの件を --worker ${id} で受け箱に出すと、同じスレッドにつながります）`);
   if (startCwd !== cwd) console.log(`  起動した場所: ${startCwd}（サブディレクトリの CoS）`);
   if (where === 'worktree') console.log(`  作業ツリー: ${cwd}（ブランチ ${branch}・base ${base.slice(0, 10)}）`);
@@ -7752,6 +7803,41 @@ function selfTestPendingHook(assert) {
   }
 }
 
+// 成功の条件の関所（cos spawn --success / --check-on）。本物の作業セッションは立てない（関所のあとの --label の検査で止める）。
+function selfTestSuccessGate(assert) {
+  const t = new Date(2026, 11, 28, 23, 30).getTime();
+  const G = (req, s, d) => successGate(req, s, d, t);
+  assert(JSON.stringify(G(false)) === '{"text":null,"checkOn":null}' && JSON.stringify(G(undefined, '  ')) === '{"text":null,"checkOn":null}', 'success: requireSuccess が無ければ、書かなくても通る');
+  assert(G(true).error?.includes('--success') && G(true, ' ').error, 'success: requireSuccess なら、無い・空は止める');
+  assert(G(true, '下まで読める').checkOn === '2027-01-04' && G(false, '下まで読める').text === '下まで読める', 'success: 確かめる日の既定は 7 日後（年またぎ）・設定が無くても書けば残る');
+  assert(G(true, 'x', '2026-12-28').checkOn === '2026-12-28' && G(true, 'x', '2026-12-27').error?.includes('過ぎた'), 'success: 確かめる日は今日から先');
+  assert(['12/29', '2027-02-30', '2027-13-01', ''].every((d) => G(true, 'x', d).error?.includes('YYYY-MM-DD')), 'success: 日付の形・無い日付は止める');
+  const none = G(true, 'none：調べるだけ');
+  assert(none.text === 'none:調べるだけ' && none.checkOn === null, 'success: none:<理由> は通り、確かめる日を持たない');
+  assert(G(true, 'none').error && G(true, 'none: ').error && G(true, 'none:x', '2027-01-01').error && G(false, undefined, '2027-01-01').error, 'success: none の理由なし・none に日付・日付だけは止める');
+  assert(G(true, 'nonexistent なページが 0 件').text === 'nonexistent なページが 0 件', 'success: none で始まるだけの文は条件とみなす');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-success-selftest-'));
+  try {
+    git(['init', '-q'], tmp);
+    mkdirSync(join(tmp, '.claude'));
+    writeFileSync(join(tmp, 'brief.md'), '依頼');
+    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: join(tmp, 'inbox'), HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'selftest' };
+    delete env.COS_ROOT;
+    const run = (cfg, ...a) => {
+      writeFileSync(join(tmp, '.claude', 'cos.json'), JSON.stringify({ openPrCheck: false, ...cfg }));
+      return spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'spawn', 't1', '--brief', 'brief.md', ...a], { cwd: tmp, env, encoding: 'utf8', timeout: 20_000 });
+    };
+    const past = (r) => r.status === 2 && r.stderr.includes('--label <サイドバーに出す短い名前'); // 関所を抜けて、次の検査まで進んだ
+    const no = run({ requireSuccess: true });
+    assert(no.status === 1 && no.stderr.includes('requireSuccess') && !existsSync(join(tmp, 'state', 'ledger.json')), `success: spawn は立てずに終了コード 1 ${JSON.stringify([no.status, no.stderr.slice(0, 300)])}`);
+    assert(past(run({ requireSuccess: true }, '--success', 'none:調べるだけ')) && past(run({ requireSuccess: true }, '--success', '下まで読める')), 'success: 書けば spawn の関所を抜ける');
+    assert(past(run({})), 'success: 設定が無い CoS の spawn は今までどおり');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 async function selfTest() {
   const assert = (c, m) => {
     if (!c) throw new Error(`self-test 失敗: ${m}`);
@@ -7768,6 +7854,7 @@ async function selfTest() {
   selfTestReadLines(assert);
   selfTestDirectSpeech(assert);
   selfTestRetroInbox(assert);
+  selfTestSuccessGate(assert);
   selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
   selfTestInbox(assert);
@@ -8543,8 +8630,9 @@ async function selfTest() {
 }
 
 const HELP = `cos — chief of staff の作業セッション管理（herdr）
-  cos spawn <ID> --brief <file> --label <短い名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [--issue <リスト>:<ref> | --reactive "<理由>"] [-- 引数]
+  cos spawn <ID> --brief <file> --label <短い名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [--issue <リスト>:<ref> | --reactive "<理由>"] [--success "<成功の条件>" [--check-on <日付>]] [-- 引数]
                                             --issue / --reactive: cos.json に issueLists がある CoS ではどちらかが要る（能動的な仕事は課題に紐づける。無ければ立てずに終了コード 1）
+                                            --success / --check-on: 何がどう変われば成功か・確かめる日（YYYY-MM-DD。省くと 7 日後）。cos.json の requireSuccess: true の CoS では --success が要る（確かめない依頼は "none:<理由>"。無ければ立てずに終了コード 1）
                                             --repo: 作業ツリーを別のリポジトリに作る（台帳はこのリポジトリ・cos.json の repos で名前を付けられる）
   cos rename <ID> <短い名前>                サイドバーの名前を付け直す
   cos direct <ID> [--off]                   ユーザーがその作業セッションと直接やり取り中の印（cos status に「直接」）。印のあいだ cos watch は

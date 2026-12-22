@@ -73,6 +73,7 @@ cos chief            # claude を CoS として起動する（/chief-of-staff �
    ```bash
    cos spawn <ID> --brief <依頼書> --label <サイドバーの名前> --title "<題>" [--model sonnet] [--no-worktree] [--issue <リスト>:<ref> | --reactive "<理由>"]
    ```
+   - cos.json に `requireSuccess: true` がある CoS では、`--success "<何がどう変われば成功か>"` が要る。「作業が終わった」ではなく、頼んだ目的が果たせたと言える変化を書く（例「スマホでも一覧の下まで読める」）。確かめる日は `--check-on <YYYY-MM-DD>`（省くと 7 日後）。調査など効果を確かめない依頼は `--success "none:<理由>"`。設定の無い CoS でも、書けば台帳に残る。
    - cos.json に `issueLists` がある CoS では、`--issue`（紐づける課題）か `--reactive`（受け身の仕事の理由）のどちらかが要る（下の「課題とタスク」）。
    - ID はリポジトリのタスク ID があればそれ。無ければ短い英小文字（例 `review-pr-42`）。
    - **`--label` はユーザーが herdr のサイドバーで見分ける名前**。サイドバーは幅10くらい（半角1・全角2＝日本語なら5文字）しか見えないので、**中身が一目で分かる短い名詞**にする（例: `通知の既読`・`検索の速さ`・`CSV出力`）。ID や「対応」「修正」のような情報の無い語は使わない。幅（cos.json の `labelWidth`）を超えると切られる。付け直しは `cos rename <ID> <名前>`。ID はワークスペースの中のタブ名に出る。
@@ -407,7 +408,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 
 | コマンド | 内容 |
 | --- | --- |
-| `cos spawn <ID> --brief <file> --label <名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [--issue <リスト>:<ref> \| --reactive "<理由>"] [-- 引数]` | 作業セッションを立てて依頼書を渡す。`issueLists` のある CoS では `--issue`（紐づける課題。local-md・roadmap は行があるかも見る）か `--reactive`（受け身の仕事の理由）が要り、無ければ立てずに終了コード 1（台帳に残り、`cos status`・`cos retro collect` に出る）。`--reply-to` は、ユーザーが受け箱の画面から出した指示から立てるときに付ける（以後 `--worker <ID>` の項目がその指示を継ぎ、画面で1つのスレッドになる）。`--label` はサイドバーの名前（幅 `labelWidth` まで）。`--base` の既定は cos.json の `defaultBase`、無ければ CoS のツリーの HEAD。`--no-worktree` はブランチなし（detached の worktree）。準備は worktree の依頼で既定で流し（`--no-setup` で止める）、`--no-worktree` では `--setup` のときだけ流す。どちらもサイドバーでリポジトリの下に字下げして出る。`--repo` は worktree を別のリポジトリ（対象）に作る（下の「複数のリポジトリを1つの CoS で扱う」）。`--force` は同時実行数の上限を超える。上限で止まるときは、取り込み待ち（下の `cos status`）の作業セッションを「片付けの候補: a, b」として出す。最初の指示を入れても動き出さない（`agent_prompt_stalled`）ときは、画面の入力欄に指示が残っているのを確かめて Enter を送り直す（3 回まで）。動き出せばそのまま立て、動かなければ「最初の指示が届いたか確かめられませんでした」で `start-failed` にする。その `start-failed` も見張りの対象に残るので、あとで動き出せば `cos watch` がターンの終わりを拾い、`running` に戻す（出来事の行に「最初の指示が止まっていたが、そのあと動き出した」と出る） |
+| `cos spawn <ID> --brief <file> --label <名前> [--title T] [--model M] [--kind claude] [--base REF] [--repo <名前|パス>] [--no-worktree] [--no-setup] [--setup] [--force] [--reply-to <指示の id>] [--issue <リスト>:<ref> \| --reactive "<理由>"] [--success "<成功の条件>" [--check-on <日付>]] [-- 引数]` | 作業セッションを立てて依頼書を渡す。`requireSuccess: true` の CoS では `--success`（か `"none:<理由>"`）が要り、無ければ立てずに終了コード 1。`issueLists` のある CoS では `--issue`（紐づける課題。local-md・roadmap は行があるかも見る）か `--reactive`（受け身の仕事の理由）が要り、無ければ立てずに終了コード 1（台帳に残り、`cos status`・`cos retro collect` に出る）。`--reply-to` は、ユーザーが受け箱の画面から出した指示から立てるときに付ける（以後 `--worker <ID>` の項目がその指示を継ぎ、画面で1つのスレッドになる）。`--label` はサイドバーの名前（幅 `labelWidth` まで）。`--base` の既定は cos.json の `defaultBase`、無ければ CoS のツリーの HEAD。`--no-worktree` はブランチなし（detached の worktree）。準備は worktree の依頼で既定で流し（`--no-setup` で止める）、`--no-worktree` では `--setup` のときだけ流す。どちらもサイドバーでリポジトリの下に字下げして出る。`--repo` は worktree を別のリポジトリ（対象）に作る（下の「複数のリポジトリを1つの CoS で扱う」）。`--force` は同時実行数の上限を超える。上限で止まるときは、取り込み待ち（下の `cos status`）の作業セッションを「片付けの候補: a, b」として出す。最初の指示を入れても動き出さない（`agent_prompt_stalled`）ときは、画面の入力欄に指示が残っているのを確かめて Enter を送り直す（3 回まで）。動き出せばそのまま立て、動かなければ「最初の指示が届いたか確かめられませんでした」で `start-failed` にする。その `start-failed` も見張りの対象に残るので、あとで動き出せば `cos watch` がターンの終わりを拾い、`running` に戻す（出来事の行に「最初の指示が止まっていたが、そのあと動き出した」と出る） |
 | `cos rename <ID> <名前>` | サイドバーの名前を付け直す |
 | `cos direct <ID> [--off]` | ユーザーがその作業セッションと直接やり取りしている印（`cos status` に「直接」）。印のあいだ `cos watch` はターンの終わりで起こさない（上の「見張りと対応」）。`--off` で外す・`cos close` で消える |
 | `cos send <ID> (<text> \| --file <file> \| --first) [--seen]` | 追加の指示を送る。`--first` は依頼書を（もう一度）渡す。相手が作業中なら画面の最後を出して止まる（報告書より先に進んでいることがある）。画面を見て、それでも送るなら `--seen`。エージェント名が herdr から外れていれば（`agent_not_found`）、台帳の会話のセッション ID・ペインでエージェントを探して `herdr agent rename` で付け直してから送り、直したことを1行出す |
@@ -505,6 +506,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
   "reportPendingMin": 15,
   "unclosedHours": 2,
   "sendWarnAt": 8,
+  "requireSuccess": false,
   "openPrCheck": true,
   "chiefName": "",
   "periodic": [],
@@ -532,6 +534,7 @@ CoS の働き方（依頼書の書き方・聞く／聞かないの判断・自�
 - `staleDoneHours`: 報告書が「完了」になってからこの時間たっても片付いていない作業セッションを、`cos status` が「取り込み待ち」として目立たせ、`cos spawn` が同時実行数の上限で止まるときに片付けの候補として出す（既定 24）。`cos watch` も `stale-done` で CoS を起こす（残っていれば 24 時間ごと・`0` で出さない。ユーザーへの通知は出さない）。
 - `inboxMaxOpen`: この CoS の返事待ち（この CoS が受け箱に出した未対応の要返事＋確認依頼＋やること）がこの件数を超えていると、`cos spawn` が注意を出す（止めはしない。`0` で見ない）。ほかの CoS の件数は数えない（全 CoS の件数は `cos status` に参考として出る）。
 - `askCategories`: `cos ask` で聞いてよい種類（戻せないもの）の一覧（文字列の配列）。空でなければ `cos ask` に `--category <この中のどれか>` が要り、無い・一覧に無い値なら出さずに終了コード 1 で止まる（`--worker` の質問も同じ）。空（既定）なら制限しない。戻せる判断は CoS が決めて「決めたこと」で報告する。
+- `requireSuccess`: `true` なら `cos spawn` に `--success "<何がどう変われば成功か>"`（確かめない依頼は `"none:<理由>"`）が要り、無ければ立てずに終了コード 1 で止まる。`false`（既定）なら書かなくてもよい。
 - `sendWarnAt`: 同じ作業セッションへの `cos send` がこの回数（既定 8）を超えると、送ったあとに「いったん区切って取り込み、残りは別の項目で立てる」と注意を出す（止めない。`0` で出さない）。感想を同じ作業セッションへ送り足し続けると、どこで何が決まったか追えず取り込みも遅れるため。これとは別に、コミットが 15 件以上ある作業セッションへ次の段の依頼（最初の行に「段2」「段A」など）を送ると、取り込んで閉じてから新しく立てるほうが文脈が軽い、と注意を出す（止めない）。
 - `openPrCheck`: `cos spawn` が、依頼書に出てくるリポジトリの中のパス（`app/models/user.rb` のような2段以上で拡張子つきのファイルと、`src/components/` のような「/」で終わるディレクトリ。絶対パス・URL は拾わない）に触る開いている PR を、対象のリポジトリで `gh pr list` を1回呼んで探し、「開いている PR が同じファイルを触っています: #N 題（重なったパス）」を標準エラーに出す（止めない。既定 `true`・`false` で見ない）。依頼書の中で `#N` と名指しした PR は出さない。gh は spawn の初めに裏で走らせ、gh が無い・失敗・20 秒で終わらないときは黙って飛ばす。注意が出たら、同じところを作り替える PR でないか確かめてユーザーに一言伝える。理由: 同じところを作り替える開いた PR に気づかず作り直しを頼み、何度も指示を足したあとで捨てたことがある。
 - `reportPendingMin`: 報告書が「完了」になってからこの分数たっても、CoS がその作業セッションの `--worker` の項目を受け箱に出していなければ、`cos watch` が `report-pending` を1回出す（1分に1回見る・`0` で出さない）。画面の「CoS の報告待ち」は既定の 15 分で見る（cos.json の値は読まない）。
