@@ -7,6 +7,7 @@
 //                  [--success "<何がどう変われば成功か>" [--check-on <日付>]] [-- <エージェントへの引数>]
 //   cos rename <ID> <短い名前>
 //   cos direct <ID> [--off]   ユーザーが作業セッションと直接やり取り中の印（見張りがターンの終わりで CoS を起こさない）
+//   cos outcome <ID> worked|failed|unknown "<何を見てそう言えるか>"   成功の条件を確かめた結果（片付けた依頼にも書ける）
 //   cos send <ID> (<text> | --file <file> | --first) [--seen]
 //   cos watch [--timeout 秒(既定 3000)] [--interval 秒(既定 5)]
 //   cos watch --stream [--interval 秒]   終わらずに、起こすたびに1行の JSON を出し続ける（cos-watch の mod が読む・時間切れなし）
@@ -1507,6 +1508,41 @@ export function successGate(required, success, checkOn, nowMs) {
   return { text: s, checkOn };
 }
 
+// 確かめた結果（cos outcome）の種類と、振り返りの表に出す言葉
+export const OUTCOMES = { worked: '効いた', failed: '効かない', unknown: '分からない' };
+
+// cos watch: 確かめる日（checkOn）が来たのに、結果（cos outcome）が無い依頼。結果が付くまで1日1回（ローカルの日付で数える）。
+// 確かめる日はふつう片付けたあとに来るので、片付けた依頼も見る。
+export function dueChecks(workers, nowMs) {
+  const today = localDay(nowMs);
+  return workers
+    .filter((w) => w.checkOn && !w.outcome && w.checkOn <= today && !(w.checkNotifiedAt && localDay(Date.parse(w.checkNotifiedAt)) === today))
+    .map((w) => ({ event: 'check-due', id: w.id, title: w.title ?? w.id, success: w.success ?? null, checkOn: w.checkOn, closed: w.state === 'closed' }));
+}
+
+// cos watch の check-due の1行（CoS への指示）。
+export function checkDueLine(ev) {
+  return `${ev.id}（${ev.title}）: 成功の条件を確かめる日（${ev.checkOn}）が来ました${ev.closed ? '' : '（まだ片付いていません）'}。成功の条件「${ev.success}」。実物や記録を見て cos outcome ${ev.id} worked|failed|unknown "<何を見てそう言えるか>" で結果を書く（使っている人にしか分からなければ cos ask で聞く）。結果を書くまで1日1回出ます`;
+}
+
+// 振り返りの依頼の表に出す「成功の条件」と「結果」。
+export function goalCells(w) {
+  const reason = w.success ? noneReason(w.success) : null;
+  const goal = !w.success ? '-' : reason !== null ? `確かめない（${reason}）` : w.success;
+  const result = w.outcome ? `${OUTCOMES[w.outcome.result] ?? w.outcome.result}: ${w.outcome.why}` : w.checkOn ? `未確認（確かめる日 ${w.checkOn}）` : '-';
+  return { goal, result };
+}
+
+// 期間 [sinceMs, untilMs) より前に片付けた依頼のうち、期間中に結果を書いたか、期間の終わりまでに確かめる日が来て結果が無いもの。
+// 確かめる日はふつう片付けた次の週に来るので、依頼の表（期間に重なる依頼）だけでは結果がどの振り返りにも出ない。
+export function lateOutcomes(workers, sinceMs, untilMs) {
+  return workers.filter((w) => {
+    if (!w.closedAt || Date.parse(w.closedAt) >= sinceMs) return false;
+    if (w.outcome) return Date.parse(w.outcome.at) >= sinceMs && Date.parse(w.outcome.at) < untilMs;
+    return Boolean(w.checkOn) && w.checkOn <= localDay(untilMs);
+  });
+}
+
 // cos spawn の返事待ちの注意。数えるのはこの CoS（chiefDir）の未対応の要返事＋確認依頼＋やることだけ。
 // ほかの CoS の件数で注意を出さない（全 CoS の件数は cos status に参考として出す）。超えていなければ null。
 export function spawnInboxNotice(items, chiefDir, max) {
@@ -2593,6 +2629,7 @@ function cmdSpawn(argv) {
   const led = readLedger(ctx);
   const prev = led.workers[id];
   if (prev && prev.state !== 'closed') die(`${id} はすでに台帳にあります（状態 ${prev.state}）。cos status で確かめてください`);
+  if (prev?.checkOn && !prev.outcome) console.error(`注意: 前の ${id} は成功の条件（${prev.success}）の結果がまだです。立て直すと台帳から消えるので、先に cos outcome ${id} で書くか、別の ID で立ててください`);
   const active = Object.values(led.workers).filter((w) => w.state !== 'closed');
   if (active.length >= ctx.cfg.maxWorkers && !opt.force) {
     const stale = staleWorkers(ctx, active).map((x) => x.id);
@@ -3116,6 +3153,8 @@ async function cmdWatch(argv) {
       if (!inbox.unclosedWarned) console.error(`cos watch: 締め忘れを確かめられません: ${e.message}`);
       inbox.unclosedWarned = true;
     }
+    // 成功の条件を確かめる日が来て、結果の無い依頼（片付けた依頼も。1日1回）。印は渡したあとで付ける
+    const checkEvents = dueChecks(Object.values(led.workers), Date.now());
     // answered（この CoS の項目への答え）と message（この CoS 宛ての指示）。どちらも他の CoS の分では起きない。
     const answeredEvents = [...inbox.answered.map(answeredEvent), ...inbox.messages.map((m) => messageEvent(m, inbox.items))];
     // 見張りが聞かずに片付けた件（autoStaleReviews）。鳴らさず、CoS が会話で一言伝える。
@@ -3130,7 +3169,7 @@ async function cmdWatch(argv) {
         inbox.runWarned = true;
       }
     }
-    const others = events.length + deployEvents.length + pendingEvents.length + staleEvents.length + answeredEvents.length + autoClosedEvents.length + unclosedEvents.length + runEvents.length;
+    const others = events.length + deployEvents.length + pendingEvents.length + staleEvents.length + answeredEvents.length + autoClosedEvents.length + unclosedEvents.length + checkEvents.length + runEvents.length;
     // 定期の見回り（ほかの出来事が無い周だけ。拾ったら出した時刻を記録する＝出さずに終わる周では記録しない）
     // run のあるものは CoS を起こさず、ここで裏の見回りを起こす（結果は periodic-runs/・CoS を呼ぶときは wake/ 経由）
     let periodicEvents = [];
@@ -3157,7 +3196,7 @@ async function cmdWatch(argv) {
         return true;
       });
     }
-    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...staleEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
+    const step = watchStep({ events: [...events, ...deployEvents, ...pendingEvents, ...staleEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...checkEvents, ...runEvents], periodic: periodicEvents, retroNotify, timedOut: !stream && Date.now() - t0 > timeoutMs });
     if (step === 'periodic') {
       // 音は鳴らさない（alertOn の対象外。決まった時刻の仕事で、ユーザーの手は要らない）
       for (const ev of periodicEvents) {
@@ -3269,7 +3308,20 @@ async function cmdWatch(argv) {
           console.error(`cos watch: 締め忘れの印を付けられません（次の周でもう一度出ます）: ${e.message}`);
         }
       };
-      if (!stream) markUnclosed();
+      for (const ev of checkEvents) {
+        logEvent(ctx, { kind: 'check-due', id: ev.id, checkOn: ev.checkOn });
+        say(JSON.stringify(ev));
+      }
+      const markChecks = () => {
+        if (!checkEvents.length) return;
+        updateLedger(ctx, (l) => {
+          for (const ev of checkEvents) if (l.workers[ev.id]) l.workers[ev.id].checkNotifiedAt = now();
+        });
+      };
+      if (!stream) {
+        markUnclosed();
+        markChecks();
+      }
       // 渡した印を付ける（同じ答えで二度起こさない）。付けられなくても出来事は出す。
       // 出し続ける型では、1行を書けたあとで付ける（読み手がいなければ付けない＝次の見張りでもう一度出る）。
       const deliver = () => {
@@ -3301,6 +3353,7 @@ async function cmdWatch(argv) {
       for (const ev of answeredEvents) say(ev.event === 'message' ? (stream ? messageStreamLines(ev, ctx.cfg.periodic) : messageLine(ev, ctx.cfg.periodic)) : answeredLine(ev));
       for (const ev of autoClosedEvents) say(autoClosedLine(ev));
       for (const ev of unclosedEvents) say(unclosedLine(ev));
+      for (const ev of checkEvents) say(checkDueLine(ev));
       for (const ev of runEvents) say(periodicRunEventLine(ev));
       // 急ぐ種類は音と通知で知らせる（ユーザーが CoS の画面を見ていなくても気づけるように）
       const rang = [];
@@ -3316,8 +3369,9 @@ async function cmdWatch(argv) {
       if (rang.length) say(`\n音と通知: ${rang.join('・')}。同じ件で cos alert を打ち直さなくてよい`);
       say(`\n${again}`);
       if (!stream) return;
-      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...staleEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...runEvents.map(({ wakeFile, ...rest }) => rest)]))) process.exit(1);
+      if (!(await emit('events', [...events, ...deployEvents, ...pendingEvents, ...staleEvents, ...answeredEvents, ...autoClosedEvents, ...unclosedEvents, ...checkEvents, ...runEvents.map(({ wakeFile, ...rest }) => rest)]))) process.exit(1);
       markUnclosed();
+      markChecks();
       dropWakes();
       // 印を付けられなかった答えは次の周でもう一度出る。5 秒ごとに起こし続けないよう、少し待ってから回る
       if (!deliver()) await new Promise((r) => setTimeout(r, 60_000));
@@ -3760,6 +3814,22 @@ function cmdDirect(argv) {
   console.log(on
     ? `${id} に直接やり取り中の印を付けました。cos watch はこの作業セッションのターンの終わりで起こしません（承認待ち・いなくなった・API のエラーは出します）。CoS に戻すなら cos direct ${id} --off、終わったら cos close ${id}`
     : `${id} の直接やり取り中の印を外しました。次のターンの終わりから cos watch がまた出します`);
+}
+
+// 成功の条件（cos spawn --success）を確かめた結果を台帳に残す。片付けた依頼・成功の条件を書かずに立てた依頼にも書ける。書き直せば上書き。
+function cmdOutcome(argv) {
+  const { pos, opt } = parseArgs(argv, []);
+  const id = checkId(pos[0]);
+  const [, result] = pos;
+  const why = pos.slice(2).join(' ').trim();
+  const usage = 'cos outcome <ID> worked|failed|unknown "<何を見てそう言えるか>"';
+  if (Object.keys(opt).length || !Object.hasOwn(OUTCOMES, result ?? '')) throw new UsageError(usage);
+  if (!why) throw new UsageError(`結果の根拠が要ります（unknown なら、何を見ても分からなかったか）\n${usage}`);
+  const ctx = repoCtx();
+  const w = getWorker(ctx, id, { allowClosed: true });
+  setWorker(ctx, id, { outcome: { result, why, at: now() } });
+  logEvent(ctx, { kind: 'outcome', id, result });
+  console.log(`${id}（${w.title}）の結果を記録しました: ${OUTCOMES[result]}${w.outcome ? `（前の結果「${OUTCOMES[w.outcome.result] ?? w.outcome.result}」を書き直し）` : ''}\n  成功の条件: ${w.success ?? '（書いていない）'}\n  根拠: ${why}`);
 }
 
 function cmdRename(argv) {
@@ -4622,10 +4692,11 @@ function retroCollect(argv) {
   L.push('<!-- 「材料」は cos retro collect が機械的に集めたもの（判断は入っていない）。「振り返り」と「改善案」を CoS が書き、', '改善案はユーザーに差分で見せて採否をもらう。終わったら cos retro done。 -->', '');
   L.push('## 材料', '', `### 依頼（${rows.length} 件）`, '');
   if (rows.length) {
-    L.push('| ID | 題 | 課題 | モデル | 場所 | 依頼書 | 追加の指示 | 質問で停止 | 承認待ち | 完了まで | 片付けまで | 片付け方 |');
-    L.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    L.push('| ID | 題 | 課題 | モデル | 場所 | 依頼書 | 追加の指示 | 質問で停止 | 承認待ち | 完了まで | 片付けまで | 片付け方 | 成功の条件 | 結果 |');
+    L.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const x of rows) {
-      L.push(`| ${cell(x.w.id)} | ${cell(x.w.title)} | ${cell(linkLabel(x.w) ?? 'なし')} | ${cell(x.w.model ?? '既定')} | ${x.w.where} | ${x.chars === null ? '?' : `${x.chars}字/${x.lines}行`} | ${x.st.sends} | ${x.st.questions} | ${x.st.blocked} | ${x.toDone === null ? '-' : fmtDur(x.toDone)} | ${x.toClose === null ? '-' : fmtDur(x.toClose)} | ${x.how} |`);
+      const g = goalCells(x.w);
+      L.push(`| ${cell(x.w.id)} | ${cell(x.w.title)} | ${cell(linkLabel(x.w) ?? 'なし')} | ${cell(x.w.model ?? '既定')} | ${x.w.where} | ${x.chars === null ? '?' : `${x.chars}字/${x.lines}行`} | ${x.st.sends} | ${x.st.questions} | ${x.st.blocked} | ${x.toDone === null ? '-' : fmtDur(x.toDone)} | ${x.toClose === null ? '-' : fmtDur(x.toClose)} | ${x.how} | ${cell(g.goal)} | ${cell(g.result)} |`);
     }
     L.push('');
     {
@@ -4643,6 +4714,16 @@ function retroCollect(argv) {
       L.push(`- モデル ${k}: ${xs.length} 件・追加の指示 計 ${sum(xs, (x) => x.st.sends)}・質問で停止 計 ${sum(xs, (x) => x.st.questions)}・完了まで 中央値 ${md === null ? '-' : fmtDur(md)}`);
     }
   } else L.push('- なし');
+  const late = lateOutcomes(Object.values(led.workers), sinceMs, untilMs);
+  if (late.length) {
+    L.push('', `### 前に片付けた依頼の結果（${late.length} 件）`, '');
+    L.push('<!-- 期間より前に片付けた依頼のうち、期間中に結果（cos outcome）を書いたか、確かめる日が来て結果がまだのもの。上の件数と数字には入れていない。 -->');
+    L.push('| ID | 題 | 成功の条件 | 結果 |', '| --- | --- | --- | --- |');
+    for (const w of late) {
+      const g = goalCells(w);
+      L.push(`| ${cell(w.id)} | ${cell(w.title)} | ${cell(g.goal)} | ${cell(g.result)} |`);
+    }
+  }
   L.push('', '### 仕事量の目安（週ごと・cos metrics）', '');
   L.push('<!-- 成果（PR・issue・コミット・受け箱で片付け）・ユーザーの手間（発言・手を動かした時間）・並列度・トークン。比は目安で、PR の数はリポジトリの段階で大きく揺れる。 -->');
   if (!metrics) L.push('- 入れていません（COS_METRICS=0）');
@@ -7803,6 +7884,65 @@ function selfTestPendingHook(assert) {
   }
 }
 
+// 確かめる日の出来事（check-due）・結果の記録（cos outcome）・振り返りの表。
+function selfTestOutcome(assert) {
+  const T = new Date(2026, 11, 29, 0, 0).getTime();
+  const w = { id: 'c1', title: '一覧', state: 'closed', success: '下まで読める', checkOn: '2026-12-29' };
+  const D = (o = {}, t = T) => dueChecks([{ ...w, ...o }], t);
+  assert(D().length === 1 && D()[0].event === 'check-due' && D()[0].closed === true && D({}, T - 1).length === 0, 'check-due: 確かめる日の 0 時から出す（片付けた依頼も）・前の日は出さない');
+  assert(D({ outcome: { result: 'unknown', why: 'x' } }).length === 0 && D({ checkOn: undefined }).length === 0, 'check-due: 結果があるもの・確かめる日の無いものは出さない');
+  const noon = new Date(2026, 11, 29, 12, 0).toISOString();
+  assert(D({ checkNotifiedAt: noon }, new Date(2026, 11, 29, 23, 59).getTime()).length === 0 && D({ checkNotifiedAt: noon }, new Date(2026, 11, 30, 0, 0).getTime()).length === 1, 'check-due: 同じ日は1回・翌日にもう一度');
+  assert(alertFor(D()[0]) === null && watchStep({ events: D(), timedOut: false }) === 'events' && checkDueLine(D()[0]).includes('cos outcome c1 worked|failed|unknown'), 'check-due: 音は鳴らさず CoS を起こす');
+  assert(goalCells({}).goal === '-' && goalCells({}).result === '-' && goalCells({ success: 'none:調査' }).goal === '確かめない（調査）' && goalCells(w).result === '未確認（確かめる日 2026-12-29）', 'goalCells: 書いていない・確かめない・未確認');
+  const S0 = Date.parse(noon);
+  const L = (o) => lateOutcomes([{ ...w, closedAt: new Date(S0 - DAY_MS).toISOString(), ...o }], S0, S0 + 7 * DAY_MS).length;
+  const at = (d) => ({ outcome: { result: 'worked', why: 'x', at: new Date(S0 + d * DAY_MS).toISOString() } });
+  assert(L({}) === 1 && L(at(1)) === 1 && L(at(-0.5)) === 0 && L(at(8)) === 0, 'lateOutcomes: 期間の前に片付けた依頼の、期間中の結果か未確認');
+  assert(L({ checkOn: '2027-03-01' }) === 0 && L({ checkOn: undefined }) === 0 && L({ closedAt: new Date(S0 + 1).toISOString() }) === 0 && L({ closedAt: undefined }) === 0, 'lateOutcomes: 確かめる日が先・期間に重なる依頼（上の表に出る）は入れない');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-outcome-selftest-'));
+  try {
+    const state = join(tmp, 'state');
+    const ledger = join(state, 'ledger.json');
+    mkdirSync(state, { recursive: true });
+    const env = { ...process.env, COS_DIR: state, COS_INBOX_DIR: join(tmp, 'inbox'), COS_CHIEFS_DIR: join(tmp, 'chiefs'), COS_INBOX_NOTIFY: '0', COS_METRICS: '0', HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'selftest' };
+    delete env.COS_WORKER_ID;
+    delete env.COS_ROOT;
+    delete env.CLAUDE_CODE_SESSION_ID;
+    const days = (n) => new Date(Date.now() + n * DAY_MS).toISOString();
+    const base = { state: 'closed', where: 'worktree', merged: true, forced: false, briefChars: 1, briefLines: 1 };
+    const put = () => writeFileSync(ledger, JSON.stringify({ version: 1, workers: {
+      old: { ...base, id: 'old', title: '前の週の依頼', success: '下まで|読める', checkOn: localDay(Date.now()), createdAt: days(-9), closedAt: days(-8) },
+      new: { ...base, id: 'new', title: '今週の依頼', success: 'none:調べるだけ', createdAt: days(-2), closedAt: days(-1) },
+      later: { ...base, id: 'later', title: '先の依頼', success: '速い', checkOn: localDay(Date.now() + 5 * DAY_MS), createdAt: days(-2), closedAt: days(-1) },
+    } }));
+    const args = [fileURLToPath(import.meta.url)];
+    const run = (a, o = {}) => spawnSync(process.execPath, [...args, ...a], { cwd: SKILL_DIR, env, encoding: 'utf8', timeout: 20_000, killSignal: 'SIGTERM', ...o });
+    const read = () => JSON.parse(readFileSync(ledger, 'utf8')).workers;
+    put();
+    const w1 = run(['watch', '--timeout', '30', '--interval', '1']);
+    assert(w1.status === 0 && w1.stdout.includes('"event":"check-due","id":"old"') && !w1.stdout.includes('"id":"later"') && !w1.stdout.includes('音と通知') && read().old.checkNotifiedAt && !read().later.checkNotifiedAt, `check-due: 見張りが片付けた依頼で起こし、印を付ける ${JSON.stringify([w1.status, w1.stderr, w1.stdout.slice(0, 400)])}`);
+    put();
+    const w2 = run(['watch', '--stream', '--interval', '1'], { timeout: 8000 });
+    const evs = w2.stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.stream === 'events');
+    assert(evs.length === 1 && evs[0].events.length === 1 && evs[0].events[0].event === 'check-due' && evs[0].text.includes('cos outcome old') && !evs[0].text.includes('音と通知') && read().old.checkNotifiedAt, `check-due: 出し続ける見張り（mod）でも同じ出来事を1日1回・音なし ${JSON.stringify([w2.status, w2.stderr, w2.stdout.slice(0, 400)])}`);
+
+    assert(run(['outcome', 'old', 'maybe', 'x']).status === 2 && run(['outcome', 'old', 'worked']).status === 2 && run(['outcome', 'old', 'worked', ' ']).status === 2 && run(['outcome', 'nai', 'worked', 'x']).status === 1 && !read().old.outcome, 'outcome: 結果の種類・根拠・台帳に無い ID を断る');
+    const o1 = run(['outcome', 'old', 'worked', '画面で確かめた']);
+    assert(o1.status === 0 && read().old.outcome.result === 'worked' && read().old.outcome.why === '画面で確かめた' && read().old.state === 'closed', `outcome: 片付けた依頼に結果を書く ${o1.stderr}`);
+    const out = join(tmp, 'retro.md');
+    const c = run(['retro', 'collect', '--since', days(-7), '--out', out]);
+    const md = c.status === 0 ? readFileSync(out, 'utf8') : '';
+    assert(md.includes('### 依頼（2 件）') && /\| new \|.*\| 確かめない（調べるだけ） \| - \|/.test(md) && /\| later \|.*\| 速い \| 未確認（確かめる日 /.test(md), `outcome: 依頼の表に成功の条件と結果 ${c.stderr}`);
+    assert(md.includes('### 前に片付けた依頼の結果（1 件）') && md.includes('| old | 前の週の依頼 | 下まで\\|読める | 効いた: 画面で確かめた |'), 'outcome: 期間の前に片付けた依頼の結果も出す');
+    const table = md.split('\n').filter((l) => /^\| (ID \| 題 \| 課題|new|later) /.test(l)).map((l) => l.split(/(?<!\\)\|/).length);
+    assert(table.length === 3 && new Set(table).size === 1, `outcome: 表の列の数がそろう ${table}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // 成功の条件の関所（cos spawn --success / --check-on）。本物の作業セッションは立てない（関所のあとの --label の検査で止める）。
 function selfTestSuccessGate(assert) {
   const t = new Date(2026, 11, 28, 23, 30).getTime();
@@ -7855,6 +7995,7 @@ async function selfTest() {
   selfTestDirectSpeech(assert);
   selfTestRetroInbox(assert);
   selfTestSuccessGate(assert);
+  selfTestOutcome(assert);
   selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
   selfTestInbox(assert);
@@ -8638,6 +8779,8 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos direct <ID> [--off]                   ユーザーがその作業セッションと直接やり取り中の印（cos status に「直接」）。印のあいだ cos watch は
                                             ターンの終わり（done・idle、報告書が質問でも）と API のエラーの無い stalled を出さず、時間切れの本数に数えず、
                                             完了のままの自動の確認依頼・自動の片付けもしない。blocked・gone・API のエラーは今までどおり出す。--off で外す・cos close で消える
+  cos outcome <ID> worked|failed|unknown "<何を見てそう言えるか>"
+                                            成功の条件（cos spawn --success）を確かめた結果を台帳に残す（片付けた依頼にも書ける・書き直せる）。確かめる日を過ぎて結果が無ければ cos watch が check-due を1日1回出す
   cos send <ID> (<text> | --file <file> | --first) [--seen]   作業中の相手には画面を出して止まる（見たら --seen）
   cos watch [--timeout 秒] [--interval 秒]     出来事か振り返りの期限まで待つ（作業セッション0本でも待つ・CoS は裏で走らせる・CoS ごとに1本だけ・--timeout の既定は0本なら 10800・いれば 3000）
   cos watch --stream [--interval 秒]         終わらずに、CoS を起こすたびに1行の JSON（{stream, events, text}）を出し続ける（cos-watch の mod が子プロセスとして読む・時間切れなし）
@@ -8733,7 +8876,7 @@ if (isMain) {
   const [cmd, ...rest] = process.argv.slice(2);
   const table = {
     spawn: cmdSpawn, send: cmdSend, watch: cmdWatch, 'deploy-watch': cmdDeployWatch, status: cmdStatus, ls: cmdStatus,
-    report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, 'is-chief': cmdIsChief, answer: cmdAnswer,
+    report: cmdReport, read: cmdRead, check: cmdCheck, land: cmdLand, close: cmdClose, rename: cmdRename, direct: cmdDirect, outcome: cmdOutcome, reorient: cmdReorient, retro: cmdRetro, root: cmdRoot, 'is-chief': cmdIsChief, answer: cmdAnswer,
     'self-test': selfTest, alert: cmdAlert, 'approval-hook': cmdApprovalHook,
     ask: (a) => cmdInboxCreate('ask', a), review: (a) => cmdInboxCreate('review', a), todo: (a) => cmdInboxCreate('todo', a), tell: (a) => cmdInboxCreate('tell', a), brief: cmdBrief, evening: cmdEvening, day: cmdDay,
     inbox: cmdInbox, withdraw: cmdWithdraw, 'todo-file': cmdTodoFile, periodic: cmdPeriodic, metrics: (a) => metricsMain(a, { pushback: looksLikePushback, extraRepos: metricsReposHere() }),
