@@ -26,7 +26,7 @@
 //   cos reorient --hook --known-only   （ユーザー全体の設定のフック用）chief.json にあるセッションを `cos chief` 無しで再開したときだけ戻す
 //   cos alert "<件>" "<一言>" [--level urgent|info] [--window 分]
 //   cos spawn … [--reply-to <指示の id>]   ユーザーの指示（受け箱の message）から立てた依頼。以後 --worker <ID> の項目がその指示を継ぐ
-//   cos ask --title T (--body-file F | --body TEXT) [--option key:ラベル[:説明] ...] [--recommend key] [--worker ID] [--link 名前=URL ...] [--supersedes ID] [--no-supersede] [--reply-to ID] [--no-free-text]
+//   cos ask --title T (--body-file F | --body TEXT) [--option key:ラベル[:説明] ...] [--recommend key] [--worker ID] [--link 名前=URL ...] [--supersedes ID] [--no-supersede] [--reply-to ID] [--no-free-text] [--looked "<探した所>"]
 //   cos review --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos todo --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID]
 //   cos tell --title T (--body-file F | --body TEXT) [--link ...] [--worker ID] [--supersedes ID] [--reply-to ID] [--closes] [--force]
@@ -181,6 +181,8 @@ const DEFAULT_CFG = {
   landRequiresReview: false,
   // cos spawn: true なら --success "<何がどう変われば成功か>"（か "none:<理由>"）が要る。false（既定）なら書かなくてもよい。
   requireSuccess: false,
+  // cos ask: true なら --looked "<探した所と、見つからなかったこと>"（か "none:<理由>"）が要る。false（既定）なら書かなくてもよい。
+  askRequiresLooked: false,
   // cos send: 同じ作業セッションへの追加の指示がこの回数を超えたら、区切って取り込むよう注意する（止めない・0 で出さない）。
   sendWarnAt: 8,
   // cos spawn: 依頼書に出てくるパスに触る、対象のリポジトリの開いている PR を知らせる（gh を1回呼ぶ・止めない。false で見ない）。
@@ -1510,6 +1512,23 @@ export function askCategoryError(categories, value) {
 このリポジトリでユーザーに聞いてよいのは、戻せないもの（askCategories: ${list}）だけです。
   当てはまるなら --category <${categories.join('|')}> を付けて出し直す。
   戻せる判断は CoS が決めて「決めたこと」で報告する（ユーザーに聞かない）。`;
+}
+
+// cos ask の --looked（聞く前に探した所）の検査。required は cos.json の askRequiresLooked。返すのは { error } か { text }（書いていなければ null）。
+export function lookedGate(required, value) {
+  const s = String(value ?? '').trim();
+  if (!s) {
+    if (!required) return { text: null };
+    return {
+      error: 'cos ask を止めました（出していません）。聞く前にどこを探したかが要ります（cos.json の askRequiresLooked）。\n'
+        + '  前の作業と記録（memory・受け箱の過去の項目・片付けた依頼の控え・git log）を探し、答えが無いと確かめてから\n'
+        + '  --looked "<探した所と、見つからなかったこと>" を付けて出し直す。探して見つかったなら聞かない。\n'
+        + '  毎朝の一問一答など、探しても答えの無い問いなら --looked "none:<理由>"。',
+    };
+  }
+  const reason = noneReason(s);
+  if (reason === '') return { error: '--looked none には理由を書く（例: --looked "none:毎朝の一問一答"）' };
+  return { text: reason === null ? s : `none:${reason}` };
 }
 
 // ───── 成功の条件（cos spawn --success / --check-on） ─────
@@ -4597,7 +4616,7 @@ export function inboxRetroItems(items, chiefDir, sinceMs, untilMs) {
     } else if (['ask', 'review', 'todo'].includes(x.kind) && x.answer && String(x.answer.text ?? '').trim()) {
       const t = inRange(x.answer.at);
       if (t === null) continue;
-      answers.push({ t, text: String(x.answer.text).trim(), id: x.id, kind: x.kind, title: x.title, label: answerLabel(x) });
+      answers.push({ t, text: String(x.answer.text).trim(), id: x.id, kind: x.kind, title: x.title, label: answerLabel(x), looked: x.looked ?? null });
     }
   }
   return { messages: messages.sort((a, b) => a.t - b.t), answers: answers.sort((a, b) => a.t - b.t) };
@@ -4794,7 +4813,12 @@ function retroCollect(argv) {
   for (const u of utter) L.push(utterItem(u, looksLikePushback(u.text)));
   L.push('', `### ユーザーの答え（受け箱・${inboxAnswers.length} 件・★ ${answerStars} 件）`, '');
   L.push('<!-- この CoS が出した要返事・確認依頼・やることに、ユーザーが一言を付けて答えたもの（選んだ選択肢は → の後）。 -->');
-  if (inboxAnswers.length) for (const u of inboxAnswers) L.push(utterItem({ ...u, src: 'answer' }, looksLikePushback(u.text)));
+  if (inboxAnswers.length) {
+    for (const u of inboxAnswers) {
+      L.push(utterItem({ ...u, src: 'answer' }, looksLikePushback(u.text)));
+      if (u.looked) L.push(`  - 聞く前に探した所: ${u.looked.replace(/\s*\n\s*/g, ' ').replace(/<!--/g, '＜!--').replace(/-->/g, '--＞')}`);
+    }
+  }
   else L.push('- なし');
   L.push('', `## ${EFFECT_HEADING}`, '');
   L.push(`<!-- 前回の振り返りで採用した案。[未確認] を ${EFFECTS.map((e) => `[${e}]`).join('／')} に書き換え、根拠（何を見てそう言えるか）を書く。`);
@@ -5647,7 +5671,7 @@ function inboxUrlHint(dir) {
 }
 
 function cmdInboxCreate(kind, argv) {
-  const usage = `cos ${kind} --title T (--body-file F | --body TEXT)${kind === 'ask' ? ' [--category C] [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text]' : ''} [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--no-supersede] [--reply-to ID] [--repo owner/name]${kind === 'tell' ? ' [--closes] [--force]' : ''}${kind === 'todo' ? ' [--todo-line <TODO の行の id>]' : ''}`;
+  const usage = `cos ${kind} --title T (--body-file F | --body TEXT)${kind === 'ask' ? ' [--category C] [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text] [--looked "<探した所>"]' : ''} [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--no-supersede] [--reply-to ID] [--repo owner/name]${kind === 'tell' ? ' [--closes] [--force]' : ''}${kind === 'todo' ? ' [--todo-line <TODO の行の id>]' : ''}`;
   const { multi, rest } = takeMulti(argv, ['option', 'link']);
   const { pos, opt } = parseArgs(rest, ['no-free-text', 'force', 'no-supersede', 'closes']);
   if (pos.length || !opt.title) throw new UsageError(usage);
@@ -5656,6 +5680,7 @@ function cmdInboxCreate(kind, argv) {
   if (opt.force && kind !== 'tell') throw new UsageError(`--force は cos tell だけです\n${usage}`);
   if (opt.closes && kind !== 'tell') throw new UsageError(`--closes（締めの報告）は cos tell だけです\n${usage}`);
   if (opt.category !== undefined && kind !== 'ask') throw new UsageError(`--category は cos ask だけです\n${usage}`);
+  if (opt.looked !== undefined && kind !== 'ask') throw new UsageError(`--looked は cos ask だけです\n${usage}`);
   if (opt['todo-line'] && kind !== 'todo') throw new UsageError(`--todo-line は cos todo だけです\n${usage}`);
   let body = opt.body ?? '';
   if (opt['body-file']) {
@@ -5687,6 +5712,9 @@ ${show(hits)}
     const err = askCategoryError(ctx.cfg.askCategories, opt.category);
     if (err) die(err);
   }
+  // 聞く前に探した所（cos.json の askRequiresLooked。--worker の質問も同じ）
+  const looked = kind === 'ask' ? lookedGate(ctx.cfg.askRequiresLooked, opt.looked) : { text: null };
+  if (looked.error) die(looked.error);
   const dir = inboxDir();
   inboxGuard(() => {
     const chief = chiefOf(ctx);
@@ -5722,6 +5750,7 @@ ${show(hits)}
       options: multi.option.map(parseOption),
       recommend: opt.recommend ?? null,
       freeText: !opt['no-free-text'],
+      looked: looked.text,
       links: multi.link.map((l) => parseLink(l, process.cwd())),
       supersedes,
       replyTo,
@@ -7942,6 +7971,44 @@ function selfTestPendingHook(assert) {
   }
 }
 
+// 聞く前に探した所の関所（cos ask --looked）・項目に残す・振り返りに出す。
+function selfTestLooked(assert) {
+  assert(lookedGate(false).text === null && lookedGate(undefined, ' ').text === null && lookedGate(false, 'memory').text === 'memory', 'looked: 設定が無ければ書かなくても通る・書けば残る');
+  assert(lookedGate(true).error?.includes('--looked') && lookedGate(true, ' ').error && lookedGate(true, 'none').error && lookedGate(true, 'none：').error, 'looked: 無い・空・none の理由なしは止める');
+  assert(lookedGate(true, 'none： 毎朝の一問一答').text === 'none:毎朝の一問一答' && lookedGate(true, 'git log に無い').text === 'git log に無い', 'looked: 探した所か none:<理由> で通る');
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-looked-selftest-'));
+  try {
+    git(['init', '-q'], tmp);
+    mkdirSync(join(tmp, '.claude'));
+    const inbox = join(tmp, 'inbox');
+    const env = { ...process.env, COS_DIR: join(tmp, 'state'), COS_INBOX_DIR: inbox, COS_CHIEFS_DIR: join(tmp, 'chiefs'), COS_INBOX_NOTIFY: '0', COS_METRICS: '0' };
+    delete env.COS_WORKER_ID;
+    delete env.COS_ROOT;
+    delete env.CLAUDE_CODE_SESSION_ID;
+    const cos = (...a) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...a], { cwd: tmp, env, encoding: 'utf8', timeout: 20_000 });
+    const cfg = (o) => writeFileSync(join(tmp, '.claude', 'cos.json'), JSON.stringify(o));
+    const ask = (title, ...a) => cos('ask', '--title', title, '--body', '本文', ...a);
+    cfg({});
+    const a0 = ask('設定なし');
+    assert(a0.status === 0 && !('looked' in getItem(inbox, a0.stdout.trim())), `looked: 設定が無い CoS は今までどおり ${a0.stderr}`);
+    cfg({ askRequiresLooked: true });
+    const n = listItems(inbox).items.length;
+    const a1 = ask('関所');
+    assert(a1.status === 1 && a1.stderr.includes('askRequiresLooked') && listItems(inbox).items.length === n, `looked: 無ければ出さずに終了コード 1 ${JSON.stringify([a1.status, a1.stderr])}`);
+    const a2 = ask('探した', '--looked', 'memory と git log\nどちらにも無い <!-- x -->');
+    const a3 = ask('毎朝', '--looked', 'none:毎朝の一問一答');
+    const id = a2.stdout.trim();
+    assert(a2.status === 0 && getItem(inbox, id).looked.startsWith('memory と git log') && getItem(inbox, a3.stdout.trim()).looked === 'none:毎朝の一問一答', `looked: 項目に残す ${a2.stderr}${a3.stderr}`);
+    assert(cos('review', '--title', 't', '--body', 'b', '--looked', 'x').status === 2 && cos('review', '--title', 't', '--body', 'b').status === 0, 'looked: ask のほかには付けられない・ask のほかは関所を通らない');
+    answerItem(inbox, id, { choice: null, text: 'もう話した' });
+    const out = join(tmp, 'retro.md');
+    const r = cos('retro', 'collect', '--since', new Date(Date.now() - DAY_MS).toISOString(), '--out', out);
+    assert(r.status === 0 && readFileSync(out, 'utf8').includes('もう話した\n  - 聞く前に探した所: memory と git log どちらにも無い ＜!-- x --＞\n'), `looked: 振り返りの「ユーザーの答え」に並べる ${r.stderr}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // 前に採用した案の効き（cos retro collect が並べ、cos retro done が見る）と、改善案の書き方の読み取り。
 function selfTestRetroEffects(assert) {
   const rec = (plan, eff = null) => `# x\n\n${eff === null ? '' : `## 前に採用した案の効き\n\n<!-- [未確認] を書き換える -->\n${eff}\n\n`}## 振り返り\n\n良かった\n\n## 改善案\n\n<!-- 書き方:\n- [採用] 雛形の行\n### 案1 [採用] 雛形の見出し\n-->\n${plan}\n`;
@@ -8123,6 +8190,7 @@ async function selfTest() {
   selfTestSuccessGate(assert);
   selfTestOutcome(assert);
   selfTestRetroEffects(assert);
+  selfTestLooked(assert);
   selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
   selfTestInbox(assert);
@@ -8941,7 +9009,8 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos alert "<件>" "<一言>" [--level urgent|info] [--window 分]
   cos approval-hook                         Claude Code のフックから呼ぶ（標準入力のフックの JSON）: 承認待ちを受け箱に出す・済んだら消す。選ぶのは受け箱の画面でユーザーだけ
                                             ユーザーの手が要る急ぎの件を音と通知で知らせる（同じ件は既定 10 分に1回・失敗しても終了コード 0）
-  cos ask --title T (--body-file F | --body TEXT) [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text] [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--reply-to ID]
+  cos ask --title T (--body-file F | --body TEXT) [--option key:ラベル[:説明] ...] [--recommend key] [--no-free-text] [--looked "<探した所>"] [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--reply-to ID]
+                                            --looked: 聞く前に探した所と、見つからなかったこと。cos.json の askRequiresLooked: true の CoS では要る（探しても答えの無い問いは "none:<理由>"。無ければ出さずに終了コード 1）
                                             受け箱に「要返事」を出す（id を標準出力に出す）。答えが付くと cos watch が answered で終わる
   cos review --title T (--body-file F | --body TEXT) [--link 名前=URL ...] [--worker ID] [--supersedes ID] [--reply-to ID]
                                             受け箱に「確認依頼」を出す（ユーザーは承認か、コメント付きの差し戻し）

@@ -276,6 +276,11 @@ export function buildItem(input, { nowMs = stampMs(), rand = Math.random } = {})
     supersedes: input.supersedes ?? null,
   };
   if (input.tag) item.tag = String(input.tag);
+  // 聞く前に探した所と、見つからなかったこと（cos ask --looked。探さずに聞くものは none:<理由>）。振り返りの「ユーザーの答え」に出す。
+  if (input.looked) {
+    if (kind !== 'ask') throw new InboxError(400, `探した所（looked）を持てるのは ask だけです（${kind}）`);
+    item.looked = String(input.looked);
+  }
   if (input.replyTo) item.replyTo = String(input.replyTo);
   // 締めの報告（cos tell --closes）: 指示の件が終わったことを知らせる tell。画面はスレッドを「完了」にする。
   if (input.closes) {
