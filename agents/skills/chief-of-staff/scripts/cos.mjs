@@ -1314,8 +1314,50 @@ export function recordSection(text, heading) {
   return (next < 0 ? rest : rest.slice(0, next)).trim();
 }
 
-// cos retro done の前の検査。振り返りが書かれていて、改善案に [未定] が残っていないこと。
-export function checkRecord(text) {
+// 改善案の採否の行。「- [採用] …」と、見出しで書いた「### 案1 [採用] …」「### [採用] …」の両方を読む。
+const PROPOSAL = /^\s*(?:[-*]|#{3,6}\s*(?:案\s*[0-9０-９]+)?\s*[:：.．]?)\s*\[(採用|却下|保留)\]\s*(.*)$/;
+
+// 改善案の節から、採否の行を { verdict, text } で拾う。コードの囲み（差分）の中は見ない。
+// 見出しに採否だけを書いて中身を下の行に書いた案は、次の空でない行を中身にする。
+function proposalsIn(plan) {
+  const lines = plan.replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm, '').split('\n');
+  const out = [];
+  lines.forEach((l, i) => {
+    const m = l.match(PROPOSAL);
+    if (!m) return;
+    const next = m[2].trim() ? null : lines.slice(i + 1).find((x) => x.trim());
+    out.push({ verdict: m[1], text: m[2].trim() || (next && !PROPOSAL.test(next) ? next.trim().replace(/^[-*]\s+/, '') : '（中身の行なし）') });
+  });
+  return out;
+}
+
+// 前に採用した案の効き（cos retro collect が [未確認] で並べ、CoS が書き換える）。
+const EFFECT_HEADING = '前に採用した案の効き';
+const EFFECTS = ['効いた', '効かない', '分からない'];
+
+// 効きの節の検査。expected は、下書きに並べた件数（分からなければ 0）。
+// 節の無い記録（この節ができる前に作った下書き）は、expected が 0 なら通す。
+function checkEffects(text, expected) {
+  const sec = recordSection(text, EFFECT_HEADING) ?? '';
+  const items = [];
+  for (const l of sec.split('\n')) {
+    const m = l.match(/^[-*]\s*\[([^\]]*)\]\s*(.*)$/);
+    if (m) items.push({ mark: m[1].trim(), text: m[2], why: '' });
+    else if (items.length) {
+      const y = l.match(/^\s+[-*]\s*根拠\s*[:：]\s*(.*)$/);
+      if (y) items.at(-1).why = y[1].trim();
+      else if (/^\s+\S/.test(l) && !items.at(-1).why) items.at(-1).why = l.trim(); // 根拠を次の行から書いた
+    }
+  }
+  const how = `「- [${EFFECTS.join('／')}] …」に書き換え、その下の「  - 根拠: 」に何を見てそう言えるかを書く`;
+  const bad = items.find((x) => !EFFECTS.includes(x.mark) || !x.why);
+  if (bad) return { reason: `「## ${EFFECT_HEADING}」に、${EFFECTS.includes(bad.mark) ? '根拠の無い案' : `[${bad.mark}] の案`}が残っています: ${bad.text.slice(0, 80)}\n  ${how}` };
+  if (items.length < expected) return { reason: `「## ${EFFECT_HEADING}」の案が ${items.length} 件しか読めません（下書きに並べたのは ${expected} 件）。${how}` };
+  return { effects: Object.fromEntries(EFFECTS.map((e) => [e, items.filter((x) => x.mark === e).length])) };
+}
+
+// cos retro done の前の検査。振り返りが書かれていて、改善案に [未定] が残っておらず、前に採用した案の効きが書かれていること。
+export function checkRecord(text, { effects: expected = 0 } = {}) {
   const look = recordSection(text, '振り返り');
   const plan = recordSection(text, '改善案');
   if (!look) return { ok: false, reason: '「## 振り返り」が空です（良かったこと・悪かったことを書く）' };
@@ -1323,14 +1365,18 @@ export function checkRecord(text) {
   if (!plan) return { ok: false, reason: '「## 改善案」が空です（案が無ければ「- なし」と書く）' };
   if (/\[未定\]/.test(plan)) return { ok: false, reason: '改善案に [未定] が残っています（ユーザーに見せて [採用]／[却下]／[保留] に書き換える）' };
   const tally = { 採用: 0, 却下: 0, 保留: 0 };
-  for (const m of plan.matchAll(/^\s*[-*]\s*\[(採用|却下|保留)\]/gm)) tally[m[1]]++;
-  return { ok: true, tally };
+  for (const p of proposalsIn(plan)) tally[p.verdict]++;
+  if (!Object.values(tally).some(Boolean) && !/^(?:[-*]\s*)?なし/m.test(plan)) {
+    return { ok: false, reason: '「## 改善案」から採否を1つも読み取れません。「- [採用] <対象>: <一言>」か「### 案1 [採用] <対象>: <一言>」の形で書く（[却下]・[保留] も同じ。案が無ければ「- なし」）' };
+  }
+  const eff = checkEffects(text, expected);
+  if (eff.reason) return { ok: false, reason: eff.reason };
+  return { ok: true, tally, effects: eff.effects };
 }
 
 // 過去の記録から改善案の行（採否つき）を拾う＝次の振り返りで同じ案を繰り返さないため。
 export function pastProposals(text) {
-  const plan = recordSection(text, '改善案') ?? '';
-  return plan.split('\n').filter((l) => /^\s*[-*]\s*\[(採用|却下|保留)\]/.test(l)).map((l) => l.trim());
+  return proposalsIn(recordSection(text, '改善案') ?? '').map((p) => `- [${p.verdict}] ${p.text}`);
 }
 
 // ───── cos check（取り込み前の機械検査）の判定 ─────
@@ -4661,6 +4707,11 @@ function retroCollect(argv) {
       for (const l of pastProposals(readFileSync(h.file, 'utf8'))) past.push(`- ${localDay(Date.parse(h.to))} ${l.replace(/^[-*]\s*/, '')}`);
     } else past.push(`- ${h.file ?? '?'}: 記録が見つかりません`);
   }
+  // 前回の振り返りで採用した案（効いたかを今回書く）。前回の記録が無い・読めないなら並べない＝締めるのを止めない
+  const last = (r.history ?? []).at(-1);
+  const adopted = last?.file && existsSync(last.file)
+    ? pastProposals(readFileSync(last.file, 'utf8')).filter((l) => l.startsWith('- [採用]')).map((l) => `${localDay(Date.parse(last.to))} ${l.replace(/^- \[採用\]\s*/, '')}`)
+    : [];
 
   // モデル別
   const byModel = new Map();
@@ -4745,6 +4796,11 @@ function retroCollect(argv) {
   L.push('<!-- この CoS が出した要返事・確認依頼・やることに、ユーザーが一言を付けて答えたもの（選んだ選択肢は → の後）。 -->');
   if (inboxAnswers.length) for (const u of inboxAnswers) L.push(utterItem({ ...u, src: 'answer' }, looksLikePushback(u.text)));
   else L.push('- なし');
+  L.push('', `## ${EFFECT_HEADING}`, '');
+  L.push(`<!-- 前回の振り返りで採用した案。[未確認] を ${EFFECTS.map((e) => `[${e}]`).join('／')} に書き換え、根拠（何を見てそう言えるか）を書く。`);
+  L.push('[未確認] や根拠の無い案が残っていると cos retro done は断る。 -->');
+  if (adopted.length) for (const l of adopted) L.push(`- [未確認] ${l}`, '  - 根拠: ');
+  else L.push('- なし（前回に採用した案は無い）');
   L.push('', '## 振り返り', '');
   L.push('<!-- 良かったこと・悪かったこと。材料のどの数字・どの発言からそう言えるかを添える。観点:');
   L.push('- 依頼書: 長さと手戻り（追加の指示）・質問の回数。質問の中身は依頼書で先に決められたか。');
@@ -4764,6 +4820,7 @@ function retroCollect(argv) {
   writeAtomic(out, `${L.join('\n')}\n`);
   updateRetro(ctx, (x) => {
     x.draft = out;
+    x.draftEffects = adopted.length; // cos retro done が、効きの節から案が消えていないかを見る
   });
   logEvent(ctx, { kind: 'retro-collect', file: out, requests: rows.length, utterances: utter.length, inboxMessages: inboxMsgs.length, inboxAnswers: inboxAnswers.length });
 
@@ -4772,7 +4829,7 @@ function retroCollect(argv) {
   console.log(`  依頼 ${rows.length} 件（追加の指示 計 ${sum(rows, (x) => x.st.sends)}・質問で停止 計 ${sum(rows, (x) => x.st.questions)}）`);
   console.log(`  ユーザーの発言 ${utter.length} 件（★ ${stars} 件）＝会話 ${talkN} 件（★ ${talkStars}）・受け箱の指示 ${inboxMsgs.length} 件（★ ${inboxStars}）・CoS の会話 ${sessions.length} 本（見つからない ${sessions.filter((s) => !s.file).length} 本）`);
   console.log(`  ユーザーの答え（受け箱・一言つき）${inboxAnswers.length} 件（★ ${answerStars} 件）${inboxErr ? `・受け箱が読めません: ${inboxErr}` : ''}`);
-  console.log(`  これまでの改善案 ${past.length} 件`);
+  console.log(`  これまでの改善案 ${past.length} 件・効いたかを書く案（前回に採用）${adopted.length} 件`);
   console.log('中身（会話の本文を含む）はファイルで読んでください。会話に貼り込まない。');
 }
 
@@ -4783,17 +4840,18 @@ function retroDone(argv) {
   const file = opt.file ? resolve(opt.file) : r.draft;
   if (!file) die('書きかけの振り返りがありません（cos retro collect で下書きを作るか、--file で記録を指す）');
   if (!existsSync(file)) die(`記録がありません: ${file}`);
-  const chk = checkRecord(readFileSync(file, 'utf8'));
+  const chk = checkRecord(readFileSync(file, 'utf8'), { effects: file === r.draft ? r.draftEffects ?? 0 : 0 });
   if (!chk.ok) die(`${file}: ${chk.reason}`);
   const to = now();
   updateRetro(ctx, (x) => {
-    x.history = [...(x.history ?? []), { from: x.since, to, file, tally: chk.tally }];
+    x.history = [...(x.history ?? []), { from: x.since, to, file, tally: chk.tally, effects: chk.effects }];
     x.since = to;
     x.notifiedAt = null;
     x.draft = null;
+    delete x.draftEffects;
   });
-  logEvent(ctx, { kind: 'retro-done', file, tally: chk.tally });
-  console.log(`振り返りを締めました（採用 ${chk.tally.採用}・却下 ${chk.tally.却下}・保留 ${chk.tally.保留}）。次の期限は ${fmtWhen(Date.parse(to) + ctx.cfg.retroIntervalDays * DAY_MS)}。`);
+  logEvent(ctx, { kind: 'retro-done', file, tally: chk.tally, effects: chk.effects });
+  console.log(`振り返りを締めました（採用 ${chk.tally.採用}・却下 ${chk.tally.却下}・保留 ${chk.tally.保留}${Object.values(chk.effects).some(Boolean) ? `／前に採用した案: ${EFFECTS.map((e) => `${e} ${chk.effects[e]}`).join('・')}` : ''}）。次の期限は ${fmtWhen(Date.parse(to) + ctx.cfg.retroIntervalDays * DAY_MS)}。`);
 }
 
 // `cos root`: この場所の CoS のディレクトリ（cos.json のあるディレクトリ・無ければ git の最上位）を出す。
@@ -7884,6 +7942,74 @@ function selfTestPendingHook(assert) {
   }
 }
 
+// 前に採用した案の効き（cos retro collect が並べ、cos retro done が見る）と、改善案の書き方の読み取り。
+function selfTestRetroEffects(assert) {
+  const rec = (plan, eff = null) => `# x\n\n${eff === null ? '' : `## 前に採用した案の効き\n\n<!-- [未確認] を書き換える -->\n${eff}\n\n`}## 振り返り\n\n良かった\n\n## 改善案\n\n<!-- 書き方:\n- [採用] 雛形の行\n### 案1 [採用] 雛形の見出し\n-->\n${plan}\n`;
+  const P = (plan) => pastProposals(rec(plan)).join('|');
+  assert(P('### 案1 [採用] a: b\n- 材料: x\n### 案 ２ [却下] c — 理由\n#### 案3: [保留] d\n### [採用] e\n* [採用] f') === '- [採用] a: b|- [却下] c — 理由|- [保留] d|- [採用] e|- [採用] f', `改善案: 見出しの書き方も読む ${P('### 案1 [採用] a')}`);
+  assert(P('### 案1 [採用]\n\n- 対象: スキル\n- 何を: x\n### 案2 [採用]') === '- [採用] 対象: スキル|- [採用] （中身の行なし）', '改善案: 見出しが採否だけなら次の行を中身にする');
+  assert(P('- [採用] a\n  - 差分:\n    ```diff\n    - [却下] 差分の中\n    ```\n- [保留] b\n採用した [採用] は文の中') === '- [採用] a|- [保留] b', '改善案: 雛形のコメント・差分の囲み・文の中は数えない');
+  const C = (plan, eff, o) => checkRecord(rec(plan, eff), o);
+  assert(C('### 案1 [採用] a\n### 案2 [保留] b').tally.採用 === 1 && C('### 案1 [採用] a\n### 案2 [保留] b').tally.保留 === 1, 'retro done: 見出しの案を数える');
+  assert(C('### 案1（採用） a').reason?.includes('採否を1つも') && C('- 採用: a').reason?.includes('採否を1つも') && C('- なし（材料が足りない）').ok && C('なし').ok, 'retro done: 採否が1つも読めなければ断る・「なし」は通す');
+  assert(!C('### 案1 [未定] a').ok, 'retro done: 見出しの [未定] も断る');
+  assert(C('- なし').ok && C('- なし', '- なし（前回に採用した案は無い）').ok, 'retro done: 効きの節が無い記録・案が無い節は通す');
+  assert(C('- なし', '- [未確認] a\n  - 根拠: ').reason?.includes('[未確認]') && C('- なし', '- [効いた] a — b\n  - 根拠: ').reason?.includes('根拠の無い') && C('- なし', '- [効いた] a').reason?.includes('根拠の無い') && C('- なし', '- [たぶん] a\n  - 根拠: x').reason?.includes('[たぶん]'), 'retro done: 未確認・根拠なし・決まりに無い言葉は断る');
+  const okEff = C('- なし', '- [効いた] a\n  - 根拠: 0 件になった\n- [分からない] b\n  - 根拠:\n    まだ使っていない');
+  assert(okEff.ok && okEff.effects.効いた === 1 && okEff.effects.分からない === 1 && okEff.effects.効かない === 0, `retro done: 効きと根拠があれば通し、数える ${JSON.stringify(okEff)}`);
+  assert(C('- なし', '- [効いた] a\n  - 根拠: x', { effects: 2 }).reason?.includes('1 件しか') && C('- なし', null, { effects: 1 }).reason?.includes('0 件しか'), 'retro done: 下書きに並べた案を消したら断る');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'cos-retro-effects-selftest-'));
+  try {
+    const state = join(tmp, 'state');
+    const retro = join(state, 'retro.json');
+    mkdirSync(state, { recursive: true });
+    const env = { ...process.env, COS_DIR: state, COS_INBOX_DIR: join(tmp, 'inbox'), COS_METRICS: '0' };
+    delete env.COS_ROOT;
+    const run = (...a) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'retro', ...a], { cwd: SKILL_DIR, env, encoding: 'utf8', timeout: 20_000 });
+    const days = (n) => new Date(Date.now() + n * DAY_MS).toISOString();
+    const out = join(tmp, 'new.md');
+    const start = (history) => {
+      writeFileSync(retro, JSON.stringify({ version: 1, since: days(-7), notifiedAt: null, draft: null, history }));
+      const r = run('collect', '--out', out, '--force');
+      assert(r.status === 0, `effects: collect ${r.stderr}`);
+      return readFileSync(out, 'utf8');
+    };
+    const write = (md) => writeFileSync(out, md.replace('## 振り返り\n', '## 振り返り\n\n良かった\n').replace(/\s*$/, '\n\n- なし\n'));
+    // 記録が無い・前回の記録のファイルが無い・前の回だけ採用があるとき: 止まらずに締められる
+    const old = join(tmp, 'old.md');
+    const older = join(tmp, 'older.md');
+    writeFileSync(older, rec('- [採用] 前の前の案'));
+    writeFileSync(old, rec('- なし'));
+    const H = (file, d) => ({ from: days(d - 7), to: days(d), file, tally: { 採用: 0, 却下: 0, 保留: 0 } });
+    for (const h of [[], [H(join(tmp, 'nai.md'), -7)], [H(older, -14), H(old, -7)]]) {
+      const md = start(h);
+      assert(!md.includes('- [未確認]') && md.includes('- なし（前回に採用した案は無い）'), 'effects: 前回の採用が無ければ並べない');
+      write(md);
+      const d = run('done');
+      assert(d.status === 0, `effects: 古い記録・記録なしでも締められる ${d.stderr}`);
+    }
+    // 前回が見出しの書き方（いまの節が無い記録）でも、採用した案だけを並べる
+    writeFileSync(old, rec('### 案1 [採用] CHIEF.md: 既定を書く\n### 案2 [却下] やめた案'));
+    const md = start([H(old, -7)]);
+    assert(md.includes(`- [未確認] ${localDay(Date.now() - 7 * DAY_MS)} CHIEF.md: 既定を書く`) && !/\[未確認\].*やめた案/.test(md) && /\d [[]却下[\]] やめた案/.test(md), 'effects: 見出しで書いた採用の案を [未確認] で並べる・これまでの改善案にも出る');
+    write(md);
+    const d1 = run('done');
+    assert(d1.status === 1 && d1.stderr.includes('[未確認]') && JSON.parse(readFileSync(retro, 'utf8')).draft === out, `effects: 未確認なら締めない ${JSON.stringify([d1.status, d1.stderr])}`);
+    const filled = readFileSync(out, 'utf8').replace('- [未確認]', '- [効いた]');
+    writeFileSync(out, filled);
+    assert(run('done').status === 1, 'effects: 根拠が無ければ締めない');
+    writeFileSync(out, filled.replace(/^- \[効いた\].*\n {2}- 根拠: \n/m, ''));
+    assert(run('done').stderr.includes('0 件しか'), 'effects: 案を消したら締めない');
+    writeFileSync(out, filled.replace('  - 根拠: ', '  - 根拠: 書き出しの直しが 0 件'));
+    const d2 = run('done');
+    const after = JSON.parse(readFileSync(retro, 'utf8'));
+    assert(d2.status === 0 && d2.stdout.includes('効いた 1') && after.history.at(-1).effects.効いた === 1 && !('draftEffects' in after), `effects: 効きと根拠を書けば締められる ${JSON.stringify([d2.status, d2.stderr])}`);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 // 確かめる日の出来事（check-due）・結果の記録（cos outcome）・振り返りの表。
 function selfTestOutcome(assert) {
   const T = new Date(2026, 11, 29, 0, 0).getTime();
@@ -7996,6 +8122,7 @@ async function selfTest() {
   selfTestRetroInbox(assert);
   selfTestSuccessGate(assert);
   selfTestOutcome(assert);
+  selfTestRetroEffects(assert);
   selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync, writeFileSync, tmpdir });
   selfTestOpenPr(assert);
   selfTestInbox(assert);
@@ -8798,7 +8925,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos retro status                          週1回の振り返りの期限・前回
   cos retro collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force]
                                             期間の材料（依頼ごとの数字・CoS の会話と受け箱の指示のユーザーの発言・受け箱の答えの一言）を集めて記録の下書きを作る
-  cos retro done [--file F]                 振り返りを締めて期限を進める（[未定] の改善案が残っていると断る）
+  cos retro done [--file F]                 振り返りを締めて期限を進める（[未定] の改善案・採否の読めない改善案・効いたかと根拠を書いていない「前に採用した案の効き」があると断る）
   cos metrics [--weeks N] [--since ISO] [--until ISO] [--no-github] [--no-save] [--json]
                                             週ごとの仕事量の目安（成果・ユーザーの手間・並列度・トークン）。cos retro collect も下書きに入れる
   cos periodic status                       定期の見回り（cos.json の periodic）の前回と次回
