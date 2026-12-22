@@ -368,6 +368,13 @@ export function detectStaleDone(workers, { nowMs, hours, items, chiefDir, report
   return out;
 }
 
+// 前に渡した「完了」の繰り返しか（渡さなくてよい）。報告書の更新時刻が渡したときと同じで、そのあと追加の指示も送っておらず、
+// ブランチが取り込み済みのときだけ true。prev は台帳の doneNotified（{ mtime, at }）。
+export function repeatedDone({ status, report, mtime, prev, lastSendAt, merged }) {
+  if ((status !== 'idle' && status !== 'done') || report !== '完了' || !mtime || !prev || prev.mtime !== mtime || !merged) return false;
+  return !lastSendAt || Date.parse(lastSendAt) <= Date.parse(prev.at);
+}
+
 // 台帳の作業セッションと herdr のエージェント一覧から「CoS が対応すべき出来事」を拾う。
 // 出来事 = ターンが終わった（idle/done）・承認や質問の画面で止まった（blocked）・エージェントがいなくなった（gone）。
 // 同じ状態（status と state_change_seq）は二度出さない。working への変化は記録するだけ。
@@ -2767,6 +2774,15 @@ function failFirst(ctx, w, msg) {
   die(msg);
 }
 
+// cos send の注意。長く続いた作業セッション（コミットが STAGE_WARN_COMMITS 以上）に次の段の依頼を送ったとき、
+// 新しく立てるほうが文脈が軽い、と知らせる文を返す（無ければ null）。段の依頼かは、本文の最初の行の「段2」「段A」で見る。
+const STAGE_WARN_COMMITS = 15;
+export function stageWarning(id, commits, body) {
+  const head = String(body ?? '').split(/\r?\n/).find((l) => l.trim()) ?? '';
+  if (!(commits >= STAGE_WARN_COMMITS) || !/段\s*[0-9０-９A-ZＡ-Ｚ]/.test(head)) return null;
+  return `注意: ${id} はコミットが ${commits} 件あります。次の段は、取り込んで cos close したあと cos spawn で新しく立てると文脈が軽くなります。`;
+}
+
 function cmdSend(argv) {
   const { pos, opt } = parseArgs(argv, ['first', 'seen']);
   const id = checkId(pos[0]);
@@ -2821,6 +2837,13 @@ function cmdSend(argv) {
   console.log(`${id}（${w.agent}）に送りました`);
   const warn = sendWarning(id, requestStats(w, readEvents(ctx)).sends, ctx.cfg.sendWarnAt);
   if (warn) console.error(warn);
+  if (w.where === 'worktree' && w.base) {
+    const gdir = gitDirOf(ctx, w);
+    const range = `${w.base}..${w.branch}`;
+    const commits = gitOk(['rev-parse', '--verify', '--quiet', w.branch], gdir) ? Number(git(['rev-list', '--count', range], gdir)) : 0;
+    const stage = stageWarning(id, commits, opt.file ? readFileSync(opt.file, 'utf8') : text);
+    if (stage) console.error(stage);
+  }
 }
 
 async function cmdWatch(argv) {
@@ -2972,6 +2995,18 @@ async function cmdWatch(argv) {
       }
       logEvent(ctx, { kind: 'direct-quiet', id: ev.id, status: ev.status, seq: ev.seq });
     }
+    // 取り込み済みで、報告書も変わらない「完了」の繰り返しでは起こさない（repeatedDone）
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      const w = led.workers[ev.id];
+      if (!w?.doneNotified || w.where !== 'worktree') continue;
+      const { state: report, mtime } = readReport(w);
+      const q = { status: ev.status, report, mtime, prev: w.doneNotified, lastSendAt: w.lastSendAt };
+      if (!repeatedDone({ ...q, merged: true })) continue;
+      if (!gitOk(['merge-base', '--is-ancestor', w.branch, 'HEAD'], gitDirOf(ctx, w))) continue;
+      events.splice(i, 1);
+      logEvent(ctx, { kind: 'repeat-quiet', id: ev.id, status: ev.status, seq: ev.seq });
+    }
     // 見張り中のデプロイ（登録が無ければ gh を呼ばない・問い合わせは deployPollSec ごと）
     const deployEvents = pollDeploys(ctx, { pollMs: Math.max(ctx.cfg.deployPollSec * 1000, intervalMs), missingMs: ctx.cfg.deployMissingSec * 1000 });
     // 受け箱: 取り込み待ちが長い作業セッションに確認依頼を出し（10 分に1回見る）、この CoS の項目に付いた答えを拾う。
@@ -3103,7 +3138,13 @@ async function cmdWatch(argv) {
     if (step === 'events') {
       for (const ev of events) {
         const w = led.workers[ev.id];
-        ev.report = readReport(w).state;
+        const rep = readReport(w);
+        ev.report = rep.state;
+        if ((ev.status === 'idle' || ev.status === 'done') && rep.state === '完了' && rep.mtime) {
+          updateLedger(ctx, (l) => {
+            if (l.workers[ev.id]) l.workers[ev.id].doneNotified = { mtime: rep.mtime, at: now() };
+          });
+        }
         ev.startBlocked = w.state === 'start-blocked' || undefined;
         ev.startFailed = (w.state === 'start-failed' && ev.status !== 'gone') || undefined; // 最初の指示が止まったあと動き出した
         if ((ev.status === 'idle' || ev.status === 'done' || ev.status === 'stalled') && ev.apiError === undefined) {
@@ -3839,8 +3880,9 @@ function runCheck(ctx, w) {
   } else info.push('土台: defaultBase が無いので遅れは数えていません');
   if (!from) return { warns, info };
   // マージ済みの土台の変更（作業セッションが upstream を取り込んだもの）は数えない＝upstream に無いコミットだけ見る。
-  const commits = parseSessionLog(git(['log', '--no-merges', '--format=%H%x00%s%x00%(trailers:key=Claude-Session,valueonly,separator=%x2C)%x1e', `${from}..${w.branch}`], gdir));
-  info.push(`コミット: ${commits.length} 件（${from.length === 40 ? from.slice(0, 9) : from}..${w.branch}・マージを除く）`);
+  // 取り込み先（gdir の HEAD）にあるコミットも数えない。作業セッションが手元の main を取り込むと、CoS のコミットを混入と誤って警告していた。
+  const commits = parseSessionLog(git(['log', '--no-merges', '--format=%H%x00%s%x00%(trailers:key=Claude-Session,valueonly,separator=%x2C)%x1e', w.branch, `^${from}`, '^HEAD'], gdir));
+  info.push(`コミット: ${commits.length} 件（${from.length === 40 ? from.slice(0, 9) : from}..${w.branch}・マージと取り込み先の HEAD にあるものを除く）`);
   const s = sessionFindings(commits, workerSessions(w));
   return { warns: [...warns, ...s.warns], info: [...info, ...s.info] };
 }
@@ -8045,6 +8087,10 @@ async function selfTest() {
   const rs = requestStats({ id: 'P', createdAt: '2026-11-08T06:35:23.415Z' }, evs);
   assert(rs.sends === 1 && rs.questions === 2 && rs.blocked === 1, 'requestStats 回数');
   assert(sendWarning('x', 8, 8) === null && sendWarning('x', 9, 8)?.includes('9 回目') && sendWarning('x', 99, 0) === null, 'sendWarning');
+  assert(stageWarning('x', 15, '\n# X-1 段2: 続き')?.includes('15 件') && stageWarning('x', 14, '# X-1 段2') === null && stageWarning('x', 50, '# 直し\n段2 の件') === null && stageWarning('x', 50, '# 値段の表示') === null, 'stageWarning');
+  const repDone = (o) => repeatedDone({ status: 'idle', report: '完了', mtime: 'm1', prev: { mtime: 'm1', at: '2026-11-08T08:00:00Z' }, lastSendAt: '2026-11-08T07:00:00Z', merged: true, ...o });
+  assert(repDone({}) && repDone({ lastSendAt: undefined }), 'repeatedDone: 同じ完了は渡さない');
+  assert(!repDone({ mtime: 'm2' }) && !repDone({ merged: false }) && !repDone({ prev: undefined }) && !repDone({ report: '質問' }) && !repDone({ status: 'blocked' }) && !repDone({ status: 'gone' }) && !repDone({ lastSendAt: '2026-11-08T09:00:00Z' }), 'repeatedDone: 変わったもの・指示のあと・未取り込みは渡す');
   assert(rs.doneAt === '2026-11-08T08:00:00Z' && rs.forced === false, 'requestStats 完了と片付け方');
   // 会話ログからユーザーが打った発言だけを拾う
   const at = (hms) => `2026-11-08T12:${hms}.000Z`;
