@@ -966,12 +966,14 @@ const compose = (() => {
 // 締切を過ぎた → 今日 → 着手できる → 先のもの → 起きた日だけ → いつでも → 読めない行 → 済（todofile.mjs の STATE_RANK と同じ）。知らない state は先のものと同じに
 const TF_RANK = { overdue: 0, today: 1, startable: 2, future: 3, noted: 4, anytime: 5, unreadable: 6, done: 7 };
 const tfRank = (t) => TF_RANK[t.state] ?? TF_RANK.future;
-// 着手日がこの日数より先の行は、TODO の欄と「あなたの番」の「ほかの TODO」で末尾の「着手日がまだ n 件」に畳む（件数にも数えない）。
+// 着手日がこの日数より先の行は、TODO の欄と「あなたの番」の「ほかの TODO」で末尾の「まだ先 n 件」に畳む（件数にも数えない）。
 // 0＝着手日が来ていない行はすべて畳む。「以降」の行はその日より前に見ても手を付けられず、いま見る行を埋もれさせるだけなので（12/14 ユーザー「以降じゃないと意味ない系も隠したい」。前は 14 日先まで出していた）。
-// 畳むのは着手日（after）でまだ来ていない（future）行だけ。締切・起きた日・いつでも・読めない行は近さによらず出す。CLI の一覧は変えない（画面だけ）
+// 締切の行も、TF_FAR_DEADLINE_DAYS より先なら畳む（12/19 ユーザー「今表示されてなくていいよ。遠すぎ」。1年近く先の締切が出ていた）。
+// 起きた日・いつでも・読めない行は畳まない。CLI の一覧は変えない（画面だけ）
 const TF_FAR_AFTER_DAYS = 0;
+const TF_FAR_DEADLINE_DAYS = 30;
 const tfDaysAhead = (t) => (t.due && state.today ? Math.round((Date.parse(`${t.due}T00:00:00Z`) - Date.parse(`${state.today}T00:00:00Z`)) / 86400000) : null);
-const tfIsFar = (t) => !t.done && t.dueKind === 'after' && t.state === 'future' && tfDaysAhead(t) > TF_FAR_AFTER_DAYS;
+const tfIsFar = (t) => !t.done && t.state === 'future' && tfDaysAhead(t) > (t.dueKind === 'after' ? TF_FAR_AFTER_DAYS : TF_FAR_DEADLINE_DAYS);
 function todoRows(boards) {
   const rows = boards.flatMap((b) => b.files.flatMap((f) => f.todos.map((t) => ({ id: `${b.dir}\n${f.path}\n${t.id}`, chief: b.name, dir: b.dir, file: f.path, label: f.label, t }))));
   return rows.sort((a, b) => tfRank(a.t) - tfRank(b.t)
@@ -1197,7 +1199,7 @@ function render() {
   // TODO（TODO ファイルの未完了の行。受け箱の項目ではないので、返事待ちには数えない）
   if (state.kind === 'tfile' && state.todosLoaded && !state.todos.length) state.kind = '';
   const tfAll = todoRows(state.todos);
-  const tfOpenN = (name) => tfAll.filter((r) => !r.t.done && !tfIsFar(r.t) && (!name || r.chief === name)).length; // 着手日がまだの行（畳む行）は数えない
+  const tfOpenN = (name) => tfAll.filter((r) => !r.t.done && !tfIsFar(r.t) && (!name || r.chief === name)).length; // まだ先の行（畳む行）は数えない
   const tfDueN = tfAll.filter((r) => (r.t.state === 'overdue' || r.t.state === 'today') && (!state.filter || r.chief === state.filter)).length;
   const allN = { ask: c.ask + wqN(''), review: c.review, todo: nTodo, tell: c.tell, tfile: tfOpenN('') };
   const kindLabel = { ask: '要返事', review: '確認', todo: 'やること', tell: '読むだけ', tfile: 'TODO' };
@@ -1297,7 +1299,7 @@ function render() {
   const boards = kindOk('tfile') ? state.todos.filter((b) => !state.filter || b.name === state.filter) : [];
   const tfRows = todoRows(boards);
   const tfOpen = tfRows.filter((r) => !r.t.done && !tfIsFar(r.t));
-  const tfFar = tfRows.filter((r) => tfIsFar(r.t)); // 着手日がまだ: 末尾に畳む（開閉はこの details が覚える。ブラウザには残さない）
+  const tfFar = tfRows.filter((r) => tfIsFar(r.t)); // まだ先: 末尾に畳む（開閉はこの details が覚える。ブラウザには残さない）
   const tfDone = tfRows.filter((r) => r.t.done);
   const noTouch = () => {};
   reconcile($('list-tfile'), tfOpen, todoRow, todoSig, noTouch);
