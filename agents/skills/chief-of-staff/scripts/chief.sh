@@ -21,7 +21,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 top="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "cos chief: git リポジトリの中で実行してください" >&2; exit 1; }
 main="$(git worktree list --porcelain | awk '/^worktree /{print $2; exit}')"
 if [ "$top" != "$main" ]; then
-  echo "cos chief: 注意: ここは本体の作業ツリーではありません（$top）。CoS はふつう本体（$main）で動かします。" >&2
+  echo "cos chief: 注意: ここは本体の作業ツリーではありません（${top}）。CoS はふつう本体（${main}）で動かします。" >&2
 fi
 # 外から受け継いだ COS_ROOT（CoS の中で打った場合など）ではなく、いまの場所から決める。
 root="$(COS_ROOT= node "$here/scripts/cos.mjs" root)"
