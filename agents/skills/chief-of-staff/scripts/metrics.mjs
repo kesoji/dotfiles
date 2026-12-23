@@ -69,7 +69,8 @@ function eachLine(file, needles, fn) {
 
 // 人が打った発言か。Claude Code が足す行（isMeta・ツールの結果・コマンドの出力・中断の印）を除く。
 export function isHumanEntry(d) {
-  if (d.type !== 'user' || d.isMeta || d.isSidechain) return false;
+  // isCompactSummary は要約のあとに Claude Code が入れる行（origin が無い）。数えると、要約の多い週ほど発言と訂正が増えて見える
+  if (d.type !== 'user' || d.isMeta || d.isSidechain || d.isCompactSummary) return false;
   if (d.origin && d.origin.kind && d.origin.kind !== 'human') return false;
   const c = d.message?.content;
   let text;
@@ -651,6 +652,7 @@ export function selfTestMetrics(assert, { mkdtempSync, rmSync, mkdirSync: mk, wr
       human(T(8, 10, 5), 'いや、そうじゃなくて'), // 5 分後 → 手を動かした時間に 5 分。訂正らしい
       human(T(8, 11, 0), '<command-name>/clear</command-name>'), // 55 分後 → 足さない
       JSON.stringify({ type: 'user', timestamp: T(8, 11, 1), isMeta: true, message: { role: 'user', content: 'meta' } }),
+      JSON.stringify({ type: 'user', timestamp: T(8, 11, 1), isCompactSummary: true, message: { role: 'user', content: 'なぜ' } }),
       result(T(8, 11, 2), 'Exit code 1', true),
       result(T(8, 11, 2), "The user doesn't want to proceed with this tool use.", true),
       result(T(8, 11, 2), 'Permission for this action was denied by the auto mode classifier', true),
