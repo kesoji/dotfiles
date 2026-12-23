@@ -1097,7 +1097,7 @@ const todoSig = (r) => JSON.stringify([r.id, r.t, state.todos.length > 1 && !sta
 function jumpToTalk(id) {
   const root = threadRoot(id) || id;
   const n = revealTalk(root);
-  if (!n) return showError('その指示は図に出ていません（完了・静かな指示は新しい 30 件だけを出しています）');
+  if (!n) return showError('その指示は図に出ていません（完了・動きなしの指示は新しい 30 件だけを出しています）');
   n.scrollIntoView({ block: 'center', behavior: glide() });
   flash(n);
   if (n.dataset.turn !== 'you') wpop.show(n, `m:${root}`);

@@ -13,10 +13,10 @@
 // app.js の関数（h・ago・when・chiefTag・workerKind・workerTitle・workerStateText・staleDays・setFilter・state・repliesOf・stateOf・msgTurn・reconcile・row・CARD_OF・touch・cardSig・rowSig・compose・aboutMark・derivedKids・load・save）を使う。
 'use strict';
 
+const MSG_TURN_JA = { you: 'あなたの番', '': '未読', cos: 'CoS の番', work: '作業中', told: '続きあり', done: '完了', quiet: '動きなし', withdrawn: '取り下げ' };
 const KIND_STATUS_JA = { work: '作業中', turn: 'ターン終了（報告書は進行中）', stall: '止まった疑い（報告書は進行中）', wait: '質問・承認待ち', done: '完了（CoS の取り込み待ち）', stale: '完了のまま放置（取り込み待ち）', idle: '待機（ターン終了）' };
 const KIND_SHORT = { work: '作業中', turn: 'ターン終了', stall: '止まった疑い', wait: '質問', done: '完了', stale: '放置', idle: '待機' };
 const W_KINDS = ['work', 'turn', 'stall', 'wait', 'done', 'stale', 'idle'];
-const MSG_TURN_JA = { you: 'あなたの番', '': '未読', cos: 'CoS の番', work: '作業中', told: '続きあり', done: '完了', quiet: '静か', withdrawn: '取り下げ' };
 const MSG_FOLD_KEY = 'cos-inbox-msg-fold'; // 「完了・静か」の畳みの開閉
 const MSG_FOLD_MAX = 30; // 畳みの中に出す木の数（新しいものから）
 
@@ -344,7 +344,7 @@ function paintChiefMap(slot, chiefs, waitOf) {
     if (!b.fold.open) for (const r of shut) for (const m of treeOf(r)) if (lb.lis.has(m.id)) lb.used.add(m.id); // 閉じても覚えは捨てない（開いたときに作り直さない）
     placeKids(b.fold.ul, shutLis);
     b.fold.hidden = !F.closed.length;
-    b.fold.sum.textContent = `完了・静か ${F.closed.length}${F.closed.length > shut.length ? `（新しい ${shut.length} 件）` : ''}`;
+    b.fold.sum.textContent = `完了・動きなし ${F.closed.length}${F.closed.length > shut.length ? `（新しい ${shut.length} 件）` : ''}`;
     if (F.closed.length) {
       links.push({ from: b.chief, to: b.fold.sum, dir: 'down', cls: 'm-dim m-fold', z: 0 });
       for (const li of shutLis) links.push({ from: b.fold.sum, to: li.node, dir: 'tree', cls: 'm-dim', z: 0 });
