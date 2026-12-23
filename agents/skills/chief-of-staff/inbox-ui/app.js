@@ -1045,6 +1045,7 @@ function jumpToItem(id) {
     el = jumpTarget(id);
     if (!el && n) { n.scrollIntoView({ block: 'center', behavior: glide() }); flash(n); return undefined; } // 指示そのもの
   }
+  if (!el && state.kind) { setKind(''); el = jumpTarget(id); } // 種類の絞り込みで列ごと隠れている（「あなたの番」は絞り込みに関係なく出る）
   if (!el) return showError('その項目は、いまの画面に出ていません');
   const fold = el.querySelector('details.cfold');
   if (fold && !fold.open) fold.open = true; // TODO の行・構成図の吹き出しから飛んだら、そのカードを開く（toggle で覚える）
