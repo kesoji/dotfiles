@@ -18,7 +18,7 @@
 //   cos read <ID> [--lines N]
 //   cos check <ID>
 //   cos land <ID>
-//   cos close <ID> [--force] [--keep-branch]
+//   cos close <ID> [--force] [--keep-branch] [--carried "<移した先>|none:理由"]
 //   cos retro status | collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force] | done [--file F]
 //   cos metrics [--weeks N] [--since ISO] [--until ISO] [--no-github] [--no-save] [--json]   週ごとの仕事量の目安（成果・手間・つまずき・待ち・文脈・道具。metrics.mjs）
 //   cos periodic status | done <name> [--at ISO] | run <name> [--dry] [--force]   定期の見回り（cos.json の periodic）の前回と次回・実施の記録・裏の見回り（run）を1回
@@ -256,6 +256,45 @@ export function checkId(id) {
 export function reportState(text) {
   const m = text.match(/^状態:\s*(\S+)/m);
   return m ? m[1] : null;
+}
+
+// 報告書に残っている、ユーザーの番か期日のある行（cos close の関所）。片付けると報告書は控えに移って読まれなくなるため、移し忘れを止める。
+// 見る節: 見出しに「頼みたいこと」「積み残し」「残り」「見つけたこと」「この後」を含むもの（同じ深さか浅い見出しまで）。
+// コードの囲み（PR の本文の下書きなど）と、【済】・[x]・取り消し線で始まる行は見ない。
+export function leftoverLines(text) {
+  if (!text) return [];
+  const section = /頼みたいこと|積み残し|残り|残って|見つけたこと|この後/;
+  const user = /ユーザー(?:さん)?(?:に|が|の(?:判断|番|操作|承認|作業|返事|確認))/;
+  const due = /期日|期限|\d{1,2}\/\d{1,2}[^、。]{0,6}(?:以降|まで|の朝|の昼|の夜|に(?:確|見|消|や|行|切|反))/;
+  const settled = /^\s*(?:[-*]|\d+[.)])?\s*(?:【済|\[x\]|~~|済[:：み。])/i;
+  const out = [];
+  let depth = 0;
+  let fence = null;
+  for (const l of text.replace(/<!--[\s\S]*?-->/g, '').split('\n')) {
+    const f = l.match(/^\s*(`{3,}|~{3,})/);
+    if (f) {
+      if (!fence) fence = f[1];
+      else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    const h = l.match(/^(#{1,6})\s+(.*)$/);
+    if (h) {
+      if (depth && h[1].length <= depth) depth = 0;
+      if (!depth && section.test(h[2]) && !/【済/.test(h[2])) depth = h[1].length;
+      continue;
+    }
+    if (!depth || settled.test(l)) continue;
+    if (user.test(l) || due.test(l)) out.push(l.trim().slice(0, 160));
+  }
+  return out;
+}
+
+// cos close を止める文。止めなければ null。carried は --carried の値。
+export function carriedGate(text, carried) {
+  const left = leftoverLines(text);
+  if (!left.length || String(carried ?? '').trim()) return null;
+  return `報告書に、ユーザーの番か期日のある行が ${left.length} 件残っています。片付けると読まれなくなるので、受け箱・TODO・Issue に移してから、移した先を --carried "<受け箱の id・TODO の日付・#番号>" で書いてください（済んでいる・移すものが無いなら --carried "none:理由"）:\n${left.map((l) => `  ${l}`).join('\n')}`;
 }
 
 // 報告書の質問の部分（画面の自動の質問カード用。GET /api/chiefs の workers[].question）。
@@ -4228,7 +4267,7 @@ function closeWorker(ctx, w, { merged, pushed, dirty, force = false, keepBranch 
 }
 
 function cmdClose(argv) {
-  const { pos, opt } = parseArgs(argv, ['force', 'keep-branch']);
+  const { pos, opt } = parseArgs(argv, ['force', 'keep-branch']); // --carried は値をとる
   const id = checkId(pos[0]);
   requireHerdr();
   const ctx = repoCtx();
@@ -4243,6 +4282,10 @@ function cmdClose(argv) {
   const st = workerGitState(ctx, w);
   if (st.dirty && !opt.force) die(`未コミットの変更があります（捨ててよければ --force）:\n${st.dirty}`);
   if (w.where === 'worktree' && !st.merged && !st.pushed && !opt.force) die(`${w.branch} は${w.repo ? ` ${w.repo} の` : 'このツリーの'} HEAD にマージされておらず、push もされていません（捨ててよければ --force）`);
+  // --force では通さない（普段の片付けにも --force を使うため）
+  const gate = carriedGate(readReport(w).text, opt.carried);
+  if (gate) die(gate);
+  if (opt.carried) setWorker(ctx, id, { carried: String(opt.carried) });
   const { archive, teardown } = closeWorker(ctx, w, { ...st, force: Boolean(opt.force), keepBranch: Boolean(opt['keep-branch']) });
   const { pushed } = st;
   noteChiefSession(ctx, chiefSessionFromEnv(), 'close');
@@ -8352,6 +8395,11 @@ async function selfTest() {
   assert(reportState('# x\n\n状態: 完了\n') === '完了', 'reportState');
   assert(reportState('# x\n') === null, 'reportState 無し');
   {
+    const rep1 = '# 報告書\n状態: 完了\n\n## 要約\nユーザーに伝えた\n\n## CoS に頼みたいこと\n\n- push と PR の作成\n```\nユーザーに聞く\n```\n- 【済】ユーザーに聞く\n### 補足\n1. ユーザーの承認の後に apply\n- 12/21 以降に消す\n\n## 背景\n- ユーザーの判断で決めた\n';
+    assert(JSON.stringify(leftoverLines(rep1)) === JSON.stringify(['1. ユーザーの承認の後に apply', '- 12/21 以降に消す']), 'leftoverLines: 残りの節の、ユーザーの番と期日の行だけ（コードの囲み・済・ほかの節は見ない）');
+    assert(leftoverLines(null).length === 0 && leftoverLines('## CoS に頼みたいこと\n- push と PR\n').length === 0, 'leftoverLines: 報告書が無い・残りが無いなら空');
+    assert(carriedGate(rep1, undefined)?.includes('2 件') && carriedGate(rep1, '  ') !== null, 'carriedGate: 移した先が無ければ止める');
+    assert(carriedGate(rep1, 'none:済んだ') === null && carriedGate('## 要約\nok\n', undefined) === null, 'carriedGate: 移した先があるか、残りが無ければ通す');
     const q = reportQuestion('# 報告書 w1\n\n状態: 質問\n<!-- 説明 -->\n\n## 要約\n\n途中\n\n## 質問\n\n- A にする？B にする？（推奨 A）\n### 補足\n細かい話\n\n## 進捗\n\n- 1\n');
     assert(q === '- A にする？B にする？（推奨 A）\n### 補足\n細かい話', 'reportQuestion: 「## 質問」の節（深い見出しは含め、同じ深さの見出しで止める）');
     assert(reportQuestion('# 報告書\n状態: 質問\n\n## 聞きたいこと\nどっち？\n') === 'どっち？', 'reportQuestion: 「聞きたいこと」の節');
@@ -8989,7 +9037,7 @@ const HELP = `cos — chief of staff の作業セッション管理（herdr）
   cos read <ID> [--lines N]
   cos check <ID>                            取り込み前の機械検査（報告書の状態と検証の記録・他のセッションのコミット・土台の遅れ）。PR を作る前に打つ
   cos land <ID>                             完了した作業セッションのブランチを HEAD に取り込む（HEAD を含まなければ作業セッションの worktree で載せ直してから ff。衝突したら戻して終了コード 1）
-  cos close <ID> [--force] [--keep-branch]  （先に cos check の結果を出す。警告があっても止めない。HEAD にマージされていなくても push 済みなら片付ける。マージ済みか push 済みで未コミット無しなら worktree の削除に --force を自動で付ける。cos.json の teardown を worktree を消す前に流す）
+  cos close <ID> [--force] [--keep-branch] [--carried "<移した先>"]  （報告書にユーザーの番か期日のある行が残っていれば、--carried が無いと止まる。先に cos check の結果を出す。警告があっても止めない。HEAD にマージされていなくても push 済みなら片付ける。マージ済みか push 済みで未コミット無しなら worktree の削除に --force を自動で付ける。cos.json の teardown を worktree を消す前に流す）
   cos retro status                          週1回の振り返りの期限・前回
   cos retro collect [--since ISO] [--until ISO] [--session ID,...] [--out F] [--force]
                                             期間の材料（依頼ごとの数字・CoS の会話と受け箱の指示のユーザーの発言・受け箱の答えの一言）を集めて記録の下書きを作る
